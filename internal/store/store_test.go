@@ -1,0 +1,448 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+)
+
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func newFakeClock(t time.Time) *fakeClock { return &fakeClock{t: t} }
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(d)
+}
+
+func openTestStore(t *testing.T, clock *fakeClock) (*Store, string) {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "nested", "state.db")
+	var opts []Option
+	if clock != nil {
+		opts = append(opts, WithNow(clock.Now))
+	}
+	s, err := Open(path, opts...)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s, path
+}
+
+func TestOpenCreatesStateAndAppliesPragmas(t *testing.T) {
+	s, path := openTestStore(t, nil)
+
+	if _, err := os.Stat(path); err != nil {
+		t.Errorf("database file not created: %v", err)
+	}
+	if got := s.Path(); got != path {
+		t.Errorf("Path() = %q, want %q", got, path)
+	}
+	var mode string
+	if err := s.db.QueryRow(`PRAGMA journal_mode`).Scan(&mode); err != nil {
+		t.Fatalf("PRAGMA journal_mode: %v", err)
+	}
+	if mode != "wal" {
+		t.Errorf("journal_mode = %q, want wal", mode)
+	}
+	var timeout int
+	if err := s.db.QueryRow(`PRAGMA busy_timeout`).Scan(&timeout); err != nil {
+		t.Fatalf("PRAGMA busy_timeout: %v", err)
+	}
+	if timeout < 5000 {
+		t.Errorf("busy_timeout = %d, want >= 5000", timeout)
+	}
+	version, err := s.SchemaVersion(context.Background())
+	if err != nil {
+		t.Fatalf("SchemaVersion: %v", err)
+	}
+	if version != SchemaVersion {
+		t.Errorf("SchemaVersion = %d, want %d", version, SchemaVersion)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Reopening an existing database is idempotent and keeps the schema.
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer reopened.Close()
+	if version, err := reopened.SchemaVersion(context.Background()); err != nil || version != SchemaVersion {
+		t.Errorf("reopened SchemaVersion = (%d, %v), want (%d, nil)", version, err, SchemaVersion)
+	}
+}
+
+func TestOpenInvalidPath(t *testing.T) {
+	if _, err := Open(""); err == nil {
+		t.Error("Open(empty) succeeded")
+	}
+}
+
+func TestRecordAndQueryAudit(t *testing.T) {
+	base := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	clock := newFakeClock(base)
+	s, _ := openTestStore(t, clock)
+	ctx := context.Background()
+
+	id1, err := s.RecordAudit(ctx, AuditRecord{
+		EntryID:        "brew-cache",
+		Kind:           "cleanup",
+		Action:         "clean",
+		Risk:           "safe",
+		Target:         "~/Library/Caches/Homebrew",
+		BytesReclaimed: 1024,
+		Status:         "success",
+		DryRun:         false,
+		MetadataJSON:   `{"files":2}`,
+	})
+	if err != nil {
+		t.Fatalf("RecordAudit 1: %v", err)
+	}
+	clock.Advance(time.Hour)
+	id2, err := s.RecordAudit(ctx, AuditRecord{
+		EntryID:        "brew-upgrade",
+		Kind:           "upgrade",
+		Action:         "upgrade",
+		Risk:           "caution",
+		Target:         "brew",
+		BytesReclaimed: 0,
+		Status:         "failed",
+		DryRun:         true,
+		Error:          "boom",
+		MetadataJSON:   `{"exit":1}`,
+	})
+	if err != nil {
+		t.Fatalf("RecordAudit 2: %v", err)
+	}
+	clock.Advance(time.Hour)
+	id3, err := s.RecordAudit(ctx, AuditRecord{
+		EntryID: "brew-cache",
+		Kind:    "cleanup",
+		Action:  "clean",
+		Risk:    "safe",
+		Status:  "success",
+	})
+	if err != nil {
+		t.Fatalf("RecordAudit 3: %v", err)
+	}
+	if !(id1 < id2 && id2 < id3) {
+		t.Errorf("IDs not increasing: %d %d %d", id1, id2, id3)
+	}
+
+	all, err := s.QueryAudit(ctx, AuditFilter{})
+	if err != nil {
+		t.Fatalf("QueryAudit all: %v", err)
+	}
+	if got := auditIDs(all); len(got) != 3 || got[0] != id3 || got[1] != id2 || got[2] != id1 {
+		t.Fatalf("all order = %v, want [%d %d %d]", got, id3, id2, id1)
+	}
+	rec := all[1]
+	wantCreated := base.Add(time.Hour)
+	if rec.EntryID != "brew-upgrade" || rec.Kind != "upgrade" || rec.Action != "upgrade" ||
+		rec.Risk != "caution" || rec.Target != "brew" || rec.BytesReclaimed != 0 ||
+		rec.Status != "failed" || !rec.DryRun || rec.Error != "boom" ||
+		rec.MetadataJSON != `{"exit":1}` || !rec.CreatedAt.Equal(wantCreated) {
+		t.Errorf("roundtrip mismatch: %+v", rec)
+	}
+	if all[0].MetadataJSON != "{}" {
+		t.Errorf("default MetadataJSON = %q, want {}", all[0].MetadataJSON)
+	}
+	if all[0].Target != "" || all[0].DryRun || all[0].Error != "" {
+		t.Errorf("zero fields not preserved: %+v", all[0])
+	}
+	if all[2].BytesReclaimed != 1024 || all[2].MetadataJSON != `{"files":2}` || !all[2].CreatedAt.Equal(base) {
+		t.Errorf("first record mismatch: %+v", all[2])
+	}
+
+	filters := []struct {
+		name string
+		f    AuditFilter
+		want []int64
+	}{
+		{"entry id", AuditFilter{EntryID: "brew-cache"}, []int64{id3, id1}},
+		{"kind", AuditFilter{Kind: "upgrade"}, []int64{id2}},
+		{"status", AuditFilter{Status: "success"}, []int64{id3, id1}},
+		{"limit", AuditFilter{Limit: 2}, []int64{id3, id2}},
+		{"since exact", AuditFilter{Since: base.Add(time.Hour)}, []int64{id3, id2}},
+		{"since later", AuditFilter{Since: base.Add(time.Hour + time.Second)}, []int64{id3}},
+		{"combined", AuditFilter{EntryID: "brew-cache", Limit: 1}, []int64{id3}},
+		{"no match", AuditFilter{EntryID: "missing"}, []int64{}},
+	}
+	for _, tc := range filters {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := s.QueryAudit(ctx, tc.f)
+			if err != nil {
+				t.Fatalf("QueryAudit: %v", err)
+			}
+			if got == nil {
+				t.Fatal("QueryAudit returned nil slice")
+			}
+			gotIDs := auditIDs(got)
+			if len(gotIDs) != len(tc.want) {
+				t.Fatalf("IDs = %v, want %v", gotIDs, tc.want)
+			}
+			for i := range tc.want {
+				if gotIDs[i] != tc.want[i] {
+					t.Fatalf("IDs = %v, want %v", gotIDs, tc.want)
+				}
+			}
+		})
+	}
+	if _, err := s.QueryAudit(ctx, AuditFilter{Limit: -1}); !errors.Is(err, ErrInvalidFilter) {
+		t.Errorf("negative limit = %v, want ErrInvalidFilter", err)
+	}
+}
+
+func TestRecordAuditExplicitCreatedAtAndValidation(t *testing.T) {
+	clock := newFakeClock(time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC))
+	s, _ := openTestStore(t, clock)
+	ctx := context.Background()
+
+	explicit := time.Date(2025, 12, 31, 23, 59, 59, 123456789, time.UTC)
+	if _, err := s.RecordAudit(ctx, AuditRecord{
+		EntryID: "x", Kind: "cleanup", Action: "clean", Risk: "safe", Status: "success",
+		CreatedAt: explicit,
+	}); err != nil {
+		t.Fatalf("RecordAudit explicit: %v", err)
+	}
+	recs, err := s.QueryAudit(ctx, AuditFilter{})
+	if err != nil {
+		t.Fatalf("QueryAudit: %v", err)
+	}
+	if len(recs) != 1 || !recs[0].CreatedAt.Equal(explicit) {
+		t.Errorf("CreatedAt = %v, want %v", recs[0].CreatedAt, explicit)
+	}
+
+	base := AuditRecord{EntryID: "x", Kind: "cleanup", Action: "clean", Risk: "safe", Status: "success"}
+	cases := []struct {
+		name   string
+		mutate func(*AuditRecord)
+	}{
+		{"missing entry id", func(r *AuditRecord) { r.EntryID = "" }},
+		{"invalid kind", func(r *AuditRecord) { r.Kind = "delete" }},
+		{"missing kind", func(r *AuditRecord) { r.Kind = "" }},
+		{"missing action", func(r *AuditRecord) { r.Action = " " }},
+		{"invalid risk", func(r *AuditRecord) { r.Risk = "extreme" }},
+		{"missing status", func(r *AuditRecord) { r.Status = "" }},
+		{"negative bytes", func(r *AuditRecord) { r.BytesReclaimed = -1 }},
+		{"invalid metadata", func(r *AuditRecord) { r.MetadataJSON = "{not json" }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := base
+			tc.mutate(&rec)
+			if _, err := s.RecordAudit(ctx, rec); !errors.Is(err, ErrInvalidRecord) {
+				t.Errorf("RecordAudit = %v, want ErrInvalidRecord", err)
+			}
+		})
+	}
+
+	// Valid metadata JSON roundtrips and stays valid JSON.
+	if _, err := s.RecordAudit(ctx, AuditRecord{
+		EntryID: "y", Kind: "upgrade", Action: "upgrade", Risk: "destructive", Status: "dry-run",
+		MetadataJSON: `{"nested":{"ok":true},"items":[1,2,3]}`,
+	}); err != nil {
+		t.Fatalf("RecordAudit valid metadata: %v", err)
+	}
+	recs, _ = s.QueryAudit(ctx, AuditFilter{EntryID: "y"})
+	if len(recs) != 1 || !json.Valid([]byte(recs[0].MetadataJSON)) {
+		t.Errorf("metadata not preserved as JSON: %+v", recs)
+	}
+}
+
+func TestScanCacheLifecycleAndTTL(t *testing.T) {
+	base := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	clock := newFakeClock(base)
+	s, _ := openTestStore(t, clock)
+	ctx := context.Background()
+
+	if err := s.PutScanCache(ctx, "k1", []byte(`{"count":1}`), time.Hour); err != nil {
+		t.Fatalf("PutScanCache: %v", err)
+	}
+	entry, err := s.GetScanCache(ctx, "k1")
+	if err != nil {
+		t.Fatalf("GetScanCache: %v", err)
+	}
+	if entry.Key != "k1" || string(entry.Payload) != `{"count":1}` {
+		t.Errorf("unexpected entry: %+v", entry)
+	}
+	if !entry.CreatedAt.Equal(base) || !entry.ExpiresAt.Equal(base.Add(time.Hour)) {
+		t.Errorf("timestamps = (%v, %v)", entry.CreatedAt, entry.ExpiresAt)
+	}
+	if _, err := s.GetScanCache(ctx, "missing"); !errors.Is(err, ErrCacheMiss) {
+		t.Errorf("GetScanCache(missing) = %v, want ErrCacheMiss", err)
+	}
+
+	// Still fresh at 30m; overwrite with a longer TTL.
+	clock.Advance(30 * time.Minute)
+	if _, err := s.GetScanCache(ctx, "k1"); err != nil {
+		t.Fatalf("GetScanCache at 30m: %v", err)
+	}
+	if err := s.PutScanCache(ctx, "k1", []byte(`{"count":2}`), 2*time.Hour); err != nil {
+		t.Fatalf("PutScanCache overwrite: %v", err)
+	}
+	entry, err = s.GetScanCache(ctx, "k1")
+	if err != nil {
+		t.Fatalf("GetScanCache after overwrite: %v", err)
+	}
+	if string(entry.Payload) != `{"count":2}` || !entry.CreatedAt.Equal(base.Add(30*time.Minute)) ||
+		!entry.ExpiresAt.Equal(base.Add(150*time.Minute)) {
+		t.Errorf("overwritten entry mismatch: %+v", entry)
+	}
+
+	// k2 expires and is lazily deleted on first read.
+	if err := s.PutScanCache(ctx, "k2", []byte(`{"count":3}`), 10*time.Minute); err != nil {
+		t.Fatalf("PutScanCache k2: %v", err)
+	}
+	clock.Advance(15 * time.Minute) // now base+45m
+	if _, err := s.GetScanCache(ctx, "k2"); !errors.Is(err, ErrCacheExpired) {
+		t.Errorf("GetScanCache(k2 expired) = %v, want ErrCacheExpired", err)
+	}
+	if _, err := s.GetScanCache(ctx, "k2"); !errors.Is(err, ErrCacheMiss) {
+		t.Errorf("GetScanCache(k2 after delete) = %v, want ErrCacheMiss", err)
+	}
+	if _, err := s.GetScanCache(ctx, "k1"); err != nil {
+		t.Errorf("GetScanCache(k1) should still be fresh: %v", err)
+	}
+
+	// Prune removes only expired rows.
+	if err := s.PutScanCache(ctx, "k3", []byte(`{}`), 5*time.Minute); err != nil {
+		t.Fatalf("PutScanCache k3: %v", err)
+	}
+	if err := s.PutScanCache(ctx, "k4", []byte(`{}`), 2*time.Hour); err != nil {
+		t.Fatalf("PutScanCache k4: %v", err)
+	}
+	clock.Advance(10 * time.Minute) // now base+55m; k3 expired at base+50m
+	n, err := s.PruneExpiredCache(ctx)
+	if err != nil {
+		t.Fatalf("PruneExpiredCache: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("PruneExpiredCache deleted %d, want 1", n)
+	}
+	if _, err := s.GetScanCache(ctx, "k3"); !errors.Is(err, ErrCacheMiss) {
+		t.Errorf("k3 after prune = %v, want ErrCacheMiss", err)
+	}
+	if _, err := s.GetScanCache(ctx, "k1"); err != nil {
+		t.Errorf("k1 after prune = %v, want fresh", err)
+	}
+	if _, err := s.GetScanCache(ctx, "k4"); err != nil {
+		t.Errorf("k4 after prune = %v, want fresh", err)
+	}
+	if n, err := s.PruneExpiredCache(ctx); err != nil || n != 0 {
+		t.Errorf("second prune = (%d, %v), want (0, nil)", n, err)
+	}
+
+	// Exact expiry boundary counts as expired.
+	if err := s.PutScanCache(ctx, "k5", []byte(`{}`), time.Hour); err != nil {
+		t.Fatalf("PutScanCache k5: %v", err)
+	}
+	clock.Advance(time.Hour) // now base+1h55m == k5 expiry
+	if _, err := s.GetScanCache(ctx, "k5"); !errors.Is(err, ErrCacheExpired) {
+		t.Errorf("k5 at exact expiry = %v, want ErrCacheExpired", err)
+	}
+
+	// Invalidate removes entries and is idempotent.
+	if err := s.InvalidateScanCache(ctx, "k4"); err != nil {
+		t.Fatalf("InvalidateScanCache: %v", err)
+	}
+	if _, err := s.GetScanCache(ctx, "k4"); !errors.Is(err, ErrCacheMiss) {
+		t.Errorf("k4 after invalidate = %v, want ErrCacheMiss", err)
+	}
+	if err := s.InvalidateScanCache(ctx, "k4"); err != nil {
+		t.Errorf("second invalidate = %v, want nil", err)
+	}
+	if err := s.InvalidateScanCache(ctx, ""); err == nil {
+		t.Error("InvalidateScanCache(empty) succeeded")
+	}
+}
+
+func TestScanCacheValidation(t *testing.T) {
+	s, _ := openTestStore(t, nil)
+	ctx := context.Background()
+
+	if err := s.PutScanCache(ctx, "k", []byte("x"), 0); !errors.Is(err, ErrInvalidTTL) {
+		t.Errorf("ttl=0 = %v, want ErrInvalidTTL", err)
+	}
+	if err := s.PutScanCache(ctx, "k", []byte("x"), -time.Second); !errors.Is(err, ErrInvalidTTL) {
+		t.Errorf("ttl<0 = %v, want ErrInvalidTTL", err)
+	}
+	if err := s.PutScanCache(ctx, "", []byte("x"), time.Minute); err == nil {
+		t.Error("empty key accepted")
+	}
+	if _, err := s.GetScanCache(ctx, ""); err == nil {
+		t.Error("empty key Get accepted")
+	}
+}
+
+func TestConcurrentStoreWrites(t *testing.T) {
+	s, _ := openTestStore(t, nil)
+	ctx := context.Background()
+
+	const goroutines = 8
+	const perGoroutine = 5
+	var wg sync.WaitGroup
+	errCh := make(chan error, goroutines*perGoroutine*2)
+	for g := 0; g < goroutines; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < perGoroutine; i++ {
+				if _, err := s.RecordAudit(ctx, AuditRecord{
+					EntryID: "concurrent-entry",
+					Kind:    "cleanup",
+					Action:  "clean",
+					Risk:    "safe",
+					Status:  "success",
+				}); err != nil {
+					errCh <- err
+				}
+				if err := s.PutScanCache(ctx, "shared-key", []byte(`{"ok":true}`), time.Hour); err != nil {
+					errCh <- err
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Errorf("concurrent operation failed: %v", err)
+	}
+	recs, err := s.QueryAudit(ctx, AuditFilter{EntryID: "concurrent-entry", Limit: 1000})
+	if err != nil {
+		t.Fatalf("QueryAudit: %v", err)
+	}
+	if len(recs) != goroutines*perGoroutine {
+		t.Errorf("audit rows = %d, want %d", len(recs), goroutines*perGoroutine)
+	}
+	if _, err := s.GetScanCache(ctx, "shared-key"); err != nil {
+		t.Errorf("GetScanCache shared-key: %v", err)
+	}
+}
+
+func auditIDs(recs []AuditRecord) []int64 {
+	out := make([]int64, len(recs))
+	for i, r := range recs {
+		out[i] = r.ID
+	}
+	return out
+}

@@ -4,82 +4,46 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-DDUP (DayDayUp) is a CLI tool for updating development dependencies and tools. It has two implementations:
+DDUP (DayDayUp) v2 is a declarative, safe-by-default macOS cleanup & upgrade
+workbench written in Go. It shares one Go core across a CLI (Cobra + Fang),
+a Bubble Tea v2 TUI, and a MyGo macOS app. The legacy TypeScript CLI was
+retired at tag `v0.1.0-alpha.5`; do not restore it.
 
-1. A legacy bash script (`ddup`) using gum for UI
-2. A modern TypeScript/React implementation (`src/ddup.tsx`) using Ink for terminal UI
+Authoritative docs:
+
+- `CORE-DESIGN.md` — stable C1–C7 design clauses; preserve them.
+- `PROJECT-MAP.md` — implemented and reserved packages per milestone (M1–M6,
+  including M6/#2277 System Monitor & Keep Awake).
 
 ## Development Commands
 
 ```bash
-# Install dependencies (using Bun)
-bun install
-
-# Build the project
-bun run build
-
-# Development mode with watch
-bun run dev
-
-# Link for local testing
-bun run link
-
-# Prepare for publishing
-bun run prepublishOnly
+go build ./...
+go vet ./...
+go test -race ./...
+go test ./internal/registry ./internal/config ./internal/safety ./internal/store
 ```
 
-## Architecture
+## Architecture (M1 foundation)
 
-### Core Components
+- `cmd/ddup` — minimal binary entrypoint (full CLI lands in M3).
+- `internal/registry` — strict YAML Registry schema, validation, Resolve/Merge.
+- `internal/config` — single-file `config.yaml`/`config.toml` discovery +
+  strict decoding, read-only legacy `~/.ddup.yml` parser.
+- `internal/safety` — path guard (exact vs subtree protection, symlink checks,
+  additive extra paths), risk-tier policy, Trash-first mode resolver.
+- `internal/store` — pure-Go SQLite (`modernc.org/sqlite`) at
+  `~/.ddup/state.db` (audit log, TTL scan cache, migrations) plus `flock`
+  process lock at `~/.ddup/state.lock`.
 
-**Main Entry Point**: `src/ddup.tsx`
-
-- React-based CLI using Ink framework for terminal UI
-- Handles both interactive and non-interactive modes
-- Manages task execution with live output streaming
-
-**Configuration System**: `src/config.ts`
-
-- YAML-based configuration stored at `~/.ddup.yml`
-- Defines update tasks with optional dependency checks
-- Supports enabling/disabling individual tasks
-
-**Build Configuration**: `tsdown.config.ts`
-
-- Bundles all dependencies into a single ESM output
-- Outputs to `dist/ddup.js` with shebang for direct execution
-
-### Key Design Patterns
-
-1. **Task Execution Model**: Each task runs sequentially with real-time output capture via `execa`. Tasks can be skipped if their `check_command` fails.
-
-2. **UI State Management**: Uses React hooks for managing:
-   - Task status (pending/running/completed/failed/skipped)
-   - Live output buffer (limited to 15 lines)
-   - Interactive selection state
-
-3. **Interactive Mode**: Uses `ink-select-input` for task selection with visual indicators:
-   - `○` for unselected, `✓` for selected
-   - Support for "Select All" and dynamic start button text
-
-## Current Implementation Notes
-
-The TypeScript version in `src/ddup.tsx` is the active codebase. The bash script `ddup` is legacy and should not be modified.
-
-When working on the interactive mode:
-
-- The current implementation uses `ink-select-input` which has limitations
-- Selection state is managed via `selectedTasks` array
-- The UI needs improvements for:
-  - Better keyboard shortcuts (space to select, enter to confirm)
-  - Proper Ctrl+C handling
-  - Empty selection edge cases
+Do not implement M2+ packages ahead of their milestone; reserve names in
+`PROJECT-MAP.md` instead. Guardrails in `internal/safety` and state in
+`internal/store` stay leaf packages so no surface or descriptor can bypass
+them.
 
 ## Testing Approach
 
-Currently no automated tests. Manual testing workflow:
-
-1. Build with `bun run build`
-2. Test locally with `bun run src/ddup.tsx` or after linking
-3. Test both interactive (`--interactive`) and default modes
-4. Verify config initialization with `--init`
+Deterministic unit tests per package using `t.TempDir()` and injectable
+paths/clocks. Run `go vet ./...`, `go test -race ./...`, and `go build ./...`
+before committing. Platform is macOS-first; tests must not depend on real
+user directories.

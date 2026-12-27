@@ -1,0 +1,302 @@
+package safety
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func newTestGuard(t *testing.T, extra ...string) (*PathGuard, string) {
+	t.Helper()
+	home := t.TempDir()
+	// Resolve the temp dir so assertions can compare against stable paths
+	// (on macOS t.TempDir() lives under /var -> /private/var).
+	resolvedHome, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(home): %v", err)
+	}
+	g, err := NewPathGuard(Options{HomeDir: home, ExtraProtectedPaths: extra})
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+	return g, resolvedHome
+}
+
+func TestPathGuardProtectedRoots(t *testing.T) {
+	g, home := newTestGuard(t)
+
+	blocked := []struct {
+		path   string
+		reason string
+	}{
+		{"/", "exact"},
+		{"/Users", "exact"},
+		{"/Library", "exact"},
+		{"/Applications", "exact"},
+		{"/var", "exact"},
+		{"/private/var", "exact"},
+		{home, "exact"},
+		{filepath.Join(home, "Library"), "exact"},
+		{filepath.Join(home, "Library", "Caches"), "exact"},
+		{filepath.Join(home, "Library", "Application Support"), "exact"},
+		{"~", "exact"},
+		{"$HOME", "exact"},
+		{"/System", "subtree"},
+		{"/System/Library/CoreServices", "subtree"},
+		{"/usr", "subtree"},
+		{"/usr/local/bin/tool", "subtree"},
+		{"/bin", "subtree"},
+		{"/bin/zsh", "subtree"},
+		{"/sbin", "subtree"},
+		{"/etc", "subtree"},
+		{"/etc/hosts", "subtree"},
+		{"/private/etc", "subtree"},
+		{"/private/etc/hosts", "subtree"},
+		{"/Library/Keychains", "subtree"},
+		{"/Library/Keychains/System.keychain", "subtree"},
+		{filepath.Join(home, ".ssh"), "subtree"},
+		{filepath.Join(home, ".ssh", "id_ed25519"), "subtree"},
+		{filepath.Join(home, ".gnupg", "pubring.kbx"), "subtree"},
+		{filepath.Join(home, ".aws", "credentials"), "subtree"},
+		{filepath.Join(home, "Library", "Keychains", "login.keychain-db"), "subtree"},
+		{filepath.Join(home, "Desktop"), "subtree"},
+		{filepath.Join(home, "Desktop", "note.txt"), "subtree"},
+		{filepath.Join(home, "Documents"), "subtree"},
+		{filepath.Join(home, "Documents", "a.txt"), "subtree"},
+		{filepath.Join(home, "Downloads"), "subtree"},
+		{filepath.Join(home, "Downloads", "file.dmg"), "subtree"},
+		{filepath.Join(home, "Pictures"), "subtree"},
+		{filepath.Join(home, "Movies"), "subtree"},
+		{filepath.Join(home, "Music"), "subtree"},
+	}
+	for _, tc := range blocked {
+		a, err := g.Assess(tc.path)
+		if err != nil {
+			t.Errorf("Assess(%q) unexpected error: %v", tc.path, err)
+			continue
+		}
+		if a.Allowed {
+			t.Errorf("Assess(%q) allowed, want blocked (%s)", tc.path, tc.reason)
+			continue
+		}
+		if a.Reason != tc.reason {
+			t.Errorf("Assess(%q).Reason = %q, want %q", tc.path, a.Reason, tc.reason)
+		}
+		if err := g.Check(tc.path); !errors.Is(err, ErrProtectedPath) {
+			t.Errorf("Check(%q) = %v, want ErrProtectedPath", tc.path, err)
+		}
+	}
+
+	allowed := []string{
+		filepath.Join(home, "Library", "Caches", "com.example.app"),
+		filepath.Join(home, "Library", "Caches", "com.example.app", "nested", "file.db"),
+		filepath.Join(home, "Library", "Application Support", "com.example.app"),
+		"~/Library/Caches/com.example.app",
+		"$HOME/Library/Caches/com.example.app",
+		filepath.Join(home, "Code", "project"),
+		filepath.Join(home, "Library", "Logs"),
+		"/tmp/ddup-safety-test",
+		"/private/tmp/ddup-safety-test",
+	}
+	for _, p := range allowed {
+		a, err := g.Assess(p)
+		if err != nil {
+			t.Errorf("Assess(%q) unexpected error: %v", p, err)
+			continue
+		}
+		if !a.Allowed {
+			t.Errorf("Assess(%q) blocked by %s %q, want allowed", p, a.Reason, a.Matched)
+		}
+		if err := g.Check(p); err != nil {
+			t.Errorf("Check(%q) = %v, want nil", p, err)
+		}
+	}
+}
+
+func TestPathGuardInvalidInputs(t *testing.T) {
+	g, _ := newTestGuard(t)
+
+	if _, err := g.Assess(""); !errors.Is(err, ErrEmptyPath) {
+		t.Errorf("Assess(empty) = %v, want ErrEmptyPath", err)
+	}
+	if _, err := g.Assess("   "); !errors.Is(err, ErrEmptyPath) {
+		t.Errorf("Assess(blank) = %v, want ErrEmptyPath", err)
+	}
+	for _, rel := range []string{"relative/path", "./foo", "../foo"} {
+		if err := g.Check(rel); !errors.Is(err, ErrRelativePath) {
+			t.Errorf("Check(%q) = %v, want ErrRelativePath", rel, err)
+		}
+	}
+	if err := g.Check("~/Library/Caches/bad\x00name"); !errors.Is(err, ErrRelativePath) {
+		t.Errorf("Check(NUL) = %v, want invalid path error", err)
+	}
+}
+
+func TestPathGuardExpand(t *testing.T) {
+	g, home := newTestGuard(t)
+
+	cases := map[string]string{
+		"~":                              home,
+		"~/Library/Caches":               filepath.Join(home, "Library", "Caches"),
+		"$HOME/foo":                      filepath.Join(home, "foo"),
+		"${HOME}/bar":                    filepath.Join(home, "bar"),
+		"/tmp/a/../b":                    "/tmp/b",
+		filepath.Join(home, "x") + "/..": home,
+	}
+	for in, want := range cases {
+		got, err := g.Expand(in)
+		if err != nil {
+			t.Errorf("Expand(%q) error: %v", in, err)
+			continue
+		}
+		if got != want {
+			t.Errorf("Expand(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if _, err := g.Expand("relative"); !errors.Is(err, ErrRelativePath) {
+		t.Errorf("Expand(relative) = %v, want ErrRelativePath", err)
+	}
+}
+
+func TestPathGuardSymlinkEscape(t *testing.T) {
+	g, home := newTestGuard(t)
+	caches := filepath.Join(home, "Library", "Caches")
+	docs := filepath.Join(home, "Documents")
+	data := filepath.Join(home, "data")
+	mustMkdirAll(t, caches)
+	mustMkdirAll(t, docs)
+	mustMkdirAll(t, data)
+
+	// Symlink inside an allowed subtree pointing at a protected subtree.
+	escape := filepath.Join(caches, "escape")
+	mustSymlink(t, docs, escape)
+
+	for _, p := range []string{escape, filepath.Join(escape, "secret.txt")} {
+		a, err := g.Assess(p)
+		if err != nil {
+			t.Fatalf("Assess(%q) error: %v", p, err)
+		}
+		if a.Allowed {
+			t.Errorf("Assess(%q) allowed, want blocked symlink escape (resolved=%q)", p, a.Resolved)
+		}
+		if a.Reason != "subtree" {
+			t.Errorf("Assess(%q).Reason = %q, want subtree", p, a.Reason)
+		}
+	}
+
+	// Symlink pointing at "/" must be blocked as the exact root.
+	toRoot := filepath.Join(caches, "to-root")
+	mustSymlink(t, "/", toRoot)
+	if a, err := g.Assess(toRoot); err != nil || a.Allowed {
+		t.Errorf("Assess(to-root) = (%+v, %v), want blocked", a, err)
+	}
+
+	// Symlink pointing at another allowed location stays allowed.
+	linkData := filepath.Join(caches, "link-data")
+	mustSymlink(t, data, linkData)
+	if err := g.Check(filepath.Join(linkData, "file.bin")); err != nil {
+		t.Errorf("Check(allowed symlink) = %v, want nil", err)
+	}
+
+	// A non-existent leaf below a symlinked ancestor must still be checked
+	// against the resolved ancestor.
+	deep := filepath.Join(caches, "escape", "new", "deeper", "file")
+	if a, err := g.Assess(deep); err != nil || a.Allowed {
+		t.Errorf("Assess(deep escape) = (%+v, %v), want blocked", a, err)
+	}
+}
+
+func TestPathGuardSymlinkedHome(t *testing.T) {
+	base := t.TempDir()
+	realHome := filepath.Join(base, "real-home")
+	mustMkdirAll(t, realHome)
+	linkHome := filepath.Join(base, "link-home")
+	mustSymlink(t, realHome, linkHome)
+
+	g, err := NewPathGuard(Options{HomeDir: linkHome})
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+	if err := g.Check(linkHome); !errors.Is(err, ErrProtectedPath) {
+		t.Errorf("Check(linkHome) = %v, want protected", err)
+	}
+	for _, p := range []string{
+		filepath.Join(linkHome, "Documents", "x"),
+		filepath.Join(realHome, "Documents", "x"),
+		filepath.Join(linkHome, ".ssh", "id_rsa"),
+	} {
+		if err := g.Check(p); !errors.Is(err, ErrProtectedPath) {
+			t.Errorf("Check(%q) = %v, want protected", p, err)
+		}
+	}
+	for _, p := range []string{
+		filepath.Join(linkHome, "Library", "Caches", "com.example.app"),
+		filepath.Join(realHome, "Library", "Caches", "com.example.app"),
+	} {
+		if err := g.Check(p); err != nil {
+			t.Errorf("Check(%q) = %v, want allowed", p, err)
+		}
+	}
+}
+
+func TestPathGuardExtraProtectedPaths(t *testing.T) {
+	g, home := newTestGuard(t, "~/Projects", "$HOME/work/secret")
+
+	for _, p := range []string{
+		filepath.Join(home, "Projects"),
+		filepath.Join(home, "Projects", "ddup"),
+		filepath.Join(home, "work", "secret"),
+		filepath.Join(home, "work", "secret", "nested", "file"),
+	} {
+		if err := g.Check(p); !errors.Is(err, ErrProtectedPath) {
+			t.Errorf("Check(%q) = %v, want protected by extra path", p, err)
+		}
+	}
+	if err := g.Check(filepath.Join(home, "work", "other")); err != nil {
+		t.Errorf("Check(work/other) = %v, want allowed", err)
+	}
+
+	// Extra paths are additive: core protections must remain in force.
+	for _, p := range []string{
+		"/",
+		home,
+		filepath.Join(home, "Documents", "x"),
+		filepath.Join(home, "Library", "Caches"),
+	} {
+		if err := g.Check(p); !errors.Is(err, ErrProtectedPath) {
+			t.Errorf("Check(%q) = %v, want core protection still active", p, err)
+		}
+	}
+
+	// Invalid extras are rejected at construction.
+	for _, bad := range [][]string{{""}, {"relative/path"}, {"~/x", "relative/y"}} {
+		if _, err := NewPathGuard(Options{HomeDir: home, ExtraProtectedPaths: bad}); !errors.Is(err, ErrInvalidExtra) {
+			t.Errorf("NewPathGuard(extra=%v) = %v, want ErrInvalidExtra", bad, err)
+		}
+	}
+}
+
+func TestPathGuardCaseInsensitive(t *testing.T) {
+	g, home := newTestGuard(t)
+	if err := g.Check(home + "/documents/file"); !errors.Is(err, ErrProtectedPath) {
+		t.Errorf("Check(lowercase documents) = %v, want protected", err)
+	}
+	if err := g.Check("/system/library"); !errors.Is(err, ErrProtectedPath) {
+		t.Errorf("Check(lowercase system) = %v, want protected", err)
+	}
+}
+
+func mustMkdirAll(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(path, 0o755); err != nil {
+		t.Fatalf("MkdirAll(%q): %v", path, err)
+	}
+}
+
+func mustSymlink(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("Symlink(%q, %q): %v", target, link, err)
+	}
+}
