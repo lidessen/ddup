@@ -494,6 +494,189 @@ func TestConcurrentStoreWrites(t *testing.T) {
 	}
 }
 
+func TestInvalidateScanCacheWithMarkerAtomic(t *testing.T) {
+	clock := newFakeClock(time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC))
+	s, _ := openTestStore(t, clock)
+	ctx := context.Background()
+
+	if err := s.PutScanCache(ctx, "entry-key", []byte("payload"), time.Minute); err != nil {
+		t.Fatalf("PutScanCache: %v", err)
+	}
+	markerAt := clock.Now().Add(500 * time.Millisecond)
+	if err := s.InvalidateScanCacheWithMarker(ctx, "entry-key", "inv:entry-key", markerAt, time.Hour); err != nil {
+		t.Fatalf("InvalidateScanCacheWithMarker: %v", err)
+	}
+	if _, err := s.GetScanCache(ctx, "entry-key"); !errors.Is(err, ErrCacheMiss) {
+		t.Fatalf("payload after invalidation: err = %v, want ErrCacheMiss", err)
+	}
+	marker, err := s.GetScanCache(ctx, "inv:entry-key")
+	if err != nil {
+		t.Fatalf("marker missing: %v", err)
+	}
+	if string(marker.Payload) != markerAt.Format(time.RFC3339Nano) {
+		t.Errorf("marker payload = %q, want %q", marker.Payload, markerAt.Format(time.RFC3339Nano))
+	}
+
+	// An earlier marker must never overwrite a newer one.
+	newer := markerAt.Add(time.Second)
+	older := markerAt.Add(-time.Second)
+	if err := s.InvalidateScanCacheWithMarker(ctx, "entry-key", "inv:entry-key", newer, time.Hour); err != nil {
+		t.Fatalf("Invalidate newer: %v", err)
+	}
+	if err := s.InvalidateScanCacheWithMarker(ctx, "entry-key", "inv:entry-key", older, time.Hour); err != nil {
+		t.Fatalf("Invalidate older: %v", err)
+	}
+	marker, err = s.GetScanCache(ctx, "inv:entry-key")
+	if err != nil {
+		t.Fatalf("Get marker: %v", err)
+	}
+	if string(marker.Payload) != newer.Format(time.RFC3339Nano) {
+		t.Errorf("marker payload = %q, want the newer %q", marker.Payload, newer.Format(time.RFC3339Nano))
+	}
+
+	for _, tc := range []struct {
+		name, key, marker string
+		ttl               time.Duration
+	}{
+		{"empty key", "", "inv:x", time.Minute},
+		{"empty marker", "x", "", time.Minute},
+		{"zero ttl", "x", "inv:x", 0},
+	} {
+		if err := s.InvalidateScanCacheWithMarker(ctx, tc.key, tc.marker, markerAt, tc.ttl); err == nil {
+			t.Errorf("%s: expected error", tc.name)
+		}
+	}
+}
+
+func TestPutScanCacheIfFreshRespectsMarker(t *testing.T) {
+	clock := newFakeClock(time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC))
+	s, _ := openTestStore(t, clock)
+	ctx := context.Background()
+
+	scanStarted := clock.Now()
+	clock.Advance(time.Second)
+	invalidatedAt := clock.Now()
+	if err := s.InvalidateScanCacheWithMarker(ctx, "key", "inv:key", invalidatedAt, time.Hour); err != nil {
+		t.Fatalf("InvalidateScanCacheWithMarker: %v", err)
+	}
+
+	// A scan that started before the invalidation must not repopulate.
+	stored, err := s.PutScanCacheIfFresh(ctx, "key", []byte("stale"), time.Minute, "inv:key", scanStarted)
+	if err != nil {
+		t.Fatalf("PutScanCacheIfFresh: %v", err)
+	}
+	if stored {
+		t.Fatal("stale snapshot was stored")
+	}
+	if _, err := s.GetScanCache(ctx, "key"); !errors.Is(err, ErrCacheMiss) {
+		t.Fatalf("key after stale put: err = %v, want ErrCacheMiss", err)
+	}
+
+	// A scan that started after the invalidation stores normally.
+	clock.Advance(time.Second)
+	later := clock.Now()
+	stored, err = s.PutScanCacheIfFresh(ctx, "key", []byte("fresh"), time.Minute, "inv:key", later)
+	if err != nil {
+		t.Fatalf("PutScanCacheIfFresh fresh: %v", err)
+	}
+	if !stored {
+		t.Fatal("fresh snapshot was not stored")
+	}
+	entry, err := s.GetScanCache(ctx, "key")
+	if err != nil || string(entry.Payload) != "fresh" {
+		t.Fatalf("GetScanCache = %+v, %v", entry, err)
+	}
+
+	// An expired marker no longer blocks writes.
+	clock.Advance(2 * time.Hour)
+	stored, err = s.PutScanCacheIfFresh(ctx, "other", []byte("v"), time.Minute, "inv:key", scanStarted)
+	if err != nil || !stored {
+		t.Fatalf("PutScanCacheIfFresh with expired marker = (%v, %v), want (true, nil)", stored, err)
+	}
+}
+
+func TestGetScanCacheIfFreshRejectsInvalidatedEntry(t *testing.T) {
+	clock := newFakeClock(time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC))
+	s, _ := openTestStore(t, clock)
+	ctx := context.Background()
+
+	// Entry written at t0.
+	if err := s.PutScanCache(ctx, "key", []byte("stale"), time.Hour); err != nil {
+		t.Fatalf("PutScanCache: %v", err)
+	}
+	createdAt := clock.Now()
+
+	// A marker written at the same instant (crash right after writing the
+	// start marker) invalidates the entry even though the payload was never
+	// deleted.
+	if err := s.PutScanCache(ctx, "inv:key", []byte(createdAt.Format(time.RFC3339Nano)), time.Hour); err != nil {
+		t.Fatalf("PutScanCache marker: %v", err)
+	}
+	if _, err := s.GetScanCacheIfFresh(ctx, "key", "inv:key"); !errors.Is(err, ErrCacheMiss) {
+		t.Fatalf("GetScanCacheIfFresh = %v, want ErrCacheMiss", err)
+	}
+	if _, err := s.GetScanCache(ctx, "key"); !errors.Is(err, ErrCacheMiss) {
+		t.Fatalf("invalidated payload was not removed: err = %v", err)
+	}
+
+	// A marker older than the entry does not invalidate it.
+	clock.Advance(time.Second)
+	if err := s.PutScanCache(ctx, "key2", []byte("fresh"), time.Hour); err != nil {
+		t.Fatalf("PutScanCache key2: %v", err)
+	}
+	older := clock.Now().Add(-time.Minute)
+	if err := s.PutScanCache(ctx, "inv:key2", []byte(older.Format(time.RFC3339Nano)), time.Hour); err != nil {
+		t.Fatalf("PutScanCache marker2: %v", err)
+	}
+	entry, err := s.GetScanCacheIfFresh(ctx, "key2", "inv:key2")
+	if err != nil || string(entry.Payload) != "fresh" {
+		t.Fatalf("GetScanCacheIfFresh key2 = %+v, %v", entry, err)
+	}
+
+	// Expired entries still report ErrCacheExpired.
+	if err := s.PutScanCache(ctx, "expiring", []byte("old"), time.Second); err != nil {
+		t.Fatalf("PutScanCache expiring: %v", err)
+	}
+	clock.Advance(2 * time.Second)
+	if _, err := s.GetScanCacheIfFresh(ctx, "expiring", "inv:expiring"); !errors.Is(err, ErrCacheExpired) {
+		t.Fatalf("GetScanCacheIfFresh expired = %v, want ErrCacheExpired", err)
+	}
+}
+
+func TestPutScanCacheIfFreshConcurrentWithInvalidation(t *testing.T) {
+	s, _ := openTestStore(t, nil)
+	ctx := context.Background()
+	oldStart := time.Now().Add(-time.Hour)
+
+	if err := s.InvalidateScanCacheWithMarker(ctx, "key", "inv:key", time.Now(), time.Hour); err != nil {
+		t.Fatalf("InvalidateScanCacheWithMarker: %v", err)
+	}
+	var wg sync.WaitGroup
+	results := make(chan bool, 32)
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			stored, err := s.PutScanCacheIfFresh(ctx, "key", []byte("stale"), time.Minute, "inv:key", oldStart)
+			if err != nil {
+				t.Errorf("PutScanCacheIfFresh: %v", err)
+				return
+			}
+			results <- stored
+		}()
+	}
+	wg.Wait()
+	close(results)
+	for stored := range results {
+		if stored {
+			t.Error("a stale snapshot was stored after invalidation")
+		}
+	}
+	if _, err := s.GetScanCache(ctx, "key"); !errors.Is(err, ErrCacheMiss) {
+		t.Fatalf("key after concurrent stale puts: err = %v, want ErrCacheMiss", err)
+	}
+}
+
 func auditIDs(recs []AuditRecord) []int64 {
 	out := make([]int64, len(recs))
 	for i, r := range recs {

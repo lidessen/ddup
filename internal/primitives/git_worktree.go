@@ -642,21 +642,28 @@ func (p *gitWorktreePrimitive) resolveRepoForWorktree(ctx context.Context, wtPat
 	return filepath.Dir(filepath.Clean(common)), nil
 }
 
-// repoOwnsPrunableWorktree confirms against the repository's live worktree
-// list that target is recorded there as a prunable worktree. Pruning runs in
-// the repository and affects its metadata, so a candidate repository named by
-// a stale or tampered plan must never be pruned on the target's behalf.
-func (p *gitWorktreePrimitive) repoOwnsPrunableWorktree(ctx context.Context, repo, target string) (bool, error) {
+// repoWorktreeEntry reports whether target is a linked worktree of repo
+// according to the repository's live worktree list, and whether that entry is
+// marked prunable. The main worktree (the first entry) never counts: it is
+// the repository itself. Unconditional verification keeps `git worktree
+// remove/prune` scoped to real linked worktrees of the resolved repository, so
+// an ordinary directory or a stale/tampered plan can never trigger metadata
+// changes in a repository that does not own it.
+func (p *gitWorktreePrimitive) repoWorktreeEntry(ctx context.Context, repo, target string) (listed bool, prunable bool, err error) {
 	out, err := runGitReadOnly(ctx, p.deps.ExecRunner, repo, "worktree", "list", "--porcelain")
 	if err != nil {
-		return false, fmt.Errorf("git worktree list in %s: %s", repo, commandErrorDetail(err, out))
+		return false, false, fmt.Errorf("git worktree list in %s: %s", repo, commandErrorDetail(err, out))
 	}
-	for _, wt := range parseWorktreePorcelain(out.Stdout) {
-		if wt.Prunable && samePathVariants(wt.Path, target) {
-			return true, nil
+	entries := parseWorktreePorcelain(out.Stdout)
+	for i, wt := range entries {
+		if i == 0 {
+			continue
+		}
+		if samePathVariants(wt.Path, target) {
+			return true, wt.Prunable, nil
 		}
 	}
-	return false, nil
+	return false, false, nil
 }
 
 // samePathVariants compares two paths lexically and, when both resolve, by
@@ -844,22 +851,28 @@ func (p *gitWorktreePrimitive) executeItem(ctx context.Context, entry registry.E
 		addDiag(Diagnostic{Level: LevelWarn, Code: CodeOutOfScope, Message: r.Error, Target: repo})
 		return r
 	}
-	if prunableNow {
-		owns, err := p.repoOwnsPrunableWorktree(ctx, repo, target)
-		if err != nil {
-			r.Status = StatusFailed
-			r.Error = err.Error()
-			if ctx.Err() == nil {
-				addDiag(Diagnostic{Level: LevelError, Code: CodeGitError, Message: err.Error(), Target: repo})
-			}
-			return r
+	// The target must be a linked worktree of repo according to its live
+	// worktree list, whether or not the checkout still exists on disk.
+	listed, listedPrunable, err := p.repoWorktreeEntry(ctx, repo, target)
+	if err != nil {
+		r.Status = StatusFailed
+		r.Error = err.Error()
+		if ctx.Err() == nil {
+			addDiag(Diagnostic{Level: LevelError, Code: CodeGitError, Message: err.Error(), Target: repo})
 		}
-		if !owns {
-			r.Status = StatusBlocked
-			r.Error = fmt.Sprintf("repository %q does not list worktree %q as prunable", repo, target)
-			addDiag(Diagnostic{Level: LevelWarn, Code: CodeWorktreeBlocked, Message: r.Error, Target: target})
-			return r
-		}
+		return r
+	}
+	if !listed {
+		r.Status = StatusBlocked
+		r.Error = fmt.Sprintf("repository %q does not list worktree %q as a linked worktree", repo, target)
+		addDiag(Diagnostic{Level: LevelWarn, Code: CodeWorktreeBlocked, Message: r.Error, Target: target})
+		return r
+	}
+	if (spec.Command == "prune" || prunableNow) && !listedPrunable {
+		r.Status = StatusBlocked
+		r.Error = fmt.Sprintf("repository %q does not list worktree %q as prunable", repo, target)
+		addDiag(Diagnostic{Level: LevelWarn, Code: CodeWorktreeBlocked, Message: r.Error, Target: target})
+		return r
 	}
 
 	runRemove := false

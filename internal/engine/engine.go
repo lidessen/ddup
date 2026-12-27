@@ -14,7 +14,6 @@ package engine
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -42,6 +41,16 @@ const DefaultCacheTTL = 5 * time.Minute
 // The context is created when the persistence step starts, not when the
 // execution starts, so a long execution cannot consume the deadline.
 const defaultAuditTimeout = 5 * time.Second
+
+// stateStore is the persistence surface the engine depends on. It is
+// implemented by *store.Store; the narrow interface keeps the atomic
+// invalidation contract explicit and lets tests wrap persistence.
+type stateStore interface {
+	RecordAudit(ctx context.Context, rec store.AuditRecord) (int64, error)
+	GetScanCacheIfFresh(ctx context.Context, key, markerKey string) (*store.ScanCacheEntry, error)
+	PutScanCacheIfFresh(ctx context.Context, key string, payload []byte, ttl time.Duration, markerKey string, scanStartedAt time.Time) (bool, error)
+	InvalidateScanCacheWithMarker(ctx context.Context, key, markerKey string, markerTime time.Time, markerTTL time.Duration) error
+}
 
 // invalidationKeyPrefix namespaces the shared-store invalidation markers that
 // let engines without a shared generation map see a mutating execution.
@@ -94,7 +103,7 @@ type Engine struct {
 	entries    []registry.Entry
 	entryIndex map[string]int
 	guard      *safety.PathGuard
-	store      *store.Store
+	store      stateStore
 	primitives *primitives.Set
 	lockPath   string
 	homeDir    string
@@ -213,13 +222,18 @@ func New(opts Options) (*Engine, error) {
 		lookupEnv = os.LookupEnv
 	}
 
+	var state stateStore
+	if opts.Store != nil {
+		state = opts.Store
+	}
+
 	return &Engine{
 		cfg:        cfg,
 		policy:     cfg.Safety.Policy(),
 		entries:    sorted,
 		entryIndex: index,
 		guard:      guard,
-		store:      opts.Store,
+		store:      state,
 		primitives: set,
 		lockPath:   lockPath,
 		homeDir:    home,
@@ -248,44 +262,16 @@ func (e *Engine) bumpGeneration(key string) {
 	e.gens[key]++
 }
 
-// invalidateScanCache drops the stored payload, records the invalidation in
-// the shared store, and bumps the key's generation in one critical section,
-// so a scan that started before the invalidation can never repopulate the
-// cache with its pre-cleanup snapshot.
+// invalidateScanCache atomically drops the stored payload and records an
+// invalidation marker in the shared store, and bumps the key's generation in
+// the same critical section. A scan that started before the invalidation can
+// therefore never repopulate the cache with its pre-cleanup snapshot, whether
+// it runs in this engine or in another engine sharing only the store.
 func (e *Engine) invalidateScanCache(ctx context.Context, key string) error {
 	e.genMu.Lock()
 	defer e.genMu.Unlock()
 	e.gens[key]++
-	if err := e.markInvalidation(ctx, key); err != nil {
-		return err
-	}
-	return e.store.InvalidateScanCache(ctx, key)
-}
-
-// markInvalidation records in the shared store that key was invalidated at
-// the engine's current time. Engines that do not share this process's
-// generation map consult the marker before caching a scan result.
-func (e *Engine) markInvalidation(ctx context.Context, key string) error {
-	at := e.now().UTC()
-	return e.store.PutScanCache(ctx, invalidationKey(key), []byte(at.Format(time.RFC3339Nano)), invalidationMarkerTTL)
-}
-
-// invalidatedSince reports whether the shared store records an invalidation
-// for key at or after since. An unreadable or unparsable marker fails closed
-// and counts as invalidated.
-func (e *Engine) invalidatedSince(ctx context.Context, key string, since time.Time) (bool, error) {
-	entry, err := e.store.GetScanCache(ctx, invalidationKey(key))
-	if err != nil {
-		if errors.Is(err, store.ErrCacheMiss) || errors.Is(err, store.ErrCacheExpired) {
-			return false, nil
-		}
-		return false, err
-	}
-	at, parseErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(entry.Payload)))
-	if parseErr != nil {
-		return true, nil
-	}
-	return !at.Before(since), nil
+	return e.store.InvalidateScanCacheWithMarker(ctx, key, invalidationKey(key), e.now().UTC(), invalidationMarkerTTL)
 }
 
 // Entries returns copies of the resolved Registry entries sorted by ID.

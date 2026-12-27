@@ -796,3 +796,49 @@ func TestDiscoverBundleIDs(t *testing.T) {
 		}
 	}
 }
+
+func TestAppBundleCaskroomSymlinkToOutsideIsNotCask(t *testing.T) {
+	set, home, _ := newTestSet(t)
+	ctx := context.Background()
+	caskroom := filepath.Join(home, "Caskroom")
+	outside := writeTestBundle(t, filepath.Join(home, "outside"), "Real.app",
+		infoPlistXML("com.example.real", "Real", "Real", "1.0.0", "100", ""))
+	versionDir := filepath.Join(caskroom, "fake", "1.0")
+	if err := os.MkdirAll(versionDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	link := filepath.Join(versionDir, "Real.app")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	roots := set.appBundle.caskroomRoots([]string{caskroom})
+	if got := caskTokenUnderRoot(roots, link); got != "" {
+		t.Fatalf("caskTokenUnderRoot(%q) = %q, want empty: the symlink's resolved target is outside the Caskroom", link, got)
+	}
+	entry := appBundleEntry("cask", &registry.AppBundleSpec{
+		ScanPaths:     []string{versionDir},
+		CaskroomPaths: []string{caskroom},
+		CheckBrewCask: true,
+	})
+	noDiag := func(Diagnostic) {}
+	token, err := set.appBundle.detectBrewCask(ctx, entry, link, "", []string{caskroom}, noDiag)
+	if err != nil {
+		t.Fatalf("detectBrewCask: %v", err)
+	}
+	if token != "" {
+		t.Fatalf("detectBrewCask = %q, want empty for a symlink escaping the declared Caskroom", token)
+	}
+
+	// Once the bundle really lives inside the declared Caskroom (no symlink)
+	// the same classification works.
+	inside := writeTestBundle(t, filepath.Join(caskroom, "real", "2.0"), "Real.app",
+		infoPlistXML("com.example.real2", "Real", "Real", "2.0.0", "200", ""))
+	token, err = set.appBundle.detectBrewCask(ctx, entry, inside, "", []string{caskroom}, noDiag)
+	if err != nil {
+		t.Fatalf("detectBrewCask inside: %v", err)
+	}
+	if token != "real" {
+		t.Fatalf("detectBrewCask inside = %q, want real", token)
+	}
+}

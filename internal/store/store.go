@@ -470,6 +470,251 @@ func (s *Store) PruneExpiredCache(ctx context.Context) (int64, error) {
 	return n, nil
 }
 
+// markerTimeLayout is the payload format of an invalidation marker: an
+// RFC3339Nano timestamp in UTC.
+const markerTimeLayout = time.RFC3339Nano
+
+// scanTx is an explicit SQLite transaction on a dedicated connection.
+type scanTx struct {
+	conn      *sql.Conn
+	committed bool
+}
+
+// beginScanTx starts a transaction with the given BEGIN mode ("BEGIN
+// IMMEDIATE" for writers, "BEGIN" for consistent read snapshots) on a
+// dedicated connection so every statement runs inside it.
+func (s *Store) beginScanTx(ctx context.Context, mode string) (*scanTx, error) {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("store: acquire connection: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, mode); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("store: %s: %w", strings.ToLower(mode), err)
+	}
+	return &scanTx{conn: conn}, nil
+}
+
+func (tx *scanTx) commit(ctx context.Context) error {
+	if _, err := tx.conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return fmt.Errorf("store: commit: %w", err)
+	}
+	tx.committed = true
+	return nil
+}
+
+// close rolls back an uncommitted transaction (with a context detached from
+// the caller's, so cancellation cannot leak a write lock) and releases the
+// connection.
+func (tx *scanTx) close(ctx context.Context) {
+	if !tx.committed {
+		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_, _ = tx.conn.ExecContext(rollbackCtx, "ROLLBACK")
+	}
+	_ = tx.conn.Close()
+}
+
+// rowQuerier is implemented by *sql.Conn and *sql.DB.
+type rowQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// markerInvalidates reports whether a live invalidation marker at markerKey
+// records an invalidation at or after since. Expired markers are ignored; an
+// unparsable marker fails closed.
+func (s *Store) markerInvalidates(ctx context.Context, q rowQuerier, markerKey string, since time.Time) (bool, error) {
+	var payload, expires string
+	err := q.QueryRowContext(ctx,
+		`SELECT payload_json, expires_at FROM scan_cache WHERE cache_key = ?`, markerKey,
+	).Scan(&payload, &expires)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("store: read invalidation marker: %w", err)
+	}
+	expiresAt, err := parseTime(expires)
+	if err != nil {
+		return false, fmt.Errorf("store: parse invalidation marker expiry: %w", err)
+	}
+	if !s.now().UTC().Before(expiresAt) {
+		return false, nil
+	}
+	at, err := time.Parse(markerTimeLayout, strings.TrimSpace(payload))
+	if err != nil {
+		return true, nil
+	}
+	return !at.Before(since), nil
+}
+
+// InvalidateScanCacheWithMarker atomically deletes the cached payload at key
+// and records an invalidation marker at markerKey carrying markerTime
+// (RFC3339Nano). If an even newer marker already exists it is kept. The delete
+// and the marker are committed together, so no reader can observe one without
+// the other.
+func (s *Store) InvalidateScanCacheWithMarker(ctx context.Context, key, markerKey string, markerTime time.Time, markerTTL time.Duration) error {
+	if strings.TrimSpace(key) == "" || strings.TrimSpace(markerKey) == "" {
+		return fmt.Errorf("store: scan cache key and marker key are required")
+	}
+	if markerTTL <= 0 {
+		return fmt.Errorf("%w: ttl must be > 0", ErrInvalidTTL)
+	}
+	tx, err := s.beginScanTx(ctx, "BEGIN IMMEDIATE")
+	if err != nil {
+		return err
+	}
+	defer tx.close(ctx)
+
+	now := s.now().UTC()
+	payload := markerTime.UTC().Format(markerTimeLayout)
+	created := formatTime(now)
+	expires := formatTime(now.Add(markerTTL))
+
+	var existingPayload, existingCreated, existingExpires string
+	err = tx.conn.QueryRowContext(ctx,
+		`SELECT payload_json, created_at, expires_at FROM scan_cache WHERE cache_key = ?`, markerKey,
+	).Scan(&existingPayload, &existingCreated, &existingExpires)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+	case err != nil:
+		return fmt.Errorf("store: read invalidation marker: %w", err)
+	default:
+		if existing, parseErr := time.Parse(markerTimeLayout, strings.TrimSpace(existingPayload)); parseErr == nil && existing.After(markerTime) {
+			// A newer marker already exists: keep its timestamp and the
+			// later of the two expiries.
+			payload = existingPayload
+			created = existingCreated
+			if existingExpires > expires {
+				expires = existingExpires
+			}
+		}
+	}
+
+	if _, err := tx.conn.ExecContext(ctx,
+		`INSERT INTO scan_cache (cache_key, payload_json, created_at, expires_at)
+			VALUES (?, ?, ?, ?)
+			ON CONFLICT(cache_key) DO UPDATE SET
+				payload_json = excluded.payload_json,
+				created_at = excluded.created_at,
+				expires_at = excluded.expires_at`,
+		markerKey, payload, created, expires,
+	); err != nil {
+		return fmt.Errorf("store: write invalidation marker: %w", err)
+	}
+	if _, err := tx.conn.ExecContext(ctx, `DELETE FROM scan_cache WHERE cache_key = ?`, key); err != nil {
+		return fmt.Errorf("store: invalidate scan cache: %w", err)
+	}
+	return tx.commit(ctx)
+}
+
+// PutScanCacheIfFresh stores payload at key unless a live invalidation marker
+// at markerKey records an invalidation at or after scanStartedAt. The marker
+// check and the write happen in one BEGIN IMMEDIATE transaction, so a scan
+// that started before an invalidation can never repopulate the cache. It
+// reports whether the payload was stored.
+func (s *Store) PutScanCacheIfFresh(ctx context.Context, key string, payload []byte, ttl time.Duration, markerKey string, scanStartedAt time.Time) (bool, error) {
+	if strings.TrimSpace(key) == "" || strings.TrimSpace(markerKey) == "" {
+		return false, fmt.Errorf("store: scan cache key and marker key are required")
+	}
+	if ttl <= 0 {
+		return false, fmt.Errorf("%w: ttl must be > 0", ErrInvalidTTL)
+	}
+	tx, err := s.beginScanTx(ctx, "BEGIN IMMEDIATE")
+	if err != nil {
+		return false, err
+	}
+	defer tx.close(ctx)
+
+	invalidated, err := s.markerInvalidates(ctx, tx.conn, markerKey, scanStartedAt)
+	if err != nil {
+		return false, err
+	}
+	if invalidated {
+		return false, nil
+	}
+	now := s.now().UTC()
+	if _, err := tx.conn.ExecContext(ctx,
+		`INSERT INTO scan_cache (cache_key, payload_json, created_at, expires_at)
+			VALUES (?, ?, ?, ?)
+			ON CONFLICT(cache_key) DO UPDATE SET
+				payload_json = excluded.payload_json,
+				created_at = excluded.created_at,
+				expires_at = excluded.expires_at`,
+		key, string(payload), formatTime(now), formatTime(now.Add(ttl)),
+	); err != nil {
+		return false, fmt.Errorf("store: put scan cache: %w", err)
+	}
+	if err := tx.commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// GetScanCacheIfFresh returns the cached entry at key unless a live
+// invalidation marker at markerKey records an invalidation at or after the
+// entry's creation time, in which case the entry is treated as invalidated
+// (removed, and reported as ErrCacheMiss). Both rows are read in one
+// transaction, so a process that crashed right after writing a start marker
+// can never leave stale cached data readable.
+func (s *Store) GetScanCacheIfFresh(ctx context.Context, key, markerKey string) (*ScanCacheEntry, error) {
+	if strings.TrimSpace(key) == "" || strings.TrimSpace(markerKey) == "" {
+		return nil, fmt.Errorf("store: scan cache key and marker key are required")
+	}
+	// BEGIN IMMEDIATE: the stale-entry cleanup may write, and taking the
+	// write lock up front avoids a read-to-write upgrade conflict.
+	tx, err := s.beginScanTx(ctx, "BEGIN IMMEDIATE")
+	if err != nil {
+		return nil, err
+	}
+	defer tx.close(ctx)
+
+	var entry ScanCacheEntry
+	var payload, created, expires string
+	err = tx.conn.QueryRowContext(ctx,
+		`SELECT cache_key, payload_json, created_at, expires_at FROM scan_cache WHERE cache_key = ?`, key,
+	).Scan(&entry.Key, &payload, &created, &expires)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrCacheMiss
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: get scan cache: %w", err)
+	}
+	entry.Payload = []byte(payload)
+	if entry.CreatedAt, err = parseTime(created); err != nil {
+		return nil, fmt.Errorf("store: parse scan cache created_at: %w", err)
+	}
+	if entry.ExpiresAt, err = parseTime(expires); err != nil {
+		return nil, fmt.Errorf("store: parse scan cache expires_at: %w", err)
+	}
+
+	expired := !s.now().UTC().Before(entry.ExpiresAt)
+	invalidated := false
+	if !expired {
+		if invalidated, err = s.markerInvalidates(ctx, tx.conn, markerKey, entry.CreatedAt); err != nil {
+			return nil, err
+		}
+	}
+	if expired || invalidated {
+		// Delete only the exact row version observed; a concurrent refresh
+		// replaces created_at/expires_at and must survive.
+		if _, delErr := tx.conn.ExecContext(ctx,
+			`DELETE FROM scan_cache WHERE cache_key = ? AND created_at = ? AND expires_at = ?`,
+			key, created, expires,
+		); delErr != nil {
+			return nil, fmt.Errorf("store: delete stale scan cache: %w", delErr)
+		}
+		if err := tx.commit(ctx); err != nil {
+			return nil, err
+		}
+		if expired {
+			return nil, ErrCacheExpired
+		}
+		return nil, ErrCacheMiss
+	}
+	return &entry, nil
+}
+
 func formatTime(t time.Time) string { return t.UTC().Format(timeLayout) }
 
 func parseTime(s string) (time.Time, error) {

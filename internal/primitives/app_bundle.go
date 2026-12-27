@@ -204,11 +204,18 @@ func (p *appBundlePrimitive) hasMASReceipt(bundlePath string) (bool, error) {
 	return !info.IsDir(), nil
 }
 
-// caskTokenUnderRoot returns the Cask token directory when path lies below one
-// of the declared Caskroom roots. Only declared roots count: a path that merely
-// contains a "Caskroom" component somewhere else is never treated as a Cask.
+// caskTokenUnderRoot returns the Cask token directory when path lies strictly
+// below one of the declared, already-resolved Caskroom roots. Symlinks are
+// resolved on path first, so a link stored inside a Caskroom that points to a
+// bundle elsewhere is never classified by its lexical location. Only declared
+// roots count: a path that merely contains a "Caskroom" component somewhere
+// else is never treated as a Cask.
 func caskTokenUnderRoot(roots []string, path string) string {
-	clean := filepath.Clean(path)
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return ""
+	}
+	clean := filepath.Clean(resolved)
 	for _, root := range roots {
 		if strings.EqualFold(root, clean) || !underPathFold(root, clean) {
 			continue
@@ -256,11 +263,6 @@ func (p *appBundlePrimitive) detectBrewCask(ctx context.Context, entry registry.
 	}
 	if token := caskTokenUnderRoot(roots, bundlePath); token != "" {
 		return token, nil
-	}
-	if resolved, err := filepath.EvalSymlinks(bundlePath); err == nil {
-		if token := caskTokenUnderRoot(roots, resolved); token != "" {
-			return token, nil
-		}
 	}
 	if bundleID == "" {
 		return "", nil

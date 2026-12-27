@@ -35,7 +35,13 @@ type scopeRoot struct {
 	// resolved is the symlink-resolved root, or for a glob root the resolved
 	// literal prefix joined with the remaining pattern.
 	resolved string
-	glob     bool
+	// lexical is the expanded, lexically cleaned root (or glob pattern).
+	lexical string
+	// link is the symlink itself as Scan sees it (resolved parent plus the
+	// link's own name) when the configured root is a symlink. Scan records
+	// such a root as a direct item without ever walking through it.
+	link string
+	glob bool
 }
 
 // newFSScope builds the scope of an fs descriptor.
@@ -65,7 +71,7 @@ func newScopeRoots(guard *safety.PathGuard, paths []string) []scopeRoot {
 			// An unexpandable root can never contain a target.
 			continue
 		}
-		root := scopeRoot{glob: hasGlobMeta(expanded)}
+		root := scopeRoot{glob: hasGlobMeta(expanded), lexical: expanded}
 		if root.glob {
 			prefix, rest := splitGlobPrefix(expanded)
 			if prefix == "" {
@@ -82,6 +88,11 @@ func newScopeRoots(guard *safety.PathGuard, paths []string) []scopeRoot {
 				continue
 			}
 			root.resolved = assessment.Resolved
+			if info, lerr := os.Lstat(expanded); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+				if parent, perr := guard.Assess(filepath.Dir(expanded)); perr == nil {
+					root.link = filepath.Join(parent.Resolved, filepath.Base(expanded))
+				}
+			}
 		}
 		roots = append(roots, root)
 	}
@@ -93,40 +104,49 @@ func (s pathScope) contains(target string) bool {
 	if s.guard == nil {
 		return false
 	}
-	resolved, isDir, ok := s.resolveTarget(target)
+	resolved, lexical, isDir, ok := s.resolveTarget(target)
 	if !ok {
 		return false
 	}
 	for _, root := range s.roots {
+		// A configured symlink root is recorded by Scan as the symlink item
+		// itself, never as something reached through it.
+		if root.link != "" && strings.EqualFold(root.link, resolved) {
+			return true
+		}
 		if !root.matches(root.resolved, resolved) {
 			continue
 		}
-		if s.accepts(root, resolved, isDir) {
+		if s.accepts(root, resolved, lexical, isDir) {
 			return true
 		}
 	}
 	return false
 }
 
-// resolveTarget returns the path used for scope comparison. A symlink is
-// compared by its resolved parent plus its own name, so deleting a symlink
-// that lives inside the root stays in scope while a file reached through a
-// symlinked directory that escapes the root does not. Everything else is
-// compared by its fully resolved path.
-func (s pathScope) resolveTarget(target string) (resolved string, isDir bool, ok bool) {
+// resolveTarget returns the resolved and lexical paths used for scope
+// comparison. A symlink is compared by its resolved parent plus its own name,
+// so deleting a symlink that lives inside the root stays in scope while a
+// file reached through a symlinked directory that escapes the root does not.
+// Everything else is compared by its fully resolved path.
+func (s pathScope) resolveTarget(target string) (resolved, lexical string, isDir bool, ok bool) {
+	expanded, err := s.guard.Expand(target)
+	if err != nil {
+		expanded = filepath.Clean(target)
+	}
 	info, lstatErr := os.Lstat(target)
 	if lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
 		parent, err := s.guard.Assess(filepath.Dir(target))
 		if err != nil {
-			return "", false, false
+			return "", "", false, false
 		}
-		return filepath.Join(parent.Resolved, filepath.Base(target)), false, true
+		return filepath.Join(parent.Resolved, filepath.Base(target)), expanded, false, true
 	}
 	assessment, err := s.guard.Assess(target)
 	if err != nil {
-		return "", false, false
+		return "", "", false, false
 	}
-	return assessment.Resolved, lstatErr == nil && info.IsDir(), true
+	return assessment.Resolved, expanded, lstatErr == nil && info.IsDir(), true
 }
 
 func (r scopeRoot) matches(root, target string) bool {
@@ -137,17 +157,20 @@ func (r scopeRoot) matches(root, target string) bool {
 }
 
 // accepts applies the descriptor's item-selection rules to a resolved target
-// that matched a root.
-func (s pathScope) accepts(root scopeRoot, target string, isDir bool) bool {
+// that matched a root. Exclude is evaluated against both the resolved and the
+// lexical path relative to the root, so an excluded symlink ancestor cannot be
+// bypassed by pointing inside the root.
+func (s pathScope) accepts(root scopeRoot, target, lexical string, isDir bool) bool {
 	if s.descendants {
 		return true
 	}
 	base := filepath.Base(target)
-	var rel string
+	var rel, lexRel string
 	depth := 0
 	if root.glob {
 		// Glob matches are never deeper than the matched path itself.
 		rel = base
+		lexRel = base
 		depth = 1
 	} else {
 		computed, err := filepath.Rel(root.resolved, target)
@@ -163,8 +186,16 @@ func (s pathScope) accepts(root scopeRoot, target string, isDir bool) bool {
 		default:
 			depth = strings.Count(rel, "/") + 1
 		}
+		if root.lexical != "" {
+			if lexComputed, lexErr := filepath.Rel(root.lexical, lexical); lexErr == nil {
+				lexRel = filepath.ToSlash(lexComputed)
+				if relEscapes(lexRel) {
+					lexRel = ""
+				}
+			}
+		}
 	}
-	if s.excluded(rel) {
+	if s.excluded(rel) || (lexRel != "" && s.excluded(lexRel)) {
 		return false
 	}
 	if len(s.patterns) > 0 && !matchesAnyPattern(s.patterns, rel, base) {
@@ -183,6 +214,10 @@ func (s pathScope) accepts(root scopeRoot, target string, isDir bool) bool {
 		return false
 	}
 	return !isDir || s.includeDirs
+}
+
+func relEscapes(rel string) bool {
+	return rel == ".." || strings.HasPrefix(rel, "../")
 }
 
 func (s pathScope) effectiveMaxDepth() int {

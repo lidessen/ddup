@@ -730,7 +730,9 @@ func TestRunBoundedStopsOnCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	const limit, n = 2, 50
+	// With a single worker the cancellation sequence is deterministic: the
+	// first task cancels, and no later task may start.
+	const limit, n = 1, 50
 	var mu sync.Mutex
 	ran := 0
 	err := runBounded(ctx, limit, n, func(_ context.Context, i int) {
@@ -746,8 +748,8 @@ func TestRunBoundedStopsOnCancellation(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if ran < 1 || ran > limit {
-		t.Fatalf("ran %d tasks after cancellation, want between 1 and %d", ran, limit)
+	if ran != 1 {
+		t.Fatalf("ran %d tasks after cancellation, want exactly 1", ran)
 	}
 }
 
@@ -2560,5 +2562,113 @@ func TestExecutePersistsAuditAfterLongExecutionWithShortAuditTimeout(t *testing.
 	}
 	if _, err := st.GetScanCache(ctx, key); !errors.Is(err, store.ErrCacheMiss) {
 		t.Errorf("scan cache was not invalidated: err = %v, want ErrCacheMiss", err)
+	}
+}
+
+func TestScanRejectsCachedPayloadWithInvalidationMarker(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	clock := newTestClock()
+	st := openStore(t, home, clock)
+
+	target := filepath.Join(home, "cache", "alpha")
+	writeFile(t, filepath.Join(target, "one.bin"), 10)
+	entry := fsEntry("alpha", registry.RiskSafe, "trash", target)
+	eng := newTestEngine(t, Options{Entries: []registry.Entry{entry}, Store: st, HomeDir: home, Now: clock.Now})
+	key := eng.scanCacheKey(entry, "darwin")
+
+	first := mustScan(t, eng, ScanRequest{UseCache: true})
+	if first.TotalItems != 1 {
+		t.Fatalf("first scan items = %d, want 1", first.TotalItems)
+	}
+
+	// Simulate a crash right after a mutating run wrote its start marker: the
+	// marker exists but the pre-cleanup payload was never deleted.
+	markerAt := clock.Now()
+	if err := st.PutScanCache(ctx, invalidationKey(key), []byte(markerAt.Format(time.RFC3339Nano)), time.Hour); err != nil {
+		t.Fatalf("PutScanCache marker: %v", err)
+	}
+	writeFile(t, filepath.Join(target, "two.bin"), 20)
+
+	second := mustScan(t, eng, ScanRequest{UseCache: true})
+	if second.Entries[0].Cached {
+		t.Fatal("cached payload with a newer invalidation marker must be treated as miss")
+	}
+	if second.TotalItems != 1 || second.TotalBytes != 30 {
+		t.Fatalf("second scan = %d items / %d bytes, want a fresh scan of the directory (1 item / 30 bytes)", second.TotalItems, second.TotalBytes)
+	}
+}
+
+// slowAuditStore delays audit writes past the persistence deadline to prove
+// cache invalidation still gets its own fresh deadline.
+type slowAuditStore struct {
+	*store.Store
+	delay time.Duration
+}
+
+func (s *slowAuditStore) RecordAudit(ctx context.Context, rec store.AuditRecord) (int64, error) {
+	time.Sleep(s.delay)
+	return s.Store.RecordAudit(ctx, rec)
+}
+
+func TestCacheInvalidationGetsOwnDeadlineAfterSlowAudit(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	clock := newTestClock()
+	st := openStore(t, home, clock)
+
+	entry := registry.Entry{
+		ID: "slow-audit", Name: "Slow Audit", Kind: registry.KindUpgrade, Category: "test",
+		Risk: registry.RiskSafe, EnabledByDefault: true,
+		Primitive: registry.PrimitiveSpec{Type: registry.PrimitiveCmd, Cmd: &registry.CmdSpec{
+			Probe: &registry.CmdProbeSpec{Command: "probe", Parser: "lines"},
+			Run:   &registry.CmdRunSpec{Command: "run"},
+		}},
+	}
+	runner := &probeRunner{run: func(ctx context.Context, cmd primitives.Command) (primitives.ExecOutput, error) {
+		if cmd.Name == "probe" {
+			return primitives.ExecOutput{Stdout: []byte("item\n")}, nil
+		}
+		return primitives.ExecOutput{Stdout: []byte("done\n")}, nil
+	}}
+	set, err := primitives.NewSet(primitives.Dependencies{HomeDir: home, ExecRunner: runner, Store: st})
+	if err != nil {
+		t.Fatalf("NewSet: %v", err)
+	}
+	eng := newTestEngine(t, Options{Entries: []registry.Entry{entry}, Primitives: set, Store: st, HomeDir: home, Now: clock.Now})
+	eng.auditTimeout = 20 * time.Millisecond
+	eng.store = &slowAuditStore{Store: st, delay: 80 * time.Millisecond}
+
+	scan := mustScan(t, eng, ScanRequest{UseCache: true})
+	key := eng.scanCacheKey(entry, scan.OS)
+	if _, err := st.GetScanCache(ctx, key); err != nil {
+		t.Fatalf("scan cache not populated: %v", err)
+	}
+	plan := mustPlan(t, eng, scan, PlanRequest{})
+
+	report, err := eng.Execute(ctx, plan, ExecuteRequest{})
+	if err == nil {
+		t.Fatal("the audit timeout must surface as an error")
+	}
+	if report == nil {
+		t.Fatal("report is nil")
+	}
+	sawAudit := false
+	for _, p := range report.Problems {
+		if p.Stage == StageCacheInvalidation {
+			t.Errorf("cache invalidation failed after slow audit: %+v", p)
+		}
+		if p.Stage == StageAudit {
+			sawAudit = true
+		}
+	}
+	if !sawAudit {
+		t.Errorf("problems = %+v, want an audit failure", report.Problems)
+	}
+	if _, err := st.GetScanCache(ctx, key); !errors.Is(err, store.ErrCacheMiss) {
+		t.Errorf("scan cache was not invalidated with its own deadline: err = %v, want ErrCacheMiss", err)
+	}
+	if _, err := st.GetScanCache(ctx, invalidationKey(key)); err != nil {
+		t.Errorf("invalidation marker missing: %v", err)
 	}
 }

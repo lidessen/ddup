@@ -1,4 +1,4 @@
-//go:build !darwin
+//go:build !darwin && !linux
 
 package primitives
 
@@ -10,8 +10,8 @@ const exclusiveRenameSupported = false
 
 var errExclusiveRenameUnsupported = errors.New("primitives: exclusive rename is not supported on this platform")
 
-// renameExclusive is unavailable outside macOS; callers fall back to the
-// portable link/reservation path.
+// renameExclusive is unavailable outside macOS and Linux; callers fall back to
+// the portable hard-link and exclusive-copy path.
 func renameExclusive(src, dst string) error {
 	return errExclusiveRenameUnsupported
 }

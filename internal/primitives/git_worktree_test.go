@@ -945,3 +945,36 @@ func TestGitWorktreePruneRequiresOwningRepository(t *testing.T) {
 		}
 	})
 }
+
+func TestGitWorktreePruneRejectsOrdinarySubdirectory(t *testing.T) {
+	set, home, _ := newTestSet(t)
+	ctx := context.Background()
+	workspaces := filepath.Join(home, "workspaces")
+	repo := filepath.Join(workspaces, "repo")
+	initTestRepo(t, repo)
+
+	// Leave prunable metadata behind so we can prove prune never ran.
+	wtPrunable := filepath.Join(workspaces, "wt-prunable")
+	addWorktree(t, repo, "feature/prunable", wtPrunable)
+	if err := os.RemoveAll(wtPrunable); err != nil {
+		t.Fatalf("RemoveAll: %v", err)
+	}
+	ordinary := filepath.Join(repo, "ordinary")
+	writeTestFile(t, filepath.Join(ordinary, "keep.txt"), "keep")
+
+	entry := gitEntry("worktrees", &registry.GitWorktreeSpec{Paths: []string{"~/workspaces"}, Command: "prune"})
+	item := Item{ID: ordinary, Target: ordinary, Metadata: map[string]string{"repo": repo}}
+	res, err := set.gitWorktree.Execute(ctx, entry, []Item{item}, ExecuteOptions{})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if res.Results[0].Status != StatusBlocked || !strings.Contains(res.Results[0].Error, "does not list") {
+		t.Fatalf("result = %+v, want blocked because the directory is not a linked worktree", res.Results[0])
+	}
+	if !pathExists(filepath.Join(ordinary, "keep.txt")) {
+		t.Error("ordinary directory was mutated")
+	}
+	if list := gitTest(t, repo, "worktree", "list", "--porcelain"); !strings.Contains(list, "prunable") {
+		t.Errorf("git worktree prune ran for an ordinary directory:\n%s", list)
+	}
+}

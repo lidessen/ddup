@@ -66,7 +66,7 @@ func (p *problemCollector) list() []Problem {
 // auditWriter serializes audit-log writes and remembers the first failure so
 // the run can stop instead of mutating further state without an audit trail.
 type auditWriter struct {
-	store   *store.Store
+	store   stateStore
 	mu      sync.Mutex
 	count   int
 	err     error
@@ -411,13 +411,12 @@ func (r *executeRun) entry(ctx context.Context, pe PlannedEntry, entry registry.
 	}
 	// From here on the entry may mutate state: every scan snapshot taken so
 	// far for this cache key is stale and must not be written back. The
-	// shared store records the invalidation too, so engines that do not share
-	// this process's generation map see it as well.
+	// payload is dropped and an invalidation marker recorded atomically in
+	// the shared store, so engines that do not share this process's
+	// generation map see it as well.
 	if !r.dryRun && e.store != nil {
-		key := e.scanCacheKey(entry, r.osName)
-		e.bumpGeneration(key)
 		r.persist(func(pctx context.Context) {
-			if err := e.markInvalidation(pctx, key); err != nil {
+			if err := e.invalidateScanCache(pctx, e.scanCacheKey(entry, r.osName)); err != nil {
 				r.problems.add(Problem{Stage: StageCacheInvalidation, EntryID: entry.ID, Err: err})
 			}
 		})
@@ -426,9 +425,12 @@ func (r *executeRun) entry(ctx context.Context, pe PlannedEntry, entry registry.
 
 	// A primitive may return a partial result together with an error (for
 	// example cancellation after the first item already mutated disk). Every
-	// completed item is audited and the cache is invalidated regardless, with
-	// a fresh bounded context created only now so a long execution cannot
-	// consume the persistence deadline.
+	// completed item is audited and the cache is invalidated regardless.
+	//
+	// Audit persistence and cache invalidation each get their own fresh,
+	// bounded, detached context created after execution returned, so a long
+	// execution cannot consume either deadline and slow audit writes cannot
+	// exhaust the invalidation deadline.
 	r.persist(func(pctx context.Context) {
 		if res != nil {
 			out.Results = res.Results
@@ -450,6 +452,8 @@ func (r *executeRun) entry(ctx context.Context, pe PlannedEntry, entry registry.
 			r.recordItem(pctx, entry, mode, primitives.Item{ID: entry.ID, Title: entry.Name},
 				intendedAction(entry, primitives.Item{}, mode), status, "", 0, "", "")
 		}
+	})
+	r.persist(func(pctx context.Context) {
 		r.invalidateCache(pctx, entry)
 	})
 

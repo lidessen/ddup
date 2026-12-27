@@ -398,10 +398,10 @@ type scanFingerprint struct {
 }
 
 // readScanCache returns a cached scan result, or nil when the cache misses,
-// is expired, or holds an unusable payload. Read failures are reported as
-// engine diagnostics and never fail the scan.
+// is expired, was invalidated by a marker, or holds an unusable payload. Read
+// failures are reported as engine diagnostics and never fail the scan.
 func (e *Engine) readScanCache(ctx context.Context, key, entryID string) (*primitives.ScanResult, []primitives.Diagnostic) {
-	entry, err := e.store.GetScanCache(ctx, key)
+	entry, err := e.store.GetScanCacheIfFresh(ctx, key, invalidationKey(key))
 	if err != nil {
 		if errors.Is(err, store.ErrCacheMiss) || errors.Is(err, store.ErrCacheExpired) {
 			return nil, nil
@@ -427,11 +427,13 @@ func (e *Engine) readScanCache(ctx context.Context, key, entryID string) (*primi
 
 // writeScanCache stores a fresh scan result, but only while neither this
 // engine's generation nor the shared store's invalidation marker says the
-// snapshot is stale. A mutating execution bumps the generation and records a
-// marker before it runs and again when it invalidates the stored payload, so
-// an in-flight scan (in this engine or in another engine sharing the store)
-// can never repopulate the cache with pre-cleanup state. Write failures are
-// reported as engine diagnostics and never fail the scan.
+// snapshot is stale. A mutating execution bumps the generation and atomically
+// deletes the payload plus records a marker before it runs and again when it
+// finishes, and the store checks the marker and writes the payload in one
+// transaction, so an in-flight scan (in this engine or in another engine
+// sharing only the store) can never repopulate the cache with pre-cleanup
+// state. Write failures are reported as engine diagnostics and never fail the
+// scan.
 func (e *Engine) writeScanCache(ctx context.Context, key string, gen uint64, scanStartedAt time.Time, res *primitives.ScanResult, ttl time.Duration) *primitives.Diagnostic {
 	if ttl <= 0 {
 		ttl = DefaultCacheTTL
@@ -452,21 +454,7 @@ func (e *Engine) writeScanCache(ctx context.Context, key string, gen uint64, sca
 		// while the scan was running.
 		return nil
 	}
-	invalidated, err := e.invalidatedSince(ctx, key, scanStartedAt)
-	if err != nil {
-		// Fail closed: an unreadable marker must never lead to caching a
-		// possibly stale snapshot.
-		return &primitives.Diagnostic{
-			Level:   primitives.LevelWarn,
-			Code:    CodeScanCacheWriteFailed,
-			Message: err.Error(),
-			Target:  res.EntryID,
-		}
-	}
-	if invalidated {
-		return nil
-	}
-	if err := e.store.PutScanCache(ctx, key, payload, ttl); err != nil {
+	if _, err := e.store.PutScanCacheIfFresh(ctx, key, payload, ttl, invalidationKey(key), scanStartedAt); err != nil {
 		return &primitives.Diagnostic{
 			Level:   primitives.LevelWarn,
 			Code:    CodeScanCacheWriteFailed,

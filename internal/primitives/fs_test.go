@@ -1017,3 +1017,115 @@ func TestFSExecuteCancellationReturnsCompletedResults(t *testing.T) {
 		t.Error("unexpected filesystem state after cancellation")
 	}
 }
+
+func TestFSExplicitSymlinkRootScanThenExecute(t *testing.T) {
+	ctx := context.Background()
+	set, home, _ := newTestSet(t)
+	target := filepath.Join(home, "cache", "data")
+	writeTestFile(t, filepath.Join(target, "one.bin"), "data")
+	link := filepath.Join(home, "cache-link")
+	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	entry := fsEntry("link-root", "Link Root", &registry.FSSpec{
+		Paths:  []string{"~/cache-link"},
+		Action: "trash",
+	})
+	scan, err := set.fs.Scan(ctx, entry)
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if len(scan.Items) != 1 || scan.Items[0].Target != link {
+		t.Fatalf("scan items = %+v, want the symlink itself as a direct item", scan.Items)
+	}
+
+	res, err := set.fs.Execute(ctx, entry, scan.Items, ExecuteOptions{DeletionMode: safety.DeletionTrash})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if len(res.Results) != 1 || res.Results[0].Status != StatusOK {
+		t.Fatalf("execute results = %+v, want the scanned symlink trashed", res.Results)
+	}
+	if pathExists(link) {
+		t.Error("symlink root still exists after trashing")
+	}
+	if !pathExists(filepath.Join(target, "one.bin")) {
+		t.Error("the symlink's referent was mutated instead of the link itself")
+	}
+	if res.Results[0].TrashPath == "" || !pathExists(res.Results[0].TrashPath) {
+		t.Errorf("TrashPath = %q not present", res.Results[0].TrashPath)
+	}
+}
+
+func TestFSExcludedSymlinkAncestorBlocksExecute(t *testing.T) {
+	ctx := context.Background()
+	set, home, _ := newTestSet(t)
+	cache := filepath.Join(home, "cache")
+	real := filepath.Join(cache, "real")
+	writeTestFile(t, filepath.Join(real, "file.txt"), "keep")
+	link := filepath.Join(cache, "skip-link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	target := filepath.Join(link, "file.txt")
+
+	entry := fsEntry("cache", "Cache", &registry.FSSpec{
+		Paths:    []string{cache},
+		Patterns: []string{"*.txt"},
+		Exclude:  []string{"skip-link"},
+		Action:   "trash",
+	})
+	res, err := set.fs.Execute(ctx, entry, []Item{{ID: target, Target: target}}, ExecuteOptions{DeletionMode: safety.DeletionTrash})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if res.Results[0].Status != StatusBlocked {
+		t.Fatalf("target through an excluded symlink ancestor = %+v, want blocked", res.Results[0])
+	}
+	if !pathExists(filepath.Join(real, "file.txt")) {
+		t.Fatal("file below the excluded ancestor was removed")
+	}
+
+	// Control: without the exclude the same target is in scope.
+	open := fsEntry("cache", "Cache", &registry.FSSpec{
+		Paths:    []string{cache},
+		Patterns: []string{"*.txt"},
+		Action:   "trash",
+	})
+	res, err = set.fs.Execute(ctx, open, []Item{{ID: target, Target: target}}, ExecuteOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("Execute control: %v", err)
+	}
+	if res.Results[0].Status != StatusDryRun {
+		t.Fatalf("control result = %+v, want dry_run", res.Results[0])
+	}
+}
+
+func TestTrashKeepsExactBasenameWhenFree(t *testing.T) {
+	set, home, trashDir := newTestSet(t)
+	file := filepath.Join(home, "data", "report.txt")
+	writeTestFile(t, file, "report")
+	fileEntry := fsEntry("file", "File", &registry.FSSpec{Paths: []string{file}, Action: "trash"})
+	res, err := set.fs.Execute(context.Background(), fileEntry, []Item{{ID: file, Target: file}}, ExecuteOptions{DeletionMode: safety.DeletionTrash})
+	if err != nil {
+		t.Fatalf("Execute file: %v", err)
+	}
+	if want := filepath.Join(trashDir, "report.txt"); res.Results[0].TrashPath != want {
+		t.Errorf("file TrashPath = %q, want %q", res.Results[0].TrashPath, want)
+	}
+
+	dir := filepath.Join(home, "data", "bundle")
+	writeTestFile(t, filepath.Join(dir, "inner.txt"), "inner")
+	dirEntry := fsEntry("dir", "Dir", &registry.FSSpec{Paths: []string{dir}, Action: "trash"})
+	res, err = set.fs.Execute(context.Background(), dirEntry, []Item{{ID: dir, Target: dir}}, ExecuteOptions{DeletionMode: safety.DeletionTrash})
+	if err != nil {
+		t.Fatalf("Execute dir: %v", err)
+	}
+	if want := filepath.Join(trashDir, "bundle"); res.Results[0].TrashPath != want {
+		t.Errorf("dir TrashPath = %q, want %q", res.Results[0].TrashPath, want)
+	}
+}
