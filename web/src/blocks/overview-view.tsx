@@ -3,7 +3,6 @@ import { mapSignal, signal } from "meowjsx/signal";
 import {
   conciseDiagnosticText,
   cpuUsageAvailable,
-  degradedCapabilities,
   diagnosticClauses,
   formatBytes,
   formatFixed,
@@ -18,6 +17,7 @@ import {
   gpuAvailable,
   gpuDegradedText,
   healthBreakdownRows,
+  healthDiagnosticEntries,
   healthTierKey,
   sortedProcesses,
   statusLabel,
@@ -377,7 +377,7 @@ function HealthHero({ snapshot: snap }: { snapshot: Snapshot }) {
   const health = snap.health;
   const host = snap.host;
   const rows = healthBreakdownRows(health.breakdown);
-  const degraded = degradedCapabilities(snap);
+  const degraded = healthDiagnosticEntries(snap);
   return (
     <section class="panel health-hero" data-tier={healthTierKey(health.tier)} aria-label="Health score">
       <div class="health-main">

@@ -169,31 +169,38 @@ function clampPercentValue(value: number): number {
   return Math.min(100, Math.max(0, value));
 }
 
-/** Pure coordinate math for the sparkline. Percentages are clamped to 0..100,
- * quantized to display precision, and normalized to the chart's padded box.
- * Zero and flat series render a clean horizontal line (zero on the bottom
- * baseline) instead of a jagged polyline. */
+/** Pure coordinate math for the sparkline. Percentages are clamped to 0..100
+ * and normalized to the chart's padded box while preserving raw fractional
+ * values, so fractional non-zero trends stay smooth. A series whose samples
+ * all display as 0% (exact zeros or sub-percent idle noise) renders on the
+ * bottom zero baseline instead of being stretched full-height, and a flat
+ * series sits at its honest percentage. */
 export function sparklineGeometry(values: number[], width = 118, height = 30): SparklineGeometry {
   const baseline = Math.max(SPARKLINE_PADDING, height - SPARKLINE_PADDING);
   const top = Math.min(baseline, SPARKLINE_PADDING);
   if (values.length < 2) {
     return { width, height, top, baseline, flat: true, points: [] };
   }
-  const samples = values.map(value => Math.round(clampPercentValue(value) / SPARKLINE_DISPLAY_QUANTUM) * SPARKLINE_DISPLAY_QUANTUM);
+  const samples = values.map(clampPercentValue);
+  const allDisplayZero = samples.every(
+    value => Math.round(value / SPARKLINE_DISPLAY_QUANTUM) * SPARKLINE_DISPLAY_QUANTUM === 0,
+  );
   const lo = Math.min(...samples);
   const hi = Math.max(...samples);
-  const span = hi - lo;
-  const flat = span === 0;
+  const flat = allDisplayZero || hi === lo;
   const usable = Math.max(0, baseline - top);
   const points = samples.map((value, index) => {
     const x = (index / (samples.length - 1)) * width;
-    // A flat series has no range to normalize: zero sits on the bottom
-    // baseline and a flat non-zero series sits at its honest percentage.
-    const y = flat
-      ? value <= 0
-        ? baseline
-        : baseline - (value / 100) * usable
-      : baseline - ((value - lo) / span) * usable;
+    let y: number;
+    if (allDisplayZero) {
+      y = baseline;
+    } else if (flat) {
+      // A flat non-zero series has no range to normalize: it sits at its
+      // honest percentage height.
+      y = baseline - (value / 100) * usable;
+    } else {
+      y = baseline - ((value - lo) / (hi - lo)) * usable;
+    }
     return { x, y: Math.min(baseline, Math.max(top, y)) };
   });
   return { width, height, top, baseline, flat, points };

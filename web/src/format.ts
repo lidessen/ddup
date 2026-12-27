@@ -242,6 +242,38 @@ export function degradedCapabilities(snapshot: Snapshot): DegradedCapability[] {
   return rows;
 }
 
+const DEGRADED_INPUT_CAPABILITY_KEYS: Record<string, string> = {
+  cpu_usage: "cpu-usage",
+};
+
+/** Degraded capabilities plus explicit health.degraded_inputs scoring
+ * exclusions. An input already represented by a degraded capability is merged
+ * into that entry instead of listed twice. */
+export function healthDiagnosticEntries(snapshot: Snapshot): DegradedCapability[] {
+  const rows = degradedCapabilities(snapshot);
+  const byKey = new Map(rows.map(row => [row.key, row]));
+  const seenInputs = new Set<string>();
+  for (const input of snapshot.health.degraded_inputs ?? []) {
+    if (seenInputs.has(input)) continue;
+    seenInputs.add(input);
+    const label = DEGRADED_INPUT_LABELS[input] ?? input.replace(/_/g, " ");
+    const exclusion = `${label} — excluded from health score`;
+    const capabilityKey = DEGRADED_INPUT_CAPABILITY_KEYS[input];
+    const existing = capabilityKey ? byKey.get(capabilityKey) : undefined;
+    if (existing) {
+      existing.diagnostic = existing.diagnostic ? `${exclusion}. ${existing.diagnostic}` : exclusion;
+      continue;
+    }
+    rows.push({
+      key: `input-${input}`,
+      label,
+      status: "unavailable",
+      diagnostic: "Excluded from the health score because this input was not measured.",
+    });
+  }
+  return rows;
+}
+
 /** Splits a joined capability diagnostic (for example
  * "load average unavailable; CPU temperature unavailable") into the individual
  * clauses so a collapsed disclosure can count and list them honestly. */

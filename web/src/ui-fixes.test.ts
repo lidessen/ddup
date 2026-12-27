@@ -127,11 +127,36 @@ describe("sparkline geometry", () => {
   });
 
   test("sub-percent idle noise displayed as 0% stays flat at the zero baseline", () => {
-    const geometry = sparklineGeometry([0, 0.04, 0, 0.02, 0.01], 118, 30);
-    expect(geometry.flat).toBe(true);
-    const ys = geometry.points.map(point => point.y);
-    expect(new Set(ys).size).toBe(1);
-    expect(ys[0]).toBe(30 - SPARKLINE_PADDING);
+    for (const values of [
+      [0, 0.04, 0, 0.02, 0.01],
+      [0.0, 0.2, 0.4, 0.1],
+    ]) {
+      const geometry = sparklineGeometry(values, 118, 30);
+      expect(geometry.flat).toBe(true);
+      const ys = geometry.points.map(point => point.y);
+      expect(new Set(ys).size).toBe(1);
+      expect(ys[0]).toBe(30 - SPARKLINE_PADDING);
+    }
+  });
+
+  test("fractional non-zero series keep smooth monotonic coordinates without step quantization", () => {
+    for (const values of [
+      [18.1, 18.2, 18.4],
+      [18.4, 18.5, 18.6],
+    ]) {
+      const geometry = sparklineGeometry(values, 118, 30);
+      expect(geometry.flat).toBe(false);
+      const ys = geometry.points.map(point => point.y);
+      expect(new Set(ys).size).toBe(values.length);
+      for (let i = 1; i < ys.length; i += 1) {
+        // Higher utilization draws higher on the chart (smaller y).
+        expect(ys[i]).toBeLessThan(ys[i - 1]);
+      }
+      // Fractional deltas remain proportional instead of collapsing to a
+      // single full-height step.
+      const expectedRatio = (values[1] - values[0]) / (values[2] - values[1]);
+      expect(Math.abs((ys[0] - ys[1]) / (ys[1] - ys[2]) - expectedRatio)).toBeLessThan(1e-6);
+    }
   });
 
   test("flat non-zero, single-point, empty and non-finite edge cases stay honest", () => {
@@ -269,6 +294,47 @@ describe("overview degraded hierarchy", () => {
     expect(expanded).toContain('id="overview-health-degraded-panel"');
     expect(expanded).toContain("fan speed unavailable zero-root");
     expect(expanded).toContain("CPU temperature unavailable");
+  });
+
+  test("System Health disclosure includes scoring exclusions and dedupes capability entries", async () => {
+    await refreshTelemetry();
+    const base = snapshot.value!;
+    applySnapshot(
+      deferredSnapshot(base, draft => {
+        draft.cpu.status = "degraded";
+        draft.cpu.usage_available = false;
+        draft.cpu.diagnostic = "CPU temperature unavailable";
+        draft.gpu.status = "degraded";
+        draft.gpu.diagnostic = "GPU tiler utilization unavailable";
+        draft.health.degraded_inputs = ["cpu_usage", "cpu_usage", "custom_input"];
+      }),
+    );
+
+    const collapsed = renderToHtml(h(OverviewView, null));
+    const healthCollapsed = collapsed.slice(
+      collapsed.indexOf('class="panel health-hero"'),
+      collapsed.indexOf('data-metric="cpu"'),
+    );
+    expect(healthCollapsed).toContain('data-disclosure="overview-health-degraded"');
+    expect(healthCollapsed).toContain('data-expanded="false"');
+    expect(healthCollapsed).toContain('id="overview-health-degraded-panel" hidden');
+    expect(healthCollapsed).toContain("4 limited inputs");
+
+    toggleDisclosure("overview-health-degraded");
+    const expanded = renderToHtml(h(OverviewView, null));
+    const healthExpanded = expanded.slice(
+      expanded.indexOf('class="panel health-hero"'),
+      expanded.indexOf('data-metric="cpu"'),
+    );
+    expect(healthExpanded).toContain('data-disclosure="overview-health-degraded" data-expanded="true"');
+    expect(healthExpanded).not.toContain('id="overview-health-degraded-panel" hidden');
+    expect(healthExpanded).toContain("CPU usage not measured");
+    expect(healthExpanded).toContain("excluded from health score");
+    expect(healthExpanded).toContain("custom input");
+    expect(healthExpanded).toContain("GPU tiler utilization unavailable");
+    // cpu_usage is merged into the existing CPU usage capability row instead
+    // of being listed twice.
+    expect(healthExpanded.split("CPU usage not measured").length - 1).toBe(1);
   });
 
   test("popover keeps compact cells metric-first with collapsed diagnostics", async () => {
