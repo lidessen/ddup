@@ -282,11 +282,8 @@ func (s pathScope) accepts(root scopeRoot, target, lexical string, isDir bool) b
 			depth = strings.Count(rel, "/") + 1
 		}
 		if root.lexical != "" {
-			if lexComputed, lexErr := filepath.Rel(root.lexical, lexical); lexErr == nil {
-				lexRel = filepath.ToSlash(lexComputed)
-				if relEscapes(lexRel) {
-					lexRel = ""
-				}
+			if computedLex, ok := relativeUnder(root.lexical, lexical); ok {
+				lexRel = computedLex
 			}
 		}
 	}
@@ -313,6 +310,44 @@ func (s pathScope) accepts(root scopeRoot, target, lexical string, isDir bool) b
 
 func relEscapes(rel string) bool {
 	return rel == ".." || strings.HasPrefix(rel, "../")
+}
+
+// relativeUnder returns target's slash-separated path relative to root.
+// Exact containment is the fast path; a case-only prefix difference is
+// accepted only when the target's prefix is the same on-disk directory inode
+// as root (case-insensitive filesystems), mirroring samePathContained. It
+// returns false when target is not under root.
+func relativeUnder(root, target string) (string, bool) {
+	if underPath(root, target) {
+		rel, err := filepath.Rel(root, target)
+		if err != nil {
+			return "", false
+		}
+		return filepath.ToSlash(rel), true
+	}
+	if !underPathFold(root, target) {
+		return "", false
+	}
+	prefix, ok := ancestorAtRootDepth(root, target)
+	if !ok {
+		return "", false
+	}
+	rootInfo, err := os.Stat(root)
+	if err != nil {
+		return "", false
+	}
+	prefixInfo, err := os.Stat(prefix)
+	if err != nil {
+		return "", false
+	}
+	if !os.SameFile(rootInfo, prefixInfo) {
+		return "", false
+	}
+	rest := strings.TrimPrefix(target[len(prefix):], string(filepath.Separator))
+	if rest == "" {
+		return ".", true
+	}
+	return filepath.ToSlash(rest), true
 }
 
 func (s pathScope) effectiveMaxDepth() int {

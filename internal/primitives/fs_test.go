@@ -1127,6 +1127,21 @@ func TestFSExcludedSymlinkAncestorBlocksExecute(t *testing.T) {
 	if res.Results[0].Status != StatusDryRun {
 		t.Fatalf("control result = %+v, want dry_run", res.Results[0])
 	}
+
+	// An alternate-case spelling of the root (possible on a case-insensitive
+	// filesystem) must still run the lexical Exclude check instead of being
+	// mistaken for an escaped path relative to the root.
+	altTarget := filepath.Join(home, "Cache", "skip-link", "file.txt")
+	res, err = set.fs.Execute(ctx, entry, []Item{{ID: altTarget, Target: altTarget}}, ExecuteOptions{DeletionMode: safety.DeletionTrash})
+	if err != nil {
+		t.Fatalf("Execute alternate case: %v", err)
+	}
+	if res.Results[0].Status != StatusBlocked {
+		t.Fatalf("alternate-case target through an excluded symlink ancestor = %+v, want blocked", res.Results[0])
+	}
+	if !pathExists(filepath.Join(real, "file.txt")) {
+		t.Fatal("file below the excluded ancestor was removed via an alternate-case spelling")
+	}
 }
 
 func TestTrashKeepsExactBasenameWhenFree(t *testing.T) {
