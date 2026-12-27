@@ -6,18 +6,47 @@ import (
 	"os"
 
 	"github.com/lidessen/ddup/internal/cli"
+	"github.com/lidessen/ddup/internal/tui"
 )
 
 const version = "2.0.0-dev"
 
 func main() {
-	// Stage 2 plugs the Bubble Tea TUI into cli.Options.TUIRunner; leaving it
-	// nil in Stage 1 makes interactive TUI launches fail with a clear
-	// ErrTUINotImplemented error.
 	opts := cli.Options{
-		Version: version,
+		Version:   version,
+		TUIRunner: runTUI,
 	}
 	if err := cli.Execute(context.Background(), opts); err != nil {
 		os.Exit(1)
 	}
+}
+
+// runTUI adapts the shared-core dependency bundle handed over by internal/cli
+// into the TUI's own options. It keeps internal/tui independent of the CLI
+// package and preserves nil collaborators so the TUI can degrade explicitly.
+func runTUI(ctx context.Context, deps cli.TUIDeps) error {
+	opts := tui.Options{
+		Config:       deps.Config,
+		ConfigPath:   deps.ConfigPath,
+		ConfigExists: deps.ConfigExists,
+		Entries:      deps.Entries,
+		StorePath:    deps.StorePath,
+		HomeDir:      deps.HomeDir,
+		TrashDir:     deps.TrashDir,
+		Version:      deps.Version,
+		Now:          deps.Now,
+	}
+	if deps.Engine != nil {
+		opts.Engine = deps.Engine
+	}
+	if deps.Store != nil {
+		opts.Store = deps.Store
+	}
+	if deps.Monitor != nil {
+		opts.Monitor = deps.Monitor
+	}
+	if deps.Awake != nil {
+		opts.Awake = deps.Awake
+	}
+	return tui.Run(ctx, opts)
 }
