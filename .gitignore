@@ -26,6 +26,11 @@ coverage/
 *.coverprofile
 *.prof
 
+# DDUP Desktop App (MyGo) local build outputs
+web/node_modules/
+cmd/ddup-app/build/
+cmd/ddup-app/.mygo/
+
 # Editors / local overrides
 .idea/
 .vscode/
