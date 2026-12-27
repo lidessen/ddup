@@ -11,7 +11,9 @@ func newTestGuard(t *testing.T, extra ...string) (*PathGuard, string) {
 	t.Helper()
 	home := t.TempDir()
 	// Resolve the temp dir so assertions can compare against stable paths
-	// (on macOS t.TempDir() lives under /var -> /private/var).
+	// (on macOS t.TempDir() may live under a symlinked parent such as
+	// /tmp -> /private/tmp or /var -> /private/var). The guard itself is
+	// configured with the raw temp dir so lexical expansion is exercised.
 	resolvedHome, err := filepath.EvalSymlinks(home)
 	if err != nil {
 		t.Fatalf("EvalSymlinks(home): %v", err)
@@ -134,8 +136,12 @@ func TestPathGuardInvalidInputs(t *testing.T) {
 }
 
 func TestPathGuardExpand(t *testing.T) {
-	g, home := newTestGuard(t)
+	g, resolvedHome := newTestGuard(t)
 
+	// Expand is lexical: it uses the guard's configured home without resolving
+	// symlinks in it (e.g. a temp dir under /tmp -> /private/tmp or
+	// /var -> /private/var).
+	home := g.HomeDir()
 	cases := map[string]string{
 		"~":                              home,
 		"~/Library/Caches":               filepath.Join(home, "Library", "Caches"),
@@ -157,6 +163,80 @@ func TestPathGuardExpand(t *testing.T) {
 	if _, err := g.Expand("relative"); !errors.Is(err, ErrRelativePath) {
 		t.Errorf("Expand(relative) = %v, want ErrRelativePath", err)
 	}
+
+	// Assessment resolves symlinks separately from lexical expansion.
+	a, err := g.Assess("~")
+	if err != nil {
+		t.Fatalf("Assess(~) error: %v", err)
+	}
+	if a.Expanded != home {
+		t.Errorf("Assess(~).Expanded = %q, want %q", a.Expanded, home)
+	}
+	if a.Resolved != resolvedHome {
+		t.Errorf("Assess(~).Resolved = %q, want %q", a.Resolved, resolvedHome)
+	}
+
+	t.Run("symlinked home", func(t *testing.T) {
+		base := t.TempDir()
+		realHome := filepath.Join(base, "real-home")
+		linkHome := filepath.Join(base, "link-home")
+		mustMkdirAll(t, realHome)
+		mustSymlink(t, realHome, linkHome)
+
+		resolvedRealHome, err := filepath.EvalSymlinks(realHome)
+		if err != nil {
+			t.Fatalf("EvalSymlinks(realHome): %v", err)
+		}
+		symlinked, err := NewPathGuard(Options{HomeDir: linkHome})
+		if err != nil {
+			t.Fatalf("NewPathGuard: %v", err)
+		}
+		if got := symlinked.HomeDir(); got != linkHome {
+			t.Errorf("HomeDir() = %q, want lexically cleaned %q", got, linkHome)
+		}
+
+		cases := map[string]string{
+			"~":                linkHome,
+			"~/Library/Caches": filepath.Join(linkHome, "Library", "Caches"),
+			"$HOME/foo":        filepath.Join(linkHome, "foo"),
+			"${HOME}/bar":      filepath.Join(linkHome, "bar"),
+		}
+		for in, want := range cases {
+			got, err := symlinked.Expand(in)
+			if err != nil {
+				t.Errorf("Expand(%q) error: %v", in, err)
+				continue
+			}
+			if got != want {
+				t.Errorf("Expand(%q) = %q, want lexical %q", in, got, want)
+			}
+		}
+
+		a, err := symlinked.Assess("~/Documents/secret.txt")
+		if err != nil {
+			t.Fatalf("Assess(~/Documents/secret.txt) error: %v", err)
+		}
+		if a.Allowed || a.Reason != "subtree" {
+			t.Errorf("Assess(~/Documents/secret.txt) = (%+v), want blocked subtree", a)
+		}
+		if want := filepath.Join(linkHome, "Documents", "secret.txt"); a.Expanded != want {
+			t.Errorf("Assess(~/Documents/secret.txt).Expanded = %q, want %q", a.Expanded, want)
+		}
+		if want := filepath.Join(resolvedRealHome, "Documents", "secret.txt"); a.Resolved != want {
+			t.Errorf("Assess(~/Documents/secret.txt).Resolved = %q, want %q", a.Resolved, want)
+		}
+
+		a, err = symlinked.Assess("~/Library/Caches/com.example.app")
+		if err != nil {
+			t.Fatalf("Assess(~/Library/Caches/com.example.app) error: %v", err)
+		}
+		if !a.Allowed {
+			t.Errorf("Assess(~/Library/Caches/com.example.app) blocked by %s %q, want allowed", a.Reason, a.Matched)
+		}
+		if want := filepath.Join(resolvedRealHome, "Library", "Caches", "com.example.app"); a.Resolved != want {
+			t.Errorf("Assess(~/Library/Caches/com.example.app).Resolved = %q, want %q", a.Resolved, want)
+		}
+	})
 }
 
 func TestPathGuardSymlinkEscape(t *testing.T) {

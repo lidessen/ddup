@@ -63,6 +63,8 @@ func (e *ProtectedPathError) Unwrap() error { return ErrProtectedPath }
 // Options configures a PathGuard.
 type Options struct {
 	// HomeDir is the user's home directory. Defaults to os.UserHomeDir.
+	// It is stored as an absolute, lexically cleaned path without resolving
+	// symlinks; guard evaluation resolves symlinks separately.
 	HomeDir string
 	// ExtraProtectedPaths are additive protections from user configuration.
 	// They can only add protection; they can never remove core defaults.
@@ -172,7 +174,8 @@ func NewPathGuard(opts Options) (*PathGuard, error) {
 	return g, nil
 }
 
-// HomeDir returns the guard's normalized home directory.
+// HomeDir returns the guard's absolute, lexically cleaned home directory.
+// Symlinks in the configured home path are not resolved.
 func (g *PathGuard) HomeDir() string { return g.home }
 
 // ExactProtectedRoots returns a copy of the exact-protected roots.
@@ -185,7 +188,9 @@ func (g *PathGuard) SubtreeProtectedRoots() []string {
 	return append([]string(nil), g.subtree...)
 }
 
-// Expand expands ~/$HOME and lexically cleans the path.
+// Expand expands ~/$HOME using the guard's home directory and lexically cleans
+// the path. It does not resolve symlinks; use Assess for symlink-resolved
+// evaluation.
 func (g *PathGuard) Expand(path string) (string, error) {
 	return expandPath(path, g.home)
 }
