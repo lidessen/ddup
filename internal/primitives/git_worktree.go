@@ -1,0 +1,829 @@
+package primitives
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/lidessen/ddup/internal/registry"
+)
+
+const defaultGitMaxDepth = 3
+
+type gitWorktreePrimitive struct {
+	deps Dependencies
+}
+
+type porcelainWorktree struct {
+	Path        string
+	HEAD        string
+	Branch      string
+	Detached    bool
+	Bare        bool
+	Prunable    bool
+	PruneReason string
+	Locked      bool
+}
+
+const (
+	repoNone = iota
+	repoMain
+	repoLinked
+)
+
+func gitSpecFor(entry registry.Entry) (*registry.GitWorktreeSpec, error) {
+	if entry.Primitive.GitWorktree == nil || entry.Primitive.Type != registry.PrimitiveGitWorktree {
+		return nil, fmt.Errorf("%w: entry %q: missing git_worktree spec", ErrInvalidSpec, entry.ID)
+	}
+	return entry.Primitive.GitWorktree, nil
+}
+
+func runGit(ctx context.Context, runner ExecRunner, dir string, args ...string) (ExecOutput, error) {
+	full := make([]string, 0, len(args)+2)
+	full = append(full, "-C", dir)
+	full = append(full, args...)
+	return runDirect(ctx, runner, Command{Name: "git", Args: full})
+}
+
+func parseWorktreePorcelain(data []byte) []porcelainWorktree {
+	var out []porcelainWorktree
+	var cur *porcelainWorktree
+	for _, rawLine := range strings.Split(string(data), "\n") {
+		line := strings.TrimRight(rawLine, "\r")
+		if strings.TrimSpace(line) == "" {
+			if cur != nil {
+				out = append(out, *cur)
+				cur = nil
+			}
+			continue
+		}
+		key, val, _ := strings.Cut(line, " ")
+		if key == "worktree" {
+			if cur != nil {
+				out = append(out, *cur)
+			}
+			cur = &porcelainWorktree{Path: val}
+			continue
+		}
+		if cur == nil {
+			continue
+		}
+		switch key {
+		case "HEAD":
+			cur.HEAD = val
+		case "branch":
+			cur.Branch = strings.TrimPrefix(val, "refs/heads/")
+		case "detached":
+			cur.Detached = true
+		case "bare":
+			cur.Bare = true
+		case "prunable":
+			cur.Prunable = true
+			cur.PruneReason = val
+		case "locked":
+			cur.Locked = true
+		}
+	}
+	if cur != nil {
+		out = append(out, *cur)
+	}
+	return out
+}
+
+func repoKind(dir string) int {
+	info, err := os.Stat(filepath.Join(dir, ".git"))
+	if err != nil {
+		return repoNone
+	}
+	if info.IsDir() {
+		return repoMain
+	}
+	return repoLinked
+}
+
+func boolDefault(p *bool, def bool) bool {
+	if p == nil {
+		return def
+	}
+	return *p
+}
+
+func boolStr(b bool) string {
+	if b {
+		return "true"
+	}
+	return "false"
+}
+
+func isZeroSHA(sha string) bool {
+	return strings.Trim(sha, "0") == ""
+}
+
+func newestTime(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
+func isExitError(err error) bool {
+	var ee *ExitError
+	return errors.As(err, &ee)
+}
+
+func commandErrorDetail(err error, out ExecOutput) string {
+	if err == nil {
+		return ""
+	}
+	detail := strings.TrimSpace(combineOutput(out))
+	var ee *ExitError
+	if errors.As(err, &ee) {
+		msg := fmt.Sprintf("exit status %d", ee.Code)
+		if detail != "" {
+			msg += ": " + detail
+		}
+		return msg
+	}
+	if detail != "" {
+		return err.Error() + ": " + detail
+	}
+	return err.Error()
+}
+
+func gitActionForCommand(command string) string {
+	switch command {
+	case "prune":
+		return ActionWorktreePrune
+	case "remove":
+		return ActionWorktreeRemove
+	default:
+		return ActionWorktreeRemoveAndPrune
+	}
+}
+
+// discoverRepos walks spec.Paths for main Git repositories, skipping linked
+// worktrees so repositories are never double-counted.
+func (p *gitWorktreePrimitive) discoverRepos(ctx context.Context, entry registry.Entry, spec *registry.GitWorktreeSpec, addDiag func(Diagnostic)) ([]string, error) {
+	maxDepth := spec.MaxDepth
+	if maxDepth <= 0 {
+		maxDepth = defaultGitMaxDepth
+	}
+	var repos []string
+	seen := make(map[string]struct{})
+	addRepo := func(repo string) {
+		if _, dup := seen[repo]; dup {
+			return
+		}
+		seen[repo] = struct{}{}
+		repos = append(repos, repo)
+	}
+
+	for _, raw := range spec.Paths {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		expanded, err := p.deps.Guard.Expand(raw)
+		if err != nil {
+			addDiag(Diagnostic{Level: LevelError, Code: CodeInvalidPath, Message: err.Error(), Target: raw})
+			continue
+		}
+		if err := p.deps.Guard.Check(expanded); err != nil {
+			addDiag(guardDiagnostic(entry, expanded, err))
+			continue
+		}
+		info, statErr := os.Stat(expanded)
+		if statErr != nil {
+			if isMissingErr(statErr) {
+				continue
+			}
+			if isPermissionErr(statErr) {
+				addDiag(permissionDiagnostic(entry, expanded, statErr))
+				continue
+			}
+			addDiag(Diagnostic{Level: LevelError, Code: CodeInvalidPath, Message: statErr.Error(), Target: expanded})
+			continue
+		}
+		if !info.IsDir() {
+			continue
+		}
+		switch repoKind(expanded) {
+		case repoMain:
+			addRepo(expanded)
+			continue
+		case repoLinked:
+			// A linked worktree is not a repository root.
+			continue
+		}
+		walkRoot := expanded
+		if li, lerr := os.Lstat(expanded); lerr == nil && li.Mode()&os.ModeSymlink != 0 {
+			if resolved, rerr := filepath.EvalSymlinks(expanded); rerr == nil {
+				walkRoot = resolved
+			}
+		}
+		walkErr := filepath.WalkDir(walkRoot, func(current string, d fs.DirEntry, werr error) error {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			if werr != nil {
+				if isPermissionErr(werr) {
+					addDiag(permissionDiagnostic(entry, current, werr))
+				} else if !isMissingErr(werr) {
+					addDiag(Diagnostic{Level: LevelError, Code: CodeInvalidPath, Message: werr.Error(), Target: current})
+				}
+				if d != nil && d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !d.IsDir() {
+				return nil
+			}
+			if current == walkRoot {
+				return nil
+			}
+			if d.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			rel, relErr := filepath.Rel(walkRoot, current)
+			if relErr != nil {
+				return nil
+			}
+			depth := strings.Count(filepath.ToSlash(rel), "/") + 1
+			if depth > maxDepth {
+				return filepath.SkipDir
+			}
+			switch repoKind(current) {
+			case repoMain:
+				addRepo(current)
+				return filepath.SkipDir
+			case repoLinked:
+				return filepath.SkipDir
+			}
+			return nil
+		})
+		if walkErr != nil {
+			if errors.Is(walkErr, context.Canceled) || errors.Is(walkErr, context.DeadlineExceeded) {
+				return nil, walkErr
+			}
+			addDiag(Diagnostic{Level: LevelError, Code: CodeInvalidPath, Message: walkErr.Error(), Target: expanded})
+		}
+	}
+	sort.Strings(repos)
+	return repos, nil
+}
+
+// resolveBaseRef picks the reference used to decide whether a worktree's
+// commits are merged or reachable: origin/HEAD, the main worktree's checked-out
+// branch, a conventional main/master branch, or the main worktree HEAD commit.
+func (p *gitWorktreePrimitive) resolveBaseRef(ctx context.Context, repo string, entries []porcelainWorktree) string {
+	runner := p.deps.ExecRunner
+	if out, err := runGit(ctx, runner, repo, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"); err == nil {
+		if ref := strings.TrimSpace(string(out.Stdout)); ref != "" {
+			return ref
+		}
+	}
+	if out, err := runGit(ctx, runner, repo, "symbolic-ref", "--quiet", "--short", "HEAD"); err == nil {
+		if ref := strings.TrimSpace(string(out.Stdout)); ref != "" {
+			return ref
+		}
+	}
+	for _, ref := range []string{"main", "master"} {
+		if out, err := runGit(ctx, runner, repo, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err == nil && strings.TrimSpace(string(out.Stdout)) != "" {
+			return ref
+		}
+	}
+	if len(entries) > 0 && entries[0].HEAD != "" && !isZeroSHA(entries[0].HEAD) {
+		return entries[0].HEAD
+	}
+	if out, err := runGit(ctx, runner, repo, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"); err == nil {
+		if sha := strings.TrimSpace(string(out.Stdout)); sha != "" {
+			return sha
+		}
+	}
+	return ""
+}
+
+// verifyWorktreeState reports whether a worktree has uncommitted changes or
+// unpushed commits. Any failure to verify returns an error and callers must
+// treat the worktree as unsafe to remove.
+func (p *gitWorktreePrimitive) verifyWorktreeState(ctx context.Context, repo string, wt porcelainWorktree, baseRef string) (dirty bool, unpushed bool, err error) {
+	statusOut, statusErr := runGit(ctx, p.deps.ExecRunner, wt.Path, "status", "--porcelain")
+	if statusErr != nil {
+		return false, false, fmt.Errorf("git status: %s", commandErrorDetail(statusErr, statusOut))
+	}
+	dirty = strings.TrimSpace(string(statusOut.Stdout)) != ""
+
+	head := wt.HEAD
+	if head == "" {
+		out, headErr := runGit(ctx, p.deps.ExecRunner, wt.Path, "rev-parse", "HEAD")
+		if headErr != nil {
+			if isExitError(headErr) {
+				// Unborn branch: no commits to push.
+				return dirty, false, nil
+			}
+			return dirty, false, fmt.Errorf("git rev-parse HEAD: %s", commandErrorDetail(headErr, out))
+		}
+		head = strings.TrimSpace(string(out.Stdout))
+	}
+	if head == "" || isZeroSHA(head) {
+		return dirty, false, nil
+	}
+
+	upOut, upErr := runGit(ctx, p.deps.ExecRunner, wt.Path, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+	if upErr == nil && strings.TrimSpace(string(upOut.Stdout)) != "" {
+		countOut, countErr := runGit(ctx, p.deps.ExecRunner, wt.Path, "rev-list", "--count", "@{u}..HEAD")
+		if countErr != nil {
+			return dirty, false, fmt.Errorf("git rev-list @{u}..HEAD: %s", commandErrorDetail(countErr, countOut))
+		}
+		n, parseErr := strconv.Atoi(strings.TrimSpace(string(countOut.Stdout)))
+		if parseErr != nil {
+			return dirty, false, fmt.Errorf("parse rev-list count %q: %w", string(countOut.Stdout), parseErr)
+		}
+		return dirty, n > 0, nil
+	}
+	if upErr != nil && !isExitError(upErr) {
+		return dirty, false, fmt.Errorf("git rev-parse @{u}: %s", commandErrorDetail(upErr, upOut))
+	}
+
+	args := []string{"rev-list", "--count", head, "--not", "--remotes"}
+	if baseRef != "" {
+		args = append(args, baseRef)
+	}
+	countOut, countErr := runGit(ctx, p.deps.ExecRunner, repo, args...)
+	if countErr != nil {
+		return dirty, false, fmt.Errorf("git rev-list unpushed: %s", commandErrorDetail(countErr, countOut))
+	}
+	n, parseErr := strconv.Atoi(strings.TrimSpace(string(countOut.Stdout)))
+	if parseErr != nil {
+		return dirty, false, fmt.Errorf("parse rev-list count %q: %w", string(countOut.Stdout), parseErr)
+	}
+	return dirty, n > 0, nil
+}
+
+// Scan discovers linked worktrees for main repositories and reports which are
+// eligible, merged, prunable, stale, dirty, or unpushed. Read-only.
+func (p *gitWorktreePrimitive) Scan(ctx context.Context, entry registry.Entry) (*ScanResult, error) {
+	spec, err := gitSpecFor(entry)
+	if err != nil {
+		return nil, err
+	}
+	res := &ScanResult{EntryID: entry.ID}
+	addDiag := func(d Diagnostic) { res.Diagnostics = append(res.Diagnostics, d) }
+	repos, err := p.discoverRepos(ctx, entry, spec, addDiag)
+	if err != nil {
+		return nil, err
+	}
+	now := nowFunc(p.deps)
+	includeMerged := boolDefault(spec.IncludeMerged, true)
+	includePrunable := boolDefault(spec.IncludePrunable, true)
+	includeStale := boolDefault(spec.IncludeStale, true)
+	seen := make(map[string]struct{})
+
+	for _, repo := range repos {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		listOut, listErr := runGit(ctx, p.deps.ExecRunner, repo, "worktree", "list", "--porcelain")
+		if listErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			addDiag(Diagnostic{Level: LevelError, Code: CodeGitError, Message: fmt.Sprintf("git worktree list in %s: %s", repo, commandErrorDetail(listErr, listOut)), Target: repo})
+			continue
+		}
+		entries := parseWorktreePorcelain(listOut.Stdout)
+		if len(entries) == 0 {
+			continue
+		}
+		mainPath := entries[0].Path
+		if mainPath == "" {
+			mainPath = repo
+		}
+		baseRef := p.resolveBaseRef(ctx, repo, entries)
+
+		for i, wt := range entries {
+			if i == 0 || wt.Path == "" || wt.Bare {
+				continue
+			}
+			if sameCleanPath(wt.Path, repo) || sameCleanPath(wt.Path, mainPath) {
+				continue
+			}
+			if _, dup := seen[wt.Path]; dup {
+				continue
+			}
+			seen[wt.Path] = struct{}{}
+			if guardErr := p.deps.Guard.Check(wt.Path); guardErr != nil {
+				addDiag(guardDiagnostic(entry, wt.Path, guardErr))
+				continue
+			}
+
+			prunable := wt.Prunable
+			var dirTime time.Time
+			var inspectErr error
+			if info, statErr := os.Lstat(wt.Path); statErr != nil {
+				if isMissingErr(statErr) {
+					prunable = true
+				} else if isPermissionErr(statErr) {
+					addDiag(permissionDiagnostic(entry, wt.Path, statErr))
+					inspectErr = statErr
+				} else {
+					inspectErr = statErr
+				}
+			} else {
+				dirTime = info.ModTime()
+			}
+
+			var commitTime time.Time
+			if wt.HEAD != "" && !isZeroSHA(wt.HEAD) {
+				if out, err := runGit(ctx, p.deps.ExecRunner, repo, "show", "-s", "--format=%ct", wt.HEAD); err == nil {
+					if secs, perr := strconv.ParseInt(strings.TrimSpace(string(out.Stdout)), 10, 64); perr == nil && secs > 0 {
+						commitTime = time.Unix(secs, 0)
+					}
+				}
+			}
+			modTime := newestTime(commitTime, dirTime)
+
+			stale := false
+			if spec.OlderThanDays > 0 && !modTime.IsZero() {
+				cutoff := now.Add(-time.Duration(spec.OlderThanDays) * 24 * time.Hour)
+				stale = modTime.Before(cutoff)
+			}
+
+			merged := false
+			if !prunable && baseRef != "" && wt.HEAD != "" && !isZeroSHA(wt.HEAD) {
+				_, mergeErr := runGit(ctx, p.deps.ExecRunner, repo, "merge-base", "--is-ancestor", wt.HEAD, baseRef)
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				merged = mergeErr == nil
+			}
+
+			matched := false
+			var reasons []string
+			switch spec.Command {
+			case "prune":
+				if prunable && includePrunable {
+					matched = true
+					reasons = append(reasons, "prunable")
+				}
+			case "remove":
+				if !prunable {
+					if merged && includeMerged {
+						matched = true
+						reasons = append(reasons, "merged")
+					}
+					if stale && includeStale {
+						matched = true
+						reasons = append(reasons, "stale")
+					}
+				}
+			case "remove-and-prune":
+				if prunable {
+					if includePrunable {
+						matched = true
+						reasons = append(reasons, "prunable")
+					}
+				} else {
+					if merged && includeMerged {
+						matched = true
+						reasons = append(reasons, "merged")
+					}
+					if stale && includeStale {
+						matched = true
+						reasons = append(reasons, "stale")
+					}
+				}
+			default:
+				return nil, fmt.Errorf("%w: entry %q: unknown git_worktree command %q", ErrInvalidSpec, entry.ID, spec.Command)
+			}
+			if !matched {
+				continue
+			}
+
+			var dirty, unpushed bool
+			var verifyErr error
+			if inspectErr != nil {
+				verifyErr = inspectErr
+			} else if !prunable {
+				dirty, unpushed, verifyErr = p.verifyWorktreeState(ctx, repo, wt, baseRef)
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+			}
+
+			blocked := false
+			var blockReasons []string
+			if verifyErr != nil {
+				blocked = true
+				blockReasons = append(blockReasons, "unable to verify worktree state: "+verifyErr.Error())
+			} else {
+				if dirty {
+					blocked = true
+					blockReasons = append(blockReasons, "worktree has uncommitted changes")
+				}
+				if unpushed {
+					blocked = true
+					blockReasons = append(blockReasons, "worktree has unpushed commits")
+				}
+			}
+			if blocked {
+				addDiag(Diagnostic{
+					Level:   LevelWarn,
+					Code:    CodeWorktreeBlocked,
+					Message: strings.Join(blockReasons, "; "),
+					Target:  wt.Path,
+				})
+			}
+
+			res.Items = append(res.Items, Item{
+				ID:          wt.Path,
+				Title:       filepath.Base(wt.Path),
+				Target:      wt.Path,
+				Kind:        entry.Kind,
+				ModTime:     modTime,
+				Reason:      strings.Join(reasons, ","),
+				Blocked:     blocked,
+				BlockReason: strings.Join(blockReasons, "; "),
+				Metadata: map[string]string{
+					"repo":     repo,
+					"branch":   wt.Branch,
+					"head":     wt.HEAD,
+					"prunable": boolStr(prunable),
+					"merged":   boolStr(merged),
+					"stale":    boolStr(stale),
+					"dirty":    boolStr(dirty),
+					"unpushed": boolStr(unpushed),
+					"command":  spec.Command,
+				},
+			})
+		}
+	}
+
+	sortItems(res.Items)
+	res.TotalBytes = totalItemBytes(res.Items)
+	return res, nil
+}
+
+func sameCleanPath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
+}
+
+func (p *gitWorktreePrimitive) resolveRepoForWorktree(ctx context.Context, wtPath string) (string, error) {
+	out, err := runGit(ctx, p.deps.ExecRunner, wtPath, "rev-parse", "--git-common-dir")
+	if err != nil {
+		return "", fmt.Errorf("resolve repository for worktree %q: %s", wtPath, commandErrorDetail(err, out))
+	}
+	common := strings.TrimSpace(string(out.Stdout))
+	if common == "" {
+		return "", fmt.Errorf("resolve repository for worktree %q: empty git common dir", wtPath)
+	}
+	if !filepath.IsAbs(common) {
+		common = filepath.Join(wtPath, common)
+	}
+	return filepath.Dir(filepath.Clean(common)), nil
+}
+
+func (p *gitWorktreePrimitive) removeCommandArgs(target string, force bool) []string {
+	args := []string{"worktree", "remove"}
+	if force {
+		args = append(args, "--force")
+	}
+	return append(args, target)
+}
+
+func (p *gitWorktreePrimitive) dryRunRemoveOutput(repo, target string, force bool, command string) string {
+	remove := formatCommandLine("git", append([]string{"-C", repo}, p.removeCommandArgs(target, force)...))
+	if command == "remove-and-prune" {
+		return remove + "; " + formatCommandLine("git", []string{"-C", repo, "worktree", "prune"})
+	}
+	return remove
+}
+
+// Execute re-checks every guardrail and worktree state before mutating.
+func (p *gitWorktreePrimitive) Execute(ctx context.Context, entry registry.Entry, items []Item, opts ExecuteOptions) (*ExecuteResult, error) {
+	spec, err := gitSpecFor(entry)
+	if err != nil {
+		return nil, err
+	}
+	switch spec.Command {
+	case "prune", "remove", "remove-and-prune":
+	default:
+		return nil, fmt.Errorf("%w: entry %q: unknown git_worktree command %q", ErrInvalidSpec, entry.ID, spec.Command)
+	}
+	res := &ExecuteResult{EntryID: entry.ID}
+	addDiag := func(d Diagnostic) { res.Diagnostics = append(res.Diagnostics, d) }
+
+	for _, it := range items {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if len(opts.SelectedItemIDs) > 0 && !opts.SelectedItemIDs[it.ID] {
+			res.Results = append(res.Results, skippedResult(it, gitActionForCommand(spec.Command)))
+			continue
+		}
+		r := p.executeItem(ctx, entry, spec, it, opts, addDiag)
+		res.Results = append(res.Results, r)
+		res.BytesReclaimed += r.BytesReclaimed
+	}
+	return res, nil
+}
+
+func (p *gitWorktreePrimitive) executeItem(ctx context.Context, entry registry.Entry, spec *registry.GitWorktreeSpec, it Item, opts ExecuteOptions, addDiag func(Diagnostic)) ItemResult {
+	r := ItemResult{Item: it, Action: gitActionForCommand(spec.Command)}
+	target := it.Target
+	if target == "" {
+		target = it.ID
+	}
+	if err := p.deps.Guard.Check(target); err != nil {
+		switch {
+		case isProtectedErr(err):
+			r.Status = StatusBlocked
+			r.Error = err.Error()
+			addDiag(Diagnostic{Level: LevelWarn, Code: CodePathProtected, Message: err.Error(), Target: target})
+		case isPermissionErr(err):
+			r.Status = StatusFailed
+			r.Error = err.Error()
+			addDiag(permissionDiagnostic(entry, target, err))
+		default:
+			r.Status = StatusFailed
+			r.Error = err.Error()
+			addDiag(Diagnostic{Level: LevelError, Code: CodeInvalidPath, Message: err.Error(), Target: target})
+		}
+		return r
+	}
+
+	repo := it.Metadata["repo"]
+	if repo == "" {
+		derived, err := p.resolveRepoForWorktree(ctx, target)
+		if err != nil {
+			if ctx.Err() != nil {
+				r.Status = StatusFailed
+				r.Error = ctx.Err().Error()
+				return r
+			}
+			r.Status = StatusFailed
+			r.Error = err.Error()
+			addDiag(Diagnostic{Level: LevelError, Code: CodeGitError, Message: err.Error(), Target: target})
+			return r
+		}
+		repo = derived
+	}
+
+	prunableNow := false
+	if info, statErr := os.Lstat(target); statErr != nil {
+		if isMissingErr(statErr) {
+			prunableNow = true
+		} else if isPermissionErr(statErr) {
+			r.Status = StatusFailed
+			r.Error = statErr.Error()
+			addDiag(permissionDiagnostic(entry, target, statErr))
+			return r
+		} else {
+			r.Status = StatusFailed
+			r.Error = statErr.Error()
+			addDiag(Diagnostic{Level: LevelError, Code: CodeGitError, Message: statErr.Error(), Target: target})
+			return r
+		}
+	} else if !info.IsDir() {
+		r.Status = StatusBlocked
+		r.Error = "worktree path is not a directory"
+		addDiag(Diagnostic{Level: LevelWarn, Code: CodeWorktreeBlocked, Message: r.Error, Target: target})
+		return r
+	}
+
+	runRemove := false
+	runPrune := false
+	switch spec.Command {
+	case "prune":
+		r.Action = ActionWorktreePrune
+		runPrune = true
+	case "remove":
+		r.Action = ActionWorktreeRemove
+		if prunableNow {
+			r.Status = StatusSkipped
+			r.Output = "worktree checkout is missing; prune is required"
+			return r
+		}
+		runRemove = true
+	case "remove-and-prune":
+		if prunableNow {
+			r.Action = ActionWorktreePrune
+			runPrune = true
+		} else {
+			r.Action = ActionWorktreeRemoveAndPrune
+			runRemove = true
+			runPrune = true
+		}
+	}
+
+	forceAllowed := opts.Force && spec.Force
+
+	if runRemove {
+		baseRef := p.resolveBaseRef(ctx, repo, nil)
+		wtState := porcelainWorktree{Path: target, HEAD: it.Metadata["head"], Branch: it.Metadata["branch"]}
+		dirty, unpushed, verifyErr := p.verifyWorktreeState(ctx, repo, wtState, baseRef)
+		if ctx.Err() != nil {
+			r.Status = StatusFailed
+			r.Error = ctx.Err().Error()
+			return r
+		}
+		if verifyErr != nil && !forceAllowed {
+			r.Status = StatusBlocked
+			r.Error = "unable to verify worktree state: " + verifyErr.Error()
+			addDiag(Diagnostic{Level: LevelWarn, Code: CodeWorktreeBlocked, Message: r.Error, Target: target})
+			return r
+		}
+		if (dirty || unpushed) && !forceAllowed {
+			var reasons []string
+			if dirty {
+				reasons = append(reasons, "worktree has uncommitted changes")
+			}
+			if unpushed {
+				reasons = append(reasons, "worktree has unpushed commits")
+			}
+			r.Status = StatusBlocked
+			r.Error = strings.Join(reasons, "; ")
+			addDiag(Diagnostic{Level: LevelWarn, Code: CodeWorktreeBlocked, Message: r.Error, Target: target})
+			return r
+		}
+		if opts.DryRun {
+			r.Status = StatusDryRun
+			r.Output = p.dryRunRemoveOutput(repo, target, forceAllowed, spec.Command)
+			return r
+		}
+		removeOut, removeErr := runGit(ctx, p.deps.ExecRunner, repo, p.removeCommandArgs(target, forceAllowed)...)
+		if removeErr != nil {
+			if ctx.Err() != nil {
+				r.Status = StatusFailed
+				r.Error = ctx.Err().Error()
+				return r
+			}
+			r.Status = StatusFailed
+			r.Error = commandErrorDetail(removeErr, removeOut)
+			addDiag(Diagnostic{Level: LevelError, Code: CodeGitError, Message: r.Error, Target: target})
+			return r
+		}
+		r.Output = combineOutput(removeOut)
+		if !runPrune {
+			r.Status = StatusOK
+			return r
+		}
+		pruneOut, pruneErr := runGit(ctx, p.deps.ExecRunner, repo, "worktree", "prune")
+		if pruneErr != nil {
+			if ctx.Err() != nil {
+				r.Status = StatusFailed
+				r.Error = ctx.Err().Error()
+				return r
+			}
+			r.Status = StatusFailed
+			r.Error = "worktree removed but prune failed: " + commandErrorDetail(pruneErr, pruneOut)
+			addDiag(Diagnostic{Level: LevelError, Code: CodeGitError, Message: r.Error, Target: repo})
+			return r
+		}
+		if po := combineOutput(pruneOut); po != "" {
+			if r.Output == "" {
+				r.Output = po
+			} else {
+				r.Output += "\n" + po
+			}
+		}
+		r.Status = StatusOK
+		return r
+	}
+
+	if runPrune {
+		if opts.DryRun {
+			r.Status = StatusDryRun
+			r.Output = formatCommandLine("git", []string{"-C", repo, "worktree", "prune"})
+			return r
+		}
+		pruneOut, pruneErr := runGit(ctx, p.deps.ExecRunner, repo, "worktree", "prune")
+		if pruneErr != nil {
+			if ctx.Err() != nil {
+				r.Status = StatusFailed
+				r.Error = ctx.Err().Error()
+				return r
+			}
+			r.Status = StatusFailed
+			r.Error = commandErrorDetail(pruneErr, pruneOut)
+			addDiag(Diagnostic{Level: LevelError, Code: CodeGitError, Message: r.Error, Target: repo})
+			return r
+		}
+		r.Status = StatusOK
+		r.Output = combineOutput(pruneOut)
+		return r
+	}
+
+	r.Status = StatusSkipped
+	return r
+}

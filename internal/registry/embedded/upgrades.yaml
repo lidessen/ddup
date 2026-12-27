@@ -202,7 +202,7 @@ entries:
           allow_non_zero_exit: true
         run:
           command: npm
-          args: ["install", "-g", "{{name}}@latest"]
+          args: ["install", "-g", "{{name}}"]
           timeout_seconds: 900
           per_item: true
 
