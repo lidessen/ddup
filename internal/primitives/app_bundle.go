@@ -332,6 +332,35 @@ func describeAppItem(it Item) string {
 	return msg
 }
 
+// DiscoverBundleIDs performs strictly read-only application bundle discovery
+// and returns the identifiers of the installed bundles whose identifier is
+// listed in bundleIDs. When scanPaths is empty the default application
+// folders are used. Diagnostics are returned instead of being attached to a
+// scan result so callers that only need presence checks (for example detect
+// preconditions) can reuse the primitive's discovery without duplicating
+// Info.plist parsing.
+func (s *Set) DiscoverBundleIDs(ctx context.Context, scanPaths, bundleIDs []string) ([]string, []Diagnostic, error) {
+	if len(scanPaths) == 0 && len(bundleIDs) > 0 {
+		scanPaths = defaultBundleScanPaths
+	}
+	var diags []Diagnostic
+	addDiag := func(d Diagnostic) { diags = append(diags, d) }
+	probe := registry.Entry{
+		ID:   "discover-bundles",
+		Name: "Discover Bundles",
+		Kind: registry.KindUpgrade,
+	}
+	bundles, err := s.appBundle.discoverBundles(ctx, probe, scanPaths, bundleIDs, addDiag)
+	if err != nil {
+		return nil, diags, err
+	}
+	ids := make([]string, 0, len(bundles))
+	for _, b := range bundles {
+		ids = append(ids, b.BundleID)
+	}
+	return ids, diags, nil
+}
+
 // Scan discovers application bundles and their caches. It is strictly
 // read-only: Info.plist files, MAS receipts, Caskroom metadata, and Sparkle
 // feeds are only read.

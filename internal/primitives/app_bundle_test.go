@@ -555,3 +555,49 @@ func TestAppBundleScanPermissionDegraded(t *testing.T) {
 		})
 	}
 }
+
+func TestDiscoverBundleIDs(t *testing.T) {
+	set, home, _ := newTestSet(t)
+	appsDir := filepath.Join(home, "Applications")
+	if err := os.MkdirAll(appsDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	writeTestBundle(t, appsDir, "Alpha.app", infoPlistXML("com.example.alpha", "Alpha", "Alpha", "1.0.0", "100", ""))
+	writeTestBundle(t, appsDir, "Beta.app", infoPlistXML("com.example.beta", "Beta", "Beta", "3.0.0", "300", ""))
+
+	ctx := context.Background()
+
+	ids, diags, err := set.DiscoverBundleIDs(ctx, []string{appsDir}, []string{"com.example.alpha"})
+	if err != nil {
+		t.Fatalf("DiscoverBundleIDs: %v", err)
+	}
+	if len(diags) != 0 {
+		t.Errorf("diagnostics = %+v, want none", diags)
+	}
+	if len(ids) != 1 || ids[0] != "com.example.alpha" {
+		t.Errorf("ids = %v, want [com.example.alpha]", ids)
+	}
+
+	ids, _, err = set.DiscoverBundleIDs(ctx, []string{appsDir}, []string{"com.example.absent"})
+	if err != nil {
+		t.Fatalf("DiscoverBundleIDs: %v", err)
+	}
+	if len(ids) != 0 {
+		t.Errorf("ids = %v, want none", ids)
+	}
+
+	ids, _, err = set.DiscoverBundleIDs(ctx, []string{appsDir}, nil)
+	if err != nil {
+		t.Fatalf("DiscoverBundleIDs: %v", err)
+	}
+	if len(ids) != 2 {
+		t.Errorf("ids = %v, want both bundles", ids)
+	}
+
+	// Discovery is read-only.
+	for _, name := range []string{"Alpha.app", "Beta.app"} {
+		if _, err := os.Stat(filepath.Join(appsDir, name, "Contents", "Info.plist")); err != nil {
+			t.Errorf("bundle %s was mutated: %v", name, err)
+		}
+	}
+}
