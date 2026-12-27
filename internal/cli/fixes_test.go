@@ -324,6 +324,39 @@ func TestJSONBooleanFlagFormsMatchPflag(t *testing.T) {
 	}
 }
 
+func TestJSONPreScanSurvivesPartialFlagParse(t *testing.T) {
+	env := newTestEnv(t)
+
+	// Cobra applies --json=false to the bound variable before stopping at
+	// --bogus, never reaching the trailing --json=TRUE. Because flag parsing
+	// did not complete, the error handler must use the raw-argument pre-scan,
+	// where the final --json=TRUE wins.
+	res := runCLI(t, env.opts("scan", "--json=false", "--bogus", "--json=TRUE"))
+	if res.err == nil {
+		t.Fatal("expected an error for trailing --json=TRUE after --bogus")
+	}
+	envelope := parseJSON[map[string]string](t, res.stdout)
+	if !strings.Contains(envelope["error"], "unknown flag") {
+		t.Fatalf("unexpected JSON error envelope: %v", envelope)
+	}
+
+	// The reverse: an earlier --json=TRUE must not force JSON output when the
+	// raw arguments end with --json=false before the parse failure.
+	res = runCLI(t, env.opts("scan", "--json=TRUE", "--bogus", "--json=false"))
+	if res.err == nil {
+		t.Fatal("expected an error for trailing --json=false after --bogus")
+	}
+	if strings.TrimSpace(res.stdout) != "" {
+		t.Fatalf("--json=TRUE --bogus --json=false emitted stdout: %q", res.stdout)
+	}
+	if !strings.Contains(res.stderr, "Error:") || !strings.Contains(res.stderr, "unknown flag") {
+		t.Fatalf("human error stderr = %q", res.stderr)
+	}
+	if strings.Contains(res.stderr, `"error"`) {
+		t.Fatalf("human error stderr unexpectedly contains JSON: %q", res.stderr)
+	}
+}
+
 func TestWriteConfigTargetRejectsDanglingSymlinkWithoutForce(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "config.yaml")

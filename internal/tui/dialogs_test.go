@@ -209,7 +209,7 @@ func TestConfirmDialogRejectsUntilFullBodyAndWarningVisible(t *testing.T) {
 		"estimated 6.0 KB",
 		"Deletion mode: Trash-first",
 		"!! DESTRUCTIVE WARNING",
-		"lines 1-1 of 3",
+		"lines 1-1 of 4",
 		"y/enter execute",
 	} {
 		if !strings.Contains(text, want) {
@@ -399,6 +399,92 @@ func TestConfirmDialogScrollsLongTargetListOn80x24(t *testing.T) {
 	}
 	if closed, cmd := narrow.Update(keyPress("enter")); closed || cmd != nil {
 		t.Fatalf("enter on narrow dialog: closed=%v cmd=%v", closed, cmd)
+	}
+}
+
+// TestConfirmDialogWrapsLongTargetPathsOn80x24 proves that scrollable
+// confirmation body lines wrap instead of clipping, so two long target paths
+// that differ only in their final filename both render their complete
+// filenames on an 80x24 terminal when scrolled into view.
+func TestConfirmDialogWrapsLongTargetPathsOn80x24(t *testing.T) {
+	const (
+		alphaName = "alpha-final.bin"
+		betaName  = "bravo-final.bin"
+	)
+	prefix := "/tmp/" + strings.Repeat("segment/", 12)
+	alpha := prefix + alphaName
+	beta := prefix + betaName
+	if len(alpha) <= 90 || len(beta) <= 90 || len(alpha) != len(beta) {
+		t.Fatalf("fixture paths must both exceed 90 chars and share a length: %q, %q", alpha, beta)
+	}
+	if strings.TrimSuffix(alpha, alphaName) != strings.TrimSuffix(beta, betaName) {
+		t.Fatalf("fixture paths must differ only in the final filename: %q, %q", alpha, beta)
+	}
+
+	plan := &engine.Plan{OS: "darwin"}
+	entry := registry.Entry{ID: "big", Name: "Big Cleanup", Risk: registry.RiskDestructive}
+	pe := engine.PlannedEntry{
+		Entry:          entry,
+		Risk:           safety.RiskDestructive,
+		Allowed:        true,
+		DeletionMode:   safety.DeletionTrash,
+		EstimatedBytes: 18 * 1024,
+	}
+	for i := 0; i < 16; i++ {
+		pe.Items = append(pe.Items, engine.PlannedItem{
+			Item:     primitives.Item{ID: "f" + itoa(i), Target: "/tmp/filler-" + itoa(i), Bytes: 1024},
+			Selected: true,
+		})
+	}
+	for i, target := range []string{alpha, beta} {
+		pe.Items = append(pe.Items, engine.PlannedItem{
+			Item:     primitives.Item{ID: "long" + itoa(i), Target: target, Bytes: 1024},
+			Selected: true,
+		})
+	}
+	plan.Entries = []engine.PlannedEntry{pe}
+	plan.Summary = engine.PlanSummary{
+		TotalEntries:      1,
+		ExecutableEntries: 1,
+		TotalItems:        len(pe.Items),
+		ExecutableItems:   len(pe.Items),
+		EstimatedBytes:    int64(len(pe.Items)) * 1024,
+	}
+
+	content := buildConfirmContent(plan, true)
+	d := &confirmDialog{
+		title:        "Execute cleanup plan?",
+		summary:      content.summary,
+		warning:      content.warning,
+		lines:        content.body,
+		confirmLabel: "y/enter execute · n/esc cancel",
+		danger:       true,
+		action:       func() tea.Msg { return "approved" },
+	}
+
+	scr := testScreen(80, 24)
+	d.Draw(scr, scr.Bounds())
+	seen := scr.String()
+	for i := 0; i < 100; i++ {
+		before := d.scroll
+		if closed, _ := d.Update(keyPress("down")); closed {
+			t.Fatal("scrolling closed the dialog")
+		}
+		if d.scroll == before {
+			break
+		}
+		scr = testScreen(80, 24)
+		d.Draw(scr, scr.Bounds())
+		assertScreenFits(t, scr)
+		seen += "\n" + scr.String()
+	}
+	if d.scroll == 0 {
+		t.Fatal("expected the wrapped target list to require scrolling on 80x24")
+	}
+	for _, want := range []string{alphaName, betaName} {
+		if !strings.Contains(seen, want) {
+			t.Errorf("80x24 scroll sweep missing complete filename %q:\n%s", want, seen)
+		}
 	}
 }
 

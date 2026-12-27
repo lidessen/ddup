@@ -11,6 +11,7 @@ package tui
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
@@ -175,7 +176,9 @@ func (s *executionScope) shutdown() error {
 // engine returns when shutdown interrupts an execution that still audited its
 // partial results and released its lock cleanly. Any audit, lock release, or
 // other failure joined with (or independent of) that cancellation survives so
-// quitting never hides a persistence failure.
+// quitting never hides a persistence failure. context.DeadlineExceeded is
+// never benign: audit writes use a bounded timeout, so a deadline is a real
+// persistence failure.
 func executionShutdownError(err error) error {
 	if err == nil || !hasNonCancellationError(err) {
 		return nil
@@ -187,9 +190,6 @@ func hasNonCancellationError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if err == context.Canceled || err == context.DeadlineExceeded {
-		return false
-	}
 	if joined, ok := err.(interface{ Unwrap() []error }); ok {
 		for _, inner := range joined.Unwrap() {
 			if hasNonCancellationError(inner) {
@@ -198,13 +198,22 @@ func hasNonCancellationError(err error) bool {
 		}
 		return false
 	}
+	if describesPersistenceFailure(err) {
+		return true
+	}
 	if inner := errors.Unwrap(err); inner != nil {
 		return hasNonCancellationError(inner)
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return false
-	}
-	return true
+	return !errors.Is(err, context.Canceled)
+}
+
+// describesPersistenceFailure reports whether err's own message names an
+// audit or lock failure. Such errors are never benign even when their leaf
+// cause is context.Canceled or context.DeadlineExceeded, because the engine
+// wraps audit writes and flock operations with these stage descriptions.
+func describesPersistenceFailure(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "audit") || strings.Contains(msg, "lock")
 }
 
 // Run launches the interactive TUI until the user quits or ctx is canceled.

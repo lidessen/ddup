@@ -143,6 +143,7 @@ type cliState struct {
 	opts       Options
 	jsonOutput bool
 	configPath string
+	flagParsed bool
 }
 
 func newCLIState(opts Options) *cliState {

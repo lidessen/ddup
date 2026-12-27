@@ -48,12 +48,13 @@ func Execute(ctx context.Context, opts Options) error {
 	if opts.Args != nil {
 		root.SetArgs(opts.Args)
 	}
-	// Pre-seed JSON error handling from the raw arguments so flag-parse
-	// failures (before pflag binds --json) still emit a JSON envelope. When
-	// Options.Args is nil the process arguments are what Cobra will parse.
-	if argsRequestJSON(args) {
-		st.jsonOutput = true
-	}
+	// Pre-scan the raw arguments for --json so flag-parse failures (before
+	// pflag finishes binding --json) still emit a JSON envelope. This value is
+	// kept separate from Cobra's bound st.jsonOutput: if Cobra parsed flags and
+	// entered command execution, the parsed value is authoritative; if parsing
+	// stopped partway through, the raw pre-scan decides because Cobra may have
+	// applied only the flags preceding the failure.
+	rawJSON := argsRequestJSON(args)
 	return fang.Execute(
 		ctx,
 		root,
@@ -63,7 +64,11 @@ func Execute(ctx context.Context, opts Options) error {
 			if err == nil {
 				return
 			}
-			if st.jsonOutput && !isReported(err) {
+			useJSON := rawJSON
+			if st.flagParsed {
+				useJSON = st.jsonOutput
+			}
+			if useJSON && !isReported(err) {
 				if writeErr := writeJSON(st.out(), map[string]string{"error": err.Error()}); writeErr != nil {
 					_, _ = fmt.Fprintf(st.errOut(), "Error: %v (and failed to encode JSON error: %v)\n", err, writeErr)
 					return
@@ -118,6 +123,10 @@ commands preview with a pure Plan unless --apply is passed, deletions are
 Trash-first by default, and all executions are audited in ~/.ddup/state.db.`,
 		Args:         cobra.NoArgs,
 		SilenceUsage: true,
+		PersistentPreRunE: func(*cobra.Command, []string) error {
+			st.flagParsed = true
+			return nil
+		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
 			if st.jsonOutput {

@@ -150,6 +150,21 @@ func wrapLines(lines []string, width int) []string {
 	return out
 }
 
+// wrapBodyLines hard-wraps scrollable body lines to width, preserving every
+// character (including indentation and long paths without spaces) so no
+// target path or filename is ever clipped away.
+func wrapBodyLines(lines []string, width int) []string {
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if width <= 0 || ansi.StringWidth(line) <= width {
+			out = append(out, line)
+			continue
+		}
+		out = append(out, strings.Split(ansi.Hardwrap(line, width, true), "\n")...)
+	}
+	return out
+}
+
 // confirmNeedHeight returns the smallest modal height that renders the pinned
 // summary/warning, the confirm controls, and (when present) at least one body
 // row with a scroll indicator if the body is clipped.
@@ -201,7 +216,7 @@ func (d *confirmDialog) layout(bounds uv.Rectangle) confirmLayout {
 		innerW = 1
 	}
 	pinnedRows := len(wrapLines(pinnedRaw, innerW))
-	bodyRows := len(d.lines)
+	bodyRows := len(wrapBodyLines(d.lines, innerW))
 
 	needH := confirmNeedHeight(pinnedRows, bodyRows)
 	layout := confirmLayout{
@@ -266,7 +281,8 @@ func (d *confirmDialog) clampScroll() {
 	if visible < 1 {
 		visible = 1
 	}
-	maxScroll := len(d.lines) - visible
+	total := len(wrapBodyLines(d.lines, d.layout(d.bounds).innerWidth))
+	maxScroll := total - visible
 	if maxScroll < 0 {
 		maxScroll = 0
 	}
@@ -302,7 +318,7 @@ func (d *confirmDialog) Update(msg tea.Msg) (bool, tea.Cmd) {
 	case "home", "g":
 		d.scroll = 0
 	case "end", "G":
-		d.scroll = len(d.lines)
+		d.scroll = len(wrapBodyLines(d.lines, d.layout(d.bounds).innerWidth))
 	}
 	d.clampScroll()
 	return false, nil
@@ -354,19 +370,20 @@ func (d *confirmDialog) Draw(scr uv.ScreenBuffer, bounds uv.Rectangle) {
 		rows = append(rows, textLine{text: l, style: styles.danger})
 	}
 	if len(d.lines) > 0 {
+		body := wrapBodyLines(d.lines, innerW)
 		start := d.scroll
-		if start > len(d.lines) {
-			start = len(d.lines)
+		if start > len(body) {
+			start = len(body)
 		}
 		end := start + layout.bodyRows
-		if end > len(d.lines) {
-			end = len(d.lines)
+		if end > len(body) {
+			end = len(body)
 		}
-		for _, l := range d.lines[start:end] {
+		for _, l := range body[start:end] {
 			rows = append(rows, textLine{text: l, style: styles.body})
 		}
 		if layout.scrollable {
-			indicator := fmt.Sprintf("lines %d-%d of %d · ↑↓ scroll", start+1, end, len(d.lines))
+			indicator := fmt.Sprintf("lines %d-%d of %d · ↑↓ scroll", start+1, end, len(body))
 			rows = append(rows, textLine{text: indicator, style: styles.muted})
 		}
 	}

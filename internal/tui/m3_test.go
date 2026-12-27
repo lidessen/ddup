@@ -142,6 +142,43 @@ func TestRunSurfacesExecutionFailuresRecordedDuringShutdown(t *testing.T) {
 			wantErr: auditErr,
 		},
 		{
+			name: "audit write deadline exceeded joined with cancellation",
+			result: func(ctx context.Context) error {
+				return errors.Join(
+					fmt.Errorf("engine: execute: %w", ctx.Err()),
+					fmt.Errorf("engine: audit log write failed: %w", context.DeadlineExceeded),
+				)
+			},
+			wantErr: context.DeadlineExceeded,
+		},
+		{
+			name: "audit write failure wrapping cancellation",
+			result: func(ctx context.Context) error {
+				return errors.Join(
+					fmt.Errorf("engine: execute: %w", ctx.Err()),
+					fmt.Errorf("engine: audit log write failed: %w", context.Canceled),
+				)
+			},
+			wantErr: context.Canceled,
+		},
+		{
+			name: "lock release failure wrapping cancellation",
+			result: func(ctx context.Context) error {
+				return errors.Join(
+					fmt.Errorf("engine: execute: %w", ctx.Err()),
+					fmt.Errorf("engine: release state lock: %w", context.Canceled),
+				)
+			},
+			wantErr: context.Canceled,
+		},
+		{
+			name: "deadline exceeded without audit failure",
+			result: func(ctx context.Context) error {
+				return fmt.Errorf("engine: execute: %w", context.DeadlineExceeded)
+			},
+			wantErr: context.DeadlineExceeded,
+		},
+		{
 			name: "lock release failure",
 			result: func(ctx context.Context) error {
 				return fmt.Errorf("engine: release state lock: %w", lockErr)
@@ -251,6 +288,84 @@ func TestModelShutdownReturnsInFlightExecutionAuditError(t *testing.T) {
 	}
 	if err := m.Shutdown(); !errors.Is(err, auditErr) {
 		t.Fatalf("second Shutdown = %v, want persistent error wrapping %v", err, auditErr)
+	}
+}
+
+// TestModelShutdownSurfacesAuditDeadlineExceededJoinedWithCanceled proves that
+// an audit write timing out (context.DeadlineExceeded) while shutdown cancels
+// the execution is never mistaken for benign cancellation and is returned by
+// Shutdown.
+func TestModelShutdownSurfacesAuditDeadlineExceededJoinedWithCanceled(t *testing.T) {
+	started := make(chan struct{})
+	eng := &fakeEngine{
+		executeFn: func(ctx context.Context, _ *engine.Plan, _ engine.ExecuteRequest) (*engine.ExecuteReport, error) {
+			close(started)
+			<-ctx.Done()
+			return sampleReport(), errors.Join(
+				fmt.Errorf("engine: execute: %w", ctx.Err()),
+				fmt.Errorf("engine: audit log write failed: %w", context.DeadlineExceeded),
+			)
+		},
+	}
+	m := newTestModel(t, Options{Entries: sampleEntries(), Engine: eng})
+	tab := cleanupTab(m)
+	if cmd := tab.startExecute(samplePlan(false)); cmd == nil {
+		t.Fatal("startExecute returned nil command")
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("execution goroutine did not start")
+	}
+	err := m.Shutdown()
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Shutdown = %v, want error wrapping context.DeadlineExceeded", err)
+	}
+	if !strings.Contains(err.Error(), "audit log write failed") {
+		t.Fatalf("Shutdown = %v, want audit write failure preserved", err)
+	}
+}
+
+func TestExecutionShutdownErrorKeepsPersistenceFailures(t *testing.T) {
+	clean := fmt.Errorf("engine: execute: %w", context.Canceled)
+	if got := executionShutdownError(clean); got != nil {
+		t.Fatalf("clean cancellation = %v, want nil", got)
+	}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{
+			name: "audit wrapping canceled",
+			err:  errors.Join(clean, fmt.Errorf("engine: audit log write failed: %w", context.Canceled)),
+			want: "audit log write failed",
+		},
+		{
+			name: "lock wrapping canceled",
+			err:  errors.Join(clean, fmt.Errorf("engine: release state lock: %w", context.Canceled)),
+			want: "release state lock",
+		},
+		{
+			name: "audit deadline exceeded joined with canceled",
+			err:  errors.Join(clean, fmt.Errorf("engine: audit log write failed: %w", context.DeadlineExceeded)),
+			want: "audit log write failed",
+		},
+		{
+			name: "deadline exceeded alone",
+			err:  fmt.Errorf("engine: execute: %w", context.DeadlineExceeded),
+			want: "context deadline exceeded",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := executionShutdownError(tc.err)
+			if got == nil {
+				t.Fatalf("executionShutdownError(%v) = nil, want error", tc.err)
+			}
+			if !strings.Contains(got.Error(), tc.want) {
+				t.Fatalf("executionShutdownError = %v, want %q preserved", got, tc.want)
+			}
+		})
 	}
 }
 
