@@ -1,0 +1,20 @@
+{
+  "name": "ddup-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build --outDir ../cmd/ddup-app/dist --emptyOutDir",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "meowcss": "0.3.0-alpha.6",
+    "meowjsx": "0.3.0-alpha.7",
+    "meowtail": "0.4.0-alpha.18"
+  },
+  "devDependencies": {
+    "typescript": "^7.1.2",
+    "vite": "8.4.6"
+  }
+}

@@ -1,0 +1,181 @@
+/* Crabbro Pearl — Day / Night glass surface, typography, and grain.
+ * Palette tokens are bound to #ddup-pearl through data-appearance. */
+
+#ddup-pearl,
+#ddup-pearl[data-appearance="day"] {
+  --base: #e5eaee;
+  --sky: #d9e3ea;
+  --glow: #f6f4ef;
+  --warm: #eeeae2;
+  --ink: #23323e;
+  --soft: rgb(35 50 62 / .84);
+  --muted: rgb(35 50 62 / .73);
+  --aqua: #316675;
+  --bad: #8c4942;
+  --warn: #9a6b2f;
+  --good: #2d6f5b;
+  --focus: #1f5c6e;
+  --surface: #eef1f2;
+  --line: rgb(35 50 62 / .11);
+  --mark: rgb(56 76 89 / .34);
+  --glass: rgb(255 255 255 / .44);
+  --glass-quiet: rgb(244 246 245 / .22);
+  --highlight: rgb(255 255 255 / .72);
+  --accent-soft: rgb(42 103 120 / .14);
+  --selected-ink: #1c5566;
+  --rim: rgb(246 247 246 / .85);
+  --shade: rgb(32 48 60 / .11);
+  color-scheme: light;
+}
+
+#ddup-pearl[data-appearance="night"] {
+  --base: #1a212a;
+  --sky: #283645;
+  --glow: #202934;
+  --warm: #292a31;
+  --ink: #d7dfe6;
+  --soft: rgb(215 223 230 / .84);
+  --muted: rgb(215 223 230 / .73);
+  --aqua: #78adbd;
+  --bad: #da9f97;
+  --warn: #d9b06c;
+  --good: #76b89e;
+  --focus: #93cde0;
+  --surface: #202832;
+  --line: rgb(214 226 236 / .12);
+  --mark: rgb(186 202 214 / .3);
+  --glass: rgb(228 236 244 / .075);
+  --glass-quiet: rgb(214 226 236 / .038);
+  --highlight: rgb(232 238 244 / .13);
+  --accent-soft: rgb(118 186 206 / .20);
+  --selected-ink: #a2d5e3;
+  --rim: rgb(214 228 238 / .15);
+  --shade: rgb(14 20 27 / .27);
+  color-scheme: dark;
+}
+
+#ddup-pearl {
+  --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "SF Mono", ui-monospace, "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
+  --radius-lg: 18px;
+  --radius-md: 13px;
+  --radius-sm: 9px;
+  position: relative;
+  isolation: isolate;
+  box-sizing: border-box;
+  width: 100%;
+  height: 100vh;
+  min-height: 100%;
+  overflow: hidden;
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 13.5px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  background-color: var(--base);
+  background-image:
+    radial-gradient(ellipse 62% 48% at 10% -6%, var(--glow) 0%, transparent 62%),
+    radial-gradient(ellipse 56% 44% at 98% 2%, var(--sky) 0%, transparent 60%),
+    radial-gradient(ellipse 64% 50% at 82% 102%, var(--warm) 0%, transparent 62%),
+    linear-gradient(152deg, var(--base) 0%, var(--sky) 54%, var(--warm) 100%);
+  background-attachment: fixed;
+}
+
+#ddup-pearl[data-font="inter"] {
+  --font-ui: "Inter", "Inter Variable", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", system-ui, sans-serif;
+}
+
+#ddup-pearl[data-font="geist"] {
+  --font-ui: "Geist", "Geist Variable", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", system-ui, sans-serif;
+}
+
+/* Fractal-noise grain overlay (SVG feTurbulence) at subtle glass opacity. */
+#ddup-pearl::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  opacity: .055;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='ddup-grain'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23ddup-grain)'/%3E%3C/svg%3E");
+  background-size: 180px 180px;
+  background-repeat: repeat;
+}
+
+#ddup-pearl > * {
+  position: relative;
+  z-index: 1;
+}
+
+#ddup-pearl *,
+#ddup-pearl *::before,
+#ddup-pearl *::after {
+  box-sizing: border-box;
+}
+
+/* Hidden macOS title bar: the header bar is draggable, interactive children
+ * are not, and the traffic-light inset is reserved at the leading edge. */
+[data-host="desktop"] .bar {
+  --app-region: drag;
+  -webkit-app-region: drag;
+}
+
+[data-host="desktop"] .bar :is(button, a, input, select, textarea, [role="switch"], .awake-pill) {
+  --app-region: no-drag;
+  -webkit-app-region: no-drag;
+}
+
+[data-titlebar="hidden-macos"] .bar {
+  padding-left: 84px;
+}
+
+/* Tabular figures for every metric, size, version, and timestamp. */
+.mono,
+.metric-value,
+.entry-size,
+.entry-count,
+.version-diff,
+.health-score,
+.health-score-value,
+.health-score-max,
+.host-strip dd,
+.host-capsule,
+.kpi-strip dd,
+.kpi-card dd,
+.history-kpis dd,
+.plan-summary dd,
+.report-summary dd,
+.registry-counts dd,
+.popover-cell-value,
+.popover-net-rates,
+.popover-stats .mono,
+.popover-process .mono,
+.data-table td.num-col,
+.data-table th.num-col,
+.timestamp-col,
+.audit-table td,
+.score-value,
+code,
+kbd,
+pre {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+.mono,
+code,
+pre,
+kbd {
+  font-family: var(--font-mono);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #ddup-pearl *,
+  #ddup-pearl *::before,
+  #ddup-pearl *::after {
+    animation-duration: .001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .001ms !important;
+  }
+}
