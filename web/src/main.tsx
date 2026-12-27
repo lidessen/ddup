@@ -1,6 +1,7 @@
 import "./styles.css";
 import "./pearl-surface.css";
 import "./workbench.css";
+import "./desktop.css";
 
 import { createRuntime } from "meowjsx";
 import { createWebRenderer } from "meowjsx/web";
@@ -81,7 +82,7 @@ async function boot(): Promise<void> {
   const root = document.getElementById("app");
   if (!root) throw new Error("DDUP: missing #app root");
 
-  syncView(window.location.hash);
+  syncView(window.location.hash || "#cleanup");
 
   const stopEvents = installEventSubscriptions();
   const stopHashRouting = installHashRouting();

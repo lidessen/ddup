@@ -24,7 +24,7 @@ import {
   type ProcessSort,
 } from "../format";
 import { runScanAll, scanAllError, scanAllReport, scanAllRunning } from "../maintenance-store";
-import { progress, progressOperation } from "../operations-store";
+import { progress } from "../operations-store";
 import { gpuHistory, monitorError, refreshTelemetry, snapshot } from "../telemetry-store";
 import type {
   CapabilityStatus,
@@ -40,10 +40,14 @@ import { Icon } from "./icons";
 import { KeepAwakeCard } from "./keep-awake";
 import { BluetoothBar, DiagnosticsDisclosure, ProgressBar, Sparkline, StatusBadge, ariaBool } from "./shared";
 
+let scoreExpanded = false;
+let activityExpanded = false;
+
 export const processSort = signal<ProcessSort>("memory");
 
 export function resetOverviewState(): void {
   processSort.value = "memory";
+  scoreExpanded = activityExpanded = false;
 }
 
 function clampPercent(value: number): number {
@@ -375,7 +379,6 @@ function ThermalCard({ thermal }: { thermal: ThermalStats }) {
 
 function HealthHero({ snapshot: snap }: { snapshot: Snapshot }) {
   const health = snap.health;
-  const host = snap.host;
   const rows = healthBreakdownRows(health.breakdown);
   const degraded = healthDiagnosticEntries(snap);
   return (
@@ -392,51 +395,36 @@ function HealthHero({ snapshot: snap }: { snapshot: Snapshot }) {
               {health.tier}
             </span>
           </div>
-          <p class="health-sub">Deterministic score from live host telemetry.</p>
-          <dl class="host-strip" aria-label="Host summary">
-            <div>
-              <dt>Chip</dt>
-              <dd>{host.chip_model || "—"}</dd>
-            </div>
-            <div>
-              <dt>RAM</dt>
-              <dd class="mono">{formatBytes(host.total_memory_bytes)}</dd>
-            </div>
-            <div>
-              <dt>macOS</dt>
-              <dd>{host.os_version || "—"}</dd>
-            </div>
-            <div>
-              <dt>Uptime</dt>
-              <dd class="mono">{formatUptime(host.uptime)}</dd>
-            </div>
-          </dl>
         </div>
       </div>
-      <div class="health-breakdown" aria-label="Health score breakdown">
-        {rows.map(row => (
-          <span class="breakdown-pill" data-deduction={row.deduction > 0 ? "true" : "false"}>
-            <span>{row.label}</span>
-            <span class="mono">{row.deduction > 0 ? `−${row.deduction}` : "0"}</span>
-          </span>
-        ))}
-      </div>
-      <div class="health-details">
-        {health.reasons.length > 0 ? (
-          <ul class="health-reasons">
-            {health.reasons.map(reason => (
-              <li>
-                <Icon name="alert" />
-                <span>{reason}</span>
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <p class="health-ok">
-            <Icon name="check" />
-            <span>No deductions — all measured inputs are healthy.</span>
-          </p>
-        )}
+      <details class="score-details" open={scoreExpanded} onToggle={(event: Event) => { scoreExpanded = (event.currentTarget as HTMLDetailsElement).open; }}>
+        <summary>Score details</summary>
+        <div class="health-breakdown" aria-label="Health score breakdown">
+          {rows.map(row => (
+            <span class="breakdown-pill" data-deduction={row.deduction > 0 ? "true" : "false"}>
+              <span>{row.label}</span>
+              <span class="mono">{row.deduction > 0 ? `−${row.deduction}` : "0"}</span>
+            </span>
+          ))}
+        </div>
+        <div class="health-details">
+          {health.reasons.length > 0 ? (
+            <ul class="health-reasons">
+              {health.reasons.map(reason => (
+                <li>
+                  <Icon name="alert" />
+                  <span>{reason}</span>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p class="health-ok">
+              <Icon name="check" />
+              <span>No deductions — all measured inputs are healthy.</span>
+            </p>
+          )}
+        </div>
+      </details>
         <DiagnosticsDisclosure
           id="overview-health-degraded"
           summary={`${degraded.length} limited ${degraded.length === 1 ? "input" : "inputs"}`}
@@ -446,7 +434,6 @@ function HealthHero({ snapshot: snap }: { snapshot: Snapshot }) {
             diagnostic: item.diagnostic || "No diagnostic reported",
           }))}
         />
-      </div>
     </section>
   );
 }
@@ -522,24 +509,33 @@ function MaintenanceCard({ snapshot: snap }: { snapshot: Snapshot }) {
           <Icon name="spark" />
           Maintenance
         </h2>
-        <span class="muted">{maintenance.status === "available" ? "Cumulative" : statusLabel(maintenance.status)}</span>
+        {maintenance.status !== "available" ? <StatusBadge status={maintenance.status} /> : null}
       </header>
       {unavailable ? (
         <DegradedCopy title="Maintenance history unavailable" text={maintenance.diagnostic || "Maintenance history is unavailable."} />
       ) : (
         <dl class="kpi-strip">
           <div>
-            <dt>Cleaned</dt>
+            <dt>Total cleaned</dt>
             <dd class="mono">{formatBytes(maintenance.cleaned_bytes)}</dd>
           </div>
           <div>
-            <dt>Upgraded</dt>
+            <dt>Upgrades</dt>
             <dd class="mono">{String(maintenance.upgraded_count)}</dd>
           </div>
           <div>
             <dt>Cleanup runs</dt>
             <dd class="mono">{String(maintenance.cleaned_runs)}</dd>
           </div>
+        </dl>
+      )}
+      {maintenance.status === "degraded" && maintenance.diagnostic ? (
+        <CardDiagnostics id="overview-maintenance-diagnostics" status={maintenance.status} diagnostic={maintenance.diagnostic} />
+      ) : null}
+      {!unavailable ? (
+        <details class="last-activity" open={activityExpanded} onToggle={(event: Event) => { activityExpanded = (event.currentTarget as HTMLDetailsElement).open; }}>
+          <summary>Last activity</summary>
+          <dl class="kpi-strip">
           <div>
             <dt>Last cleanup</dt>
             <dd class="mono">{formatTimestamp(maintenance.last_cleanup_at)}</dd>
@@ -548,10 +544,8 @@ function MaintenanceCard({ snapshot: snap }: { snapshot: Snapshot }) {
             <dt>Last upgrade</dt>
             <dd class="mono">{formatTimestamp(maintenance.last_upgrade_at)}</dd>
           </div>
-        </dl>
-      )}
-      {maintenance.status === "degraded" && maintenance.diagnostic ? (
-        <CardDiagnostics id="overview-maintenance-diagnostics" status={maintenance.status} diagnostic={maintenance.diagnostic} />
+          </dl>
+        </details>
       ) : null}
       <div class="maintenance-actions">
         <button
@@ -561,26 +555,13 @@ function MaintenanceCard({ snapshot: snap }: { snapshot: Snapshot }) {
           disabled={mapSignal(scanAllRunning, running => running)}
           onClick={() => void runScanAll()}
         >
-          <Icon name="play" />
-          Scan All
+          <Icon name="search" />
+          {mapSignal(scanAllRunning, running => running ? "Scanning…" : "Scan All")}
         </button>
-        <a class="btn btn-quiet" href="#cleanup">
-          Cleanup
-          <Icon name="chevron-right" />
-        </a>
-        <a class="btn btn-quiet" href="#upgrades">
-          Upgrades
-          <Icon name="chevron-right" />
-        </a>
+        <span class="muted">Read-only scan for cleanup and upgrades</span>
       </div>
-      {mapSignal(progressOperation, operation =>
-        mapSignal(scanAllRunning, running =>
-          mapSignal(progress, event =>
-            running || operation === "scan-all" ? (
-              <ProgressBar event={event} label="Scanning all entries" running={running} />
-            ) : null,
-          ),
-        ),
+      {mapSignal(scanAllRunning, running =>
+        running ? mapSignal(progress, event => <ProgressBar event={event} label="Scanning all entries" running={running} />) : null,
       )}
       {mapSignal(scanAllError, error => (error ? <p class="error-copy" role="alert">{error}</p> : null))}
       {mapSignal(scanAllReport, report =>
@@ -597,22 +578,37 @@ function MaintenanceCard({ snapshot: snap }: { snapshot: Snapshot }) {
 }
 
 function OverviewContent({ snapshot: snap }: { snapshot: Snapshot }) {
+  const host = snap.host;
   return (
     <>
       <header class="view-head">
         <div>
-          <p class="eyebrow">Workbench</p>
-          <h1 class="view-title-large">Overview</h1>
+          <h1 class="view-title-large">Monitor</h1>
+          <dl class="host-strip" aria-label="Host summary">
+            <div>
+              <dt>Chip</dt>
+              <dd>{host.chip_model || "—"}</dd>
+            </div>
+            <div>
+              <dt>RAM</dt>
+              <dd class="mono">{formatBytes(host.total_memory_bytes)}</dd>
+            </div>
+            <div>
+              <dt>macOS</dt>
+              <dd>{host.os_version || "—"}</dd>
+            </div>
+            <div>
+              <dt>Uptime</dt>
+              <dd class="mono">{formatUptime(host.uptime)}</dd>
+            </div>
+          </dl>
         </div>
         <button type="button" class="btn btn-quiet" onClick={() => void refreshTelemetry()}>
           <Icon name="refresh" />
           Refresh
         </button>
       </header>
-      <div class="ov-hero-row">
-        <HealthHero snapshot={snap} />
-        <KeepAwakeCard />
-      </div>
+      <HealthHero snapshot={snap} />
       <div class="telemetry-grid" aria-label="Live telemetry">
         <CpuCard cpu={snap.cpu} />
         <GpuCard gpu={snap.gpu} />
@@ -625,6 +621,7 @@ function OverviewContent({ snapshot: snap }: { snapshot: Snapshot }) {
         <TopProcessesCard snapshot={snap} />
         <div class="ov-side-col">
           <BluetoothBar bluetooth={snap.bluetooth} />
+          <KeepAwakeCard />
           <MaintenanceCard snapshot={snap} />
         </div>
       </div>

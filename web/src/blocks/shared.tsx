@@ -6,6 +6,16 @@ import { Icon } from "./icons";
 
 export const ariaBool = (value: boolean): "true" | "false" => (value ? "true" : "false");
 
+/** Focus the newly rendered review or receipt, never the execution button. */
+export async function revealOutcome(request: Promise<unknown>, panelId: string) {
+  if (!await request || typeof document === "undefined") return;
+  requestAnimationFrame(() => {
+    const panel = document.getElementById(panelId);
+    panel?.focus({ preventScroll: true });
+    panel?.scrollIntoView({ block: "start" });
+  });
+}
+
 export function RiskBadge({ risk }: { risk: string }) {
   return (
     <span class="badge badge-risk" data-risk={riskLabel(risk)} data-tone={riskTone(risk)}>

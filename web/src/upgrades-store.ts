@@ -38,7 +38,7 @@ export const upgradesExecuteError = signal("");
 export const upgradesReport = signal<ExecuteReportDTO | null>(null);
 export const upgradesOpenResults = signal<ReadonlySet<string>>(new Set());
 
-function invalidateUpgradesPlan(): void {
+export function invalidateUpgradesPlan(): void {
   upgradesPlan.value = null;
   upgradesPlanError.value = "";
   upgradesReport.value = null;

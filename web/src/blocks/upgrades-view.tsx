@@ -1,3 +1,4 @@
+import { ScanScope } from "./scan-scope";
 import { mapSignal } from "meowjsx/signal";
 import {
   deletionModeDetail,
@@ -14,6 +15,7 @@ import { progress, progressOperation } from "../operations-store";
 import type { DiagnosticDTO, ExecuteReportDTO, PlanDTO, PlanEntryDTO, ScanEntryDTO } from "../types";
 import {
   executeUpgradesAction,
+  invalidateUpgradesPlan,
   planUpgrades,
   scanUpgrades,
   setUpgradeEntrySelected,
@@ -38,7 +40,7 @@ import {
   upgradesSelectedCount,
 } from "../upgrades-store";
 import { Icon } from "./icons";
-import { ProgressBar, RiskBadge, StatusBadge, ariaBool } from "./shared";
+import { revealOutcome, ProgressBar, RiskBadge, StatusBadge, ariaBool } from "./shared";
 
 function DiagnosticsList({ diagnostics }: { diagnostics: DiagnosticDTO[] }) {
   if (!diagnostics || diagnostics.length === 0) return null;
@@ -66,10 +68,8 @@ function UpgradesProgress() {
           mapSignal(upgradesPlanning, planning =>
             mapSignal(upgradesExecuting, executing =>
               mapSignal(progress, event => {
-                const mine =
-                  operation === "upgrades-scan" || operation === "upgrades-plan" || operation === "upgrades-execute";
                 const running = scanning || planning || executing;
-                if (!mine && !running) return null;
+                if (!running) return null;
                 const label =
                   executing || operation === "upgrades-execute"
                     ? "Upgrading selected items"
@@ -138,10 +138,10 @@ function UpgradeEntryRow({ entry }: { entry: ScanEntryDTO }) {
           );
         })}
         <div class="entry-copy">
-          <div class="entry-title-row">
+          <div class="entry-title-row" title={entry.entryId}>
             <span class="entry-name">{entry.entryName}</span>
             <span class="entry-id mono muted">{entry.entryId}</span>
-            <span class="entry-category muted">{entry.category}</span>
+            <span class="entry-category muted">{entry.category.replaceAll("-", " ")}</span>
           </div>
           <div class="entry-badges">
             <RiskBadge risk={entry.risk} />
@@ -217,7 +217,7 @@ function PlanEntryRow({ entry }: { entry: PlanEntryDTO }) {
   return (
     <li class="plan-entry" data-decision={entry.decision} data-risk={entry.risk}>
       <div class="plan-entry-main">
-        <div class="plan-entry-copy">
+        <div class="plan-entry-copy" title={entry.entryId}>
           <span class="entry-name">{entry.entryName}</span>
           <span class="entry-id mono muted">{entry.entryId}</span>
         </div>
@@ -261,13 +261,16 @@ function PlanEntryRow({ entry }: { entry: PlanEntryDTO }) {
 function PlanPanel({ plan }: { plan: PlanDTO }) {
   const mode = planDeletionMode(plan);
   return (
-    <section class="panel plan-panel" id="upgrades-plan-panel" aria-label="Upgrade plan preview">
+    <section class="panel plan-panel" tabindex="-1" id="upgrades-plan-panel" aria-label="Upgrade plan preview">
       <header class="panel-head">
         <h2>
           <Icon name="shield" />
           Upgrade Plan Preview
         </h2>
-        <span class="muted mono">{plan.planId}</span>
+        <button type="button" class="btn btn-quiet" title={plan.planId}
+          disabled={upgradesExecuting} onClick={() => invalidateUpgradesPlan()}>
+          Edit selection
+        </button>
       </header>
       <dl class="plan-summary">
         <div>
@@ -317,7 +320,7 @@ function PlanPanel({ plan }: { plan: PlanDTO }) {
 
 function ExecuteReportPanel({ report }: { report: ExecuteReportDTO }) {
   return (
-    <section class="panel report-panel" id="upgrades-report" aria-label="Upgrade execution report">
+    <section class="panel report-panel" tabindex="-1" id="upgrades-report" aria-label="Upgrade execution report">
       <header class="panel-head">
         <h2>
           <Icon name="terminal" />
@@ -415,25 +418,30 @@ function ExecuteReportPanel({ report }: { report: ExecuteReportDTO }) {
   );
 }
 
+function ScanActions() {
+  return (
+    <div class="view-actions">
+      <button
+        type="button"
+        class="btn btn-quiet"
+        id="upgrades-scan"
+        disabled={mapSignal(upgradesScanning, running => running)}
+        onClick={() => void scanUpgrades()}
+      >
+        <Icon name="search" />
+        {mapSignal(upgradesScanning, scanning => (scanning ? "Scanning…" : "Scan Upgrades"))}
+      </button>
+    </div>
+  );
+}
+
 function UpgradesBody() {
   return (
     <>
       {mapSignal(upgradesScanError, error => (error ? <p class="error-copy" role="alert">{error}</p> : null))}
       {mapSignal(upgradesGroups, groups => {
         if (!upgradesScan.value) {
-          return (
-            <section class="panel empty-panel" role="status">
-              <div class="empty-title">Scan for available software updates</div>
-              <p class="muted">
-                Homebrew formulae and casks, Mac App Store and Sparkle apps, and CLI/toolchain packages are grouped
-                together after a read-only scan.
-              </p>
-              <button type="button" class="btn btn-primary" onClick={() => void scanUpgrades()}>
-                <Icon name="search" />
-                Scan Upgrades
-              </button>
-            </section>
-          );
+          return <ScanScope kind="upgrade" />;
         }
         if (groups.length === 0) {
           return (
@@ -475,51 +483,40 @@ export function UpgradesView() {
     <section class="view view-upgrades" aria-label="Upgrades">
       <header class="view-head">
         <div>
-          <p class="eyebrow">Workbench</p>
           <h1 class="view-title-large">Upgrades</h1>
-          <p class="view-sub">Review outdated Homebrew packages, applications, and CLI tools before upgrading.</p>
         </div>
-        <div class="view-actions">
-          <button
-            type="button"
-            class="btn btn-quiet"
-            id="upgrades-scan"
-            disabled={mapSignal(upgradesScanning, running => running)}
-            onClick={() => void scanUpgrades()}
-          >
-            <Icon name="search" />
-            {mapSignal(upgradesScanning, scanning => (scanning ? "Scanning…" : "Scan Upgrades"))}
-          </button>
-          <button
-            type="button"
-            class="btn btn-primary"
-            id="upgrades-plan-preview"
-            disabled={mapSignal(upgradesCanPlan, allowed => !allowed)}
-            onClick={() => void planUpgrades()}
-          >
-            <Icon name="shield" />
-            {mapSignal(upgradesPlanning, planning => (planning ? "Planning…" : "Preview Plan"))}
-          </button>
-          <button
-            type="button"
-            class="btn btn-primary btn-danger"
-            id="upgrades-execute"
-            disabled={mapSignal(upgradesCanExecute, allowed => !allowed)}
-            onClick={() => void executeUpgradesAction()}
-          >
-            <Icon name="upgrade" />
-            {mapSignal(upgradesExecuting, running => (running ? "Upgrading…" : "Upgrade Selected"))}
-          </button>
-        </div>
+        <ScanActions />
       </header>
       <UpgradesProgress />
-      {mapSignal(upgradesSelectedCount, count => (
-        <p class="selection-summary muted">
-          <span class="mono">{count}</span> {count === 1 ? "item" : "items"} selected for upgrade
-        </p>
-      ))}
       {mapSignal(upgradesExecuteError, error => (error ? <p class="error-copy" role="alert">{error}</p> : null))}
       <UpgradesBody />
+      <footer class="selection-bar">
+        {mapSignal(upgradesSelectedCount, count => (
+          <p class="selection-summary muted">
+            <span class="mono">{count}</span> {count === 1 ? "item" : "items"} selected for upgrade
+          </p>
+        ))}
+        <button
+          type="button"
+          class="btn btn-primary"
+          id="upgrades-plan-preview"
+          disabled={mapSignal(upgradesCanPlan, allowed => !allowed)}
+          onClick={() => void revealOutcome(planUpgrades(), "upgrades-plan-panel")}
+        >
+          <Icon name="shield" />
+          {mapSignal(upgradesPlanning, planning => (planning ? "Planning…" : "Preview Plan"))}
+        </button>
+        <button
+          type="button"
+          class="btn btn-primary btn-danger"
+          id="upgrades-execute"
+          disabled={mapSignal(upgradesCanExecute, allowed => !allowed)}
+          onClick={() => void revealOutcome(executeUpgradesAction(), "upgrades-report")}
+        >
+          <Icon name="upgrade" />
+          {mapSignal(upgradesExecuting, running => (running ? "Upgrading…" : "Upgrade Selected"))}
+        </button>
+      </footer>
     </section>
   );
 }

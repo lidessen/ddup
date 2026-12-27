@@ -71,13 +71,13 @@ function AppearanceSection() {
           Appearance
         </h2>
         <span class="muted">
-          {mapSignal(appearance, mode => (mode === "night" ? "Night · dark glass" : "Day · pearl glass"))}
+          {mapSignal(appearance, mode => (mode === "night" ? "Dark" : "Light"))}
         </span>
       </header>
       <div class="settings-field">
         <div class="settings-field-copy">
           <span class="settings-label">Theme mode</span>
-          <span class="muted">Follow macOS automatically, or pin Day or Night.</span>
+          <span class="muted">Match macOS or choose a theme.</span>
         </div>
         <div class="segmented" role="group" aria-label="Theme mode">
           {THEME_MODES.map(mode => (
@@ -96,7 +96,7 @@ function AppearanceSection() {
       <div class="settings-field">
         <div class="settings-field-copy">
           <span class="settings-label">Font</span>
-          <span class="muted">Interface typeface. Metrics stay tabular monospace.</span>
+          <span class="muted">Numbers stay aligned as values change.</span>
         </div>
         <div class="segmented" role="group" aria-label="Interface font">
           {INTERFACE_FONTS.map(font => (
@@ -138,8 +138,8 @@ function SafetyPolicySection() {
           </button>
         </div>
       </header>
-      <p class="settings-hint muted">
-        Persisted to your single DDUP config file through ValidateAndSaveConfig.
+      <p class="settings-hint muted" title="ValidateAndSaveConfig">
+        Saved in your DDUP configuration file.
         {mapSignal(config, view => (view ? ` (${view.path})` : ""))}
       </p>
       <div class="settings-field">
@@ -268,7 +268,7 @@ function KeepAwakeDefaultsSection() {
           <Icon name="coffee" />
           Keep Awake Defaults
         </h2>
-        <span class="muted">Used by the header switch and popover picker</span>
+        <span class="muted">Sidebar and menu bar</span>
       </header>
       <div class="settings-field">
         <div class="settings-field-copy">
@@ -318,9 +318,7 @@ export function SettingsView() {
     <section class="view view-settings" aria-label="Settings">
       <header class="view-head">
         <div>
-          <p class="eyebrow">Workbench</p>
           <h1 class="view-title-large">Settings</h1>
-          <p class="view-sub">Appearance, tabular typography, safety guardrails, and Keep Awake defaults.</p>
         </div>
       </header>
       <div class="settings-grid">

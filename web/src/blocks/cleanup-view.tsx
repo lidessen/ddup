@@ -1,3 +1,4 @@
+import { ScanScope } from "./scan-scope";
 import { mapSignal } from "meowjsx/signal";
 import {
   cleanupCategories,
@@ -53,7 +54,7 @@ import { progress, progressOperation } from "../operations-store";
 import { registry } from "../registry-store";
 import type { DiagnosticDTO, ExecuteReportDTO, PlanDTO, PlanEntryDTO, ScanEntryDTO } from "../types";
 import { Icon } from "./icons";
-import { ProgressBar, RiskBadge, StatusBadge, ariaBool } from "./shared";
+import { revealOutcome, ProgressBar, RiskBadge, StatusBadge, ariaBool } from "./shared";
 
 function DiagnosticsList({ diagnostics }: { diagnostics: DiagnosticDTO[] }) {
   if (!diagnostics || diagnostics.length === 0) return null;
@@ -80,9 +81,8 @@ function ProgressGate() {
         mapSignal(cleanupScanning, scanning =>
           mapSignal(cleanupExecuting, executing =>
             mapSignal(progress, event => {
-              const mine = operation === "cleanup-scan" || operation === "cleanup-execute";
               const running = scanning || executing;
-              if (!mine && !running) return null;
+              if (!running) return null;
               return (
                 <ProgressBar
                   event={event}
@@ -112,10 +112,10 @@ function EntryRow({ entry }: { entry: ScanEntryDTO }) {
           onChange={(event: Event) => toggleCleanupEntry(entry.entryId, (event.target as HTMLInputElement).checked)}
         />
         <div class="entry-copy">
-          <div class="entry-title-row">
+          <div class="entry-title-row" title={entry.entryId}>
             <span class="entry-name">{entry.entryName}</span>
             <span class="entry-id mono muted">{entry.entryId}</span>
-            <span class="entry-category muted">{entry.category}</span>
+            <span class="entry-category muted">{entry.category.replaceAll("-", " ")}</span>
           </div>
           <div class="entry-badges">
             <RiskBadge risk={entry.risk} />
@@ -204,19 +204,16 @@ function EntryList({ scan }: { scan: NonNullable<typeof cleanupScan.value> }) {
   return (
     <>
       <div class="toolbar cleanup-toolbar">
-        <div class="filter-pills" role="group" aria-label="Cleanup category filter">
-          {["all", ...categories].map(category => (
-            <button
-              type="button"
-              class="filter-pill"
-              data-category={category}
-              aria-pressed={mapSignal(cleanupCategory, current => ariaBool(current === category))}
-              onClick={() => setCleanupCategory(category)}
-            >
-              {category === "all" ? "All" : category}
-            </button>
+        <select
+          aria-label="Cleanup category filter"
+          value={cleanupCategory}
+          onChange={(event: Event) => setCleanupCategory((event.target as HTMLSelectElement).value)}
+        >
+          <option value="all">All categories</option>
+          {categories.map(category => (
+            <option value={category}>{category.replaceAll("-", " ")}</option>
           ))}
-        </div>
+        </select>
         <div class="search-box">
           <Icon name="search" />
           <input
@@ -228,42 +225,6 @@ function EntryList({ scan }: { scan: NonNullable<typeof cleanupScan.value> }) {
             onInput={(event: Event) => setCleanupQuery((event.target as HTMLInputElement).value)}
           />
         </div>
-        <div class="toolbar-actions">
-          {mapSignal(cleanupSelectedIds, ids => {
-            const selectable = cleanupSelectableIds.value;
-            const allSelected = selectable.length > 0 && selectable.every(id => ids.has(id));
-            return (
-              <label class="check-row inline">
-                <input
-                  type="checkbox"
-                  id="cleanup-select-all"
-                  checked={allSelected}
-                  disabled={selectable.length === 0}
-                  onChange={(event: Event) => setAllCleanupSelected((event.target as HTMLInputElement).checked)}
-                />
-                <span>Select all</span>
-              </label>
-            );
-          })}
-          <button
-            type="button"
-            class="btn btn-primary"
-            id="cleanup-plan-preview"
-            disabled={mapSignal(cleanupCanPlan, allowed => !allowed)}
-            onClick={() => void planCleanup()}
-          >
-            <Icon name="shield" />
-            {mapSignal(cleanupPlanning, planning => (planning ? "Planning…" : "Preview Plan"))}
-          </button>
-        </div>
-      </div>
-      <div class="selection-summary muted">
-        {mapSignal(cleanupSelectedIds, ids => (
-          <>
-            {cleanupSelectableIds.value.filter(id => ids.has(id)).length} of {cleanupSelectableIds.value.length} selected ·{" "}
-            <span class="mono">{formatBytes(cleanupSelectionBytes(entries, ids))}</span> reclaimable
-          </>
-        ))}
       </div>
       <ul class="cleanup-list">
         {mapSignal(cleanupQuery, query =>
@@ -290,6 +251,44 @@ function EntryList({ scan }: { scan: NonNullable<typeof cleanupScan.value> }) {
           }),
         )}
       </ul>
+      <footer class="selection-bar">
+        <div class="selection-summary muted">
+          {mapSignal(cleanupSelectedIds, ids => (
+            <>
+              {cleanupSelectableIds.value.filter(id => ids.has(id)).length} of {cleanupSelectableIds.value.length} selected ·{" "}
+              <span class="mono">{formatBytes(cleanupSelectionBytes(entries, ids))}</span> reclaimable
+            </>
+          ))}
+        </div>
+        <div class="toolbar-actions">
+          {mapSignal(cleanupSelectedIds, ids => {
+            const selectable = cleanupSelectableIds.value;
+            const allSelected = selectable.length > 0 && selectable.every(id => ids.has(id));
+            return (
+              <label class="check-row inline">
+                <input
+                  type="checkbox"
+                  id="cleanup-select-all"
+                  checked={allSelected}
+                  disabled={selectable.length === 0}
+                  onChange={(event: Event) => setAllCleanupSelected((event.target as HTMLInputElement).checked)}
+                />
+                <span>Select all</span>
+              </label>
+            );
+          })}
+          <button
+            type="button"
+            class="btn btn-primary"
+            id="cleanup-plan-preview"
+            disabled={mapSignal(cleanupCanPlan, allowed => !allowed)}
+            onClick={() => void revealOutcome(planCleanup(), "cleanup-plan-panel")}
+          >
+            <Icon name="shield" />
+            {mapSignal(cleanupPlanning, planning => (planning ? "Planning…" : "Preview Plan"))}
+          </button>
+        </div>
+      </footer>
     </>
   );
 }
@@ -299,7 +298,7 @@ function PlanEntryRow({ entry }: { entry: PlanEntryDTO }) {
   return (
     <li class="plan-entry" data-decision={entry.decision} data-risk={entry.risk}>
       <div class="plan-entry-main">
-        <div class="plan-entry-copy">
+        <div class="plan-entry-copy" title={entry.entryId}>
           <span class="entry-name">{entry.entryName}</span>
           <span class="entry-id mono muted">{entry.entryId}</span>
         </div>
@@ -345,13 +344,16 @@ function PlanPanel({ plan }: { plan: PlanDTO }) {
   const riskEntries = planRiskEntries(plan);
   const mode = planDeletionMode(plan);
   return (
-    <section class="panel plan-panel" id="cleanup-plan-panel" aria-label="Dry-run plan preview">
+    <section class="panel plan-panel" tabindex="-1" id="cleanup-plan-panel" aria-label="Dry-run plan preview">
       <header class="panel-head">
         <h2>
           <Icon name="shield" />
           Dry-Run Plan Preview
         </h2>
-        <span class="muted mono">{plan.planId}</span>
+        <button type="button" class="btn btn-quiet" title={plan.planId}
+          disabled={cleanupExecuting} onClick={() => discardCleanupPlan()}>
+          Edit selection
+        </button>
       </header>
       <dl class="plan-summary">
         <div>
@@ -420,13 +422,10 @@ function PlanPanel({ plan }: { plan: PlanDTO }) {
           class="btn btn-primary btn-danger"
           id="cleanup-execute"
           disabled={mapSignal(cleanupCanExecute, allowed => !allowed)}
-          onClick={() => void executeCleanupAction()}
+          onClick={() => void revealOutcome(executeCleanupAction(), "cleanup-report")}
         >
           <Icon name="trash" />
           {mapSignal(cleanupExecuting, running => (running ? "Executing…" : "Execute Cleanup"))}
-        </button>
-        <button type="button" class="btn btn-quiet" disabled={mapSignal(cleanupExecuting, running => running)} onClick={() => discardCleanupPlan()}>
-          Discard Plan
         </button>
       </div>
       {mapSignal(cleanupExecuteError, error => (error ? <p class="error-copy" role="alert">{error}</p> : null))}
@@ -436,7 +435,7 @@ function PlanPanel({ plan }: { plan: PlanDTO }) {
 
 function ExecuteReportPanel({ report }: { report: ExecuteReportDTO }) {
   return (
-    <section class="panel report-panel" id="cleanup-report" aria-label="Cleanup execution report">
+    <section class="panel report-panel" tabindex="-1" id="cleanup-report" aria-label="Cleanup execution report">
       <header class="panel-head">
         <h2>
           <Icon name="check" />
@@ -529,24 +528,39 @@ function ExecuteReportPanel({ report }: { report: ExecuteReportDTO }) {
   );
 }
 
+function ScanActions() {
+  return (
+    <div class="view-actions">
+      <label class="check-row inline">
+        <input
+          type="checkbox"
+          id="cleanup-bypass-cache"
+          checked={mapSignal(cleanupBypassCache, value => value)}
+          onChange={(event: Event) => setCleanupBypassCache((event.target as HTMLInputElement).checked)}
+        />
+        <span>Bypass cache</span>
+      </label>
+      <button
+        type="button"
+        class="btn btn-quiet"
+        id="cleanup-scan"
+        disabled={mapSignal(cleanupScanning, scanning => scanning)}
+        onClick={() => void scanCleanup()}
+      >
+        <Icon name="search" />
+        {mapSignal(cleanupScanning, scanning => (scanning ? "Scanning…" : "Scan Cleanup"))}
+      </button>
+    </div>
+  );
+}
+
 function CleanupBody() {
   return (
     <>
       {mapSignal(cleanupScanError, error => (error ? <p class="error-copy" role="alert">{error}</p> : null))}
       {mapSignal(cleanupScan, scan => {
         if (!scan) {
-          return (
-            <section class="panel empty-panel" role="status">
-              <div class="empty-title">Run a scan to find reclaimable space</div>
-              <p class="muted">
-                Every cleanup entry is scanned read-only first. Nothing is changed until you preview a plan and execute it.
-              </p>
-              <button type="button" class="btn btn-primary" onClick={() => void scanCleanup()}>
-                <Icon name="search" />
-                Scan Cleanup
-              </button>
-            </section>
-          );
+          return <ScanScope kind="cleanup" />;
         }
         return <EntryList scan={scan} />;
       })}
@@ -562,31 +576,9 @@ export function CleanupView() {
     <section class="view view-cleanup" aria-label="Cleanup">
       <header class="view-head">
         <div>
-          <p class="eyebrow">Workbench</p>
           <h1 class="view-title-large">Cleanup</h1>
-          <p class="view-sub">Reclaim disk space with Trash-first safety and explicit previews.</p>
         </div>
-        <div class="view-actions">
-          <label class="check-row inline">
-            <input
-              type="checkbox"
-              id="cleanup-bypass-cache"
-              checked={mapSignal(cleanupBypassCache, value => value)}
-              onChange={(event: Event) => setCleanupBypassCache((event.target as HTMLInputElement).checked)}
-            />
-            <span>Bypass cache</span>
-          </label>
-          <button
-            type="button"
-            class="btn btn-primary"
-            id="cleanup-scan"
-            disabled={mapSignal(cleanupScanning, scanning => scanning)}
-            onClick={() => void scanCleanup()}
-          >
-            <Icon name="search" />
-            {mapSignal(cleanupScanning, scanning => (scanning ? "Scanning…" : "Scan Cleanup"))}
-          </button>
-        </div>
+        <ScanActions />
       </header>
       <ProgressGate />
       <CleanupBody />

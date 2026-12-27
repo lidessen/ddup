@@ -125,27 +125,25 @@ function AuditTable() {
             <thead>
               <tr>
                 <th>Time</th>
-                <th>Kind</th>
-                <th>Entry</th>
+                <th>Entry and target</th>
                 <th>Action</th>
-                <th>Target</th>
                 <th>Risk</th>
                 <th>Status</th>
                 <th class="num-col">Reclaimed</th>
-                <th>Error</th>
               </tr>
             </thead>
             <tbody>
               {records.map(record => (
                 <tr data-testid="audit-row" data-record={record.id}>
                   <td class="mono timestamp-col">{formatTimestamp(record.created_at, "—")}</td>
-                  <td>
-                    <span class="badge badge-neutral">{record.kind}</span>
+                  <td class="audit-entry">
+                    <strong>{record.entry_id}</strong>
+                    <span class="block muted" title={record.target}>{record.target || "—"}</span>
+                    {record.error ? <span class="block error-copy">{record.error}</span> : null}
                   </td>
-                  <td class="mono entry-id-col">{record.entry_id}</td>
-                  <td>{record.action || "—"}</td>
-                  <td class="mono target-col" title={record.target}>
-                    {record.target || "—"}
+                  <td>
+                    {record.kind}
+                    <span class="block muted">{record.action || "—"}</span>
                   </td>
                   <td>
                     <RiskBadge risk={record.risk} />
@@ -154,9 +152,6 @@ function AuditTable() {
                     <StatusBadge status={statusForRecord(record)} />
                   </td>
                   <td class="mono num-col">{formatBytes(record.bytes_reclaimed)}</td>
-                  <td class="error-col" title={record.error}>
-                    {record.error ? record.error : <span class="muted">—</span>}
-                  </td>
                 </tr>
               ))}
             </tbody>
@@ -172,9 +167,7 @@ export function HistoryView() {
     <section class="view view-history" aria-label="History">
       <header class="view-head">
         <div>
-          <p class="eyebrow">Workbench</p>
           <h1 class="view-title-large">History</h1>
-          <p class="view-sub">Every cleanup, upgrade, dry run, and blocked action from the local audit log.</p>
         </div>
         <div class="view-actions">
           <button

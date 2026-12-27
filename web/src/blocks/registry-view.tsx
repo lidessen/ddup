@@ -141,6 +141,8 @@ function RegistryEntryCard({ entry }: { entry: RegistryEntryDTO }) {
         </div>
       </div>
       <p class="registry-description">{entry.description}</p>
+      <details class="registry-details">
+        <summary>Detect preconditions &amp; primitive spec</summary>
       <div class="registry-meta muted">
         <span>Primitive: <code class="mono">{entry.primitive.type}</code></span>
         {entry.primitive.summary ? <span>{entry.primitive.summary}</span> : null}
@@ -154,8 +156,6 @@ function RegistryEntryCard({ entry }: { entry: RegistryEntryDTO }) {
         ) : null}
       </div>
       {entry.notes ? <p class="registry-notes muted">{entry.notes}</p> : null}
-      <details class="registry-details" open>
-        <summary>Detect preconditions &amp; primitive spec</summary>
         <DetectPreconditions entry={entry} />
         <div class="primitive-head">
           <span class="muted">Primitive</span>
@@ -420,9 +420,7 @@ export function RegistryView() {
     <section class="view view-registry" aria-label="Registry">
       <header class="view-head">
         <div>
-          <p class="eyebrow">Workbench</p>
           <h1 class="view-title-large">Registry</h1>
-          <p class="view-sub">Inspect declarative cleanup and upgrade rules, then edit the single DDUP config file.</p>
         </div>
         <div class="view-actions">
           <button
