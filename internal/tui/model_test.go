@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -170,7 +171,7 @@ func TestModelViewUsesAltScreenAndTruncatesLongLines(t *testing.T) {
 	assertViewFits(t, m)
 }
 
-func TestModelQuitReleasesKeepAwake(t *testing.T) {
+func TestModelQuitDefersKeepAwakeReleaseToShutdown(t *testing.T) {
 	aw := &fakeAwake{status: awake.Status{Active: true, Platform: "darwin", Supported: true}}
 	m := newTestModel(t, Options{Awake: aw})
 
@@ -181,25 +182,113 @@ func TestModelQuitReleasesKeepAwake(t *testing.T) {
 	if _, ok := cmd().(tea.QuitMsg); !ok {
 		t.Fatalf("q command returned %T, want tea.QuitMsg", cmd())
 	}
-	if aw.stopCount() != 1 {
-		t.Fatalf("Stop calls after q = %d, want 1", aw.stopCount())
+	if aw.stopCount() != 0 {
+		t.Fatalf("Update(q) must not stop Keep Awake synchronously, Stop calls = %d", aw.stopCount())
 	}
 	if err := m.Shutdown(); err != nil {
 		t.Fatalf("Shutdown: %v", err)
 	}
 	if aw.stopCount() != 1 {
+		t.Fatalf("Stop calls after Shutdown = %d, want 1", aw.stopCount())
+	}
+	if err := m.Shutdown(); err != nil {
+		t.Fatalf("second Shutdown: %v", err)
+	}
+	if aw.stopCount() != 1 {
 		t.Fatalf("Shutdown must be idempotent, Stop calls = %d", aw.stopCount())
 	}
 
-	// Ctrl+C also releases Keep Awake.
+	// Ctrl+C also defers Keep Awake release to Shutdown.
 	aw2 := &fakeAwake{status: awake.Status{Active: true, Platform: "darwin", Supported: true}}
 	m2 := newTestModel(t, Options{Awake: aw2})
 	cmd = press(m2, "ctrl+c")
 	if _, ok := cmd().(tea.QuitMsg); !ok {
 		t.Fatal("ctrl+c did not return tea.QuitMsg")
 	}
+	if aw2.stopCount() != 0 {
+		t.Fatalf("Update(ctrl+c) must not stop Keep Awake synchronously, Stop calls = %d", aw2.stopCount())
+	}
+	if err := m2.Shutdown(); err != nil {
+		t.Fatalf("Shutdown after ctrl+c: %v", err)
+	}
 	if aw2.stopCount() != 1 {
-		t.Fatalf("Stop calls after ctrl+c = %d, want 1", aw2.stopCount())
+		t.Fatalf("Stop calls after ctrl+c Shutdown = %d, want 1", aw2.stopCount())
+	}
+}
+
+func TestUpdateQuitDoesNotBlockOnSlowAwakeBackend(t *testing.T) {
+	stopStarted := make(chan struct{})
+	stopRelease := make(chan struct{})
+	aw := &fakeAwake{status: awake.Status{Active: true, Platform: "darwin", Supported: true}}
+	aw.stopFn = func() error {
+		close(stopStarted)
+		<-stopRelease
+		return nil
+	}
+
+	m := newTestModel(t, Options{Awake: aw})
+	updateDone := make(chan tea.Cmd, 1)
+	go func() { updateDone <- press(m, "q") }()
+	select {
+	case cmd := <-updateDone:
+		if _, ok := cmd().(tea.QuitMsg); !ok {
+			t.Fatal("q did not return tea.QuitMsg")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Update(q) blocked on the Keep Awake backend")
+	}
+	if aw.stopCount() != 0 {
+		t.Fatalf("Update(q) called Stop preconditionally: %d", aw.stopCount())
+	}
+
+	ctrl := newTestModel(t, Options{Awake: aw})
+	ctrlDone := make(chan tea.Cmd, 1)
+	go func() { ctrlDone <- press(ctrl, "ctrl+c") }()
+	select {
+	case cmd := <-ctrlDone:
+		if _, ok := cmd().(tea.QuitMsg); !ok {
+			t.Fatal("ctrl+c did not return tea.QuitMsg")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Update(ctrl+c) blocked on the Keep Awake backend")
+	}
+	if aw.stopCount() != 0 {
+		t.Fatalf("Update(ctrl+c) called Stop preconditionally: %d", aw.stopCount())
+	}
+
+	// Run still waits for the release before returning.
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- Run(context.Background(), Options{
+			Awake: aw,
+			runProgram: func(_ context.Context, model tea.Model) error {
+				m := model.(*Model)
+				press(m, "q")
+				return nil
+			},
+		})
+	}()
+	select {
+	case <-stopStarted:
+	case <-time.After(time.Second):
+		t.Fatal("Run did not attempt Keep Awake release")
+	}
+	select {
+	case err := <-runDone:
+		t.Fatalf("Run returned before Awake.Stop finished: %v", err)
+	default:
+	}
+	close(stopRelease)
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Run did not return after Awake.Stop finished")
+	}
+	if aw.stopCount() != 1 {
+		t.Fatalf("Stop calls after Run = %d, want 1", aw.stopCount())
 	}
 }
 
@@ -265,14 +354,21 @@ func TestModelDialogRouting(t *testing.T) {
 		t.Fatal("confirm must run the action and close the dialog")
 	}
 
-	// Ctrl+C while a dialog is open quits and releases Keep Awake.
+	// Ctrl+C while a dialog is open quits and defers Keep Awake release to
+	// Shutdown.
 	send(m, detailRequestMsg{title: "Details", lines: []string{"x"}})
 	cmd = press(m, "ctrl+c")
 	if _, ok := cmd().(tea.QuitMsg); !ok {
 		t.Fatal("ctrl+c with dialog did not quit")
 	}
+	if aw.stopCount() != 0 {
+		t.Fatalf("ctrl+c with dialog must not stop synchronously, Stop calls = %d", aw.stopCount())
+	}
+	if err := m.Shutdown(); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
 	if aw.stopCount() != 1 {
-		t.Fatalf("ctrl+c with dialog Stop calls = %d, want 1", aw.stopCount())
+		t.Fatalf("ctrl+c with dialog Shutdown Stop calls = %d, want 1", aw.stopCount())
 	}
 }
 
@@ -284,7 +380,7 @@ func TestModelKeyHintsFollowActiveTabAndDialog(t *testing.T) {
 	}
 	press(m, "2")
 	cleanup := plainView(m)
-	if !strings.Contains(cleanup, "r scan") || !strings.Contains(cleanup, "x execute") {
+	if !strings.Contains(cleanup, "r scan") || !strings.Contains(cleanup, "enter execute") || !strings.Contains(cleanup, "/ search") {
 		t.Fatalf("cleanup hints missing:\n%s", cleanup)
 	}
 	send(m, detailRequestMsg{title: "T", lines: []string{"a"}})

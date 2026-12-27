@@ -44,6 +44,8 @@ func keyPress(s string) tea.KeyPressMsg {
 		return tea.KeyPressMsg{Code: tea.KeyHome}
 	case "end":
 		return tea.KeyPressMsg{Code: tea.KeyEnd}
+	case "backspace":
+		return tea.KeyPressMsg{Code: tea.KeyBackspace}
 	}
 	if strings.HasPrefix(s, "ctrl+") && len(s) == 6 {
 		return tea.KeyPressMsg{Code: rune(s[5]), Mod: tea.ModCtrl}
@@ -216,6 +218,7 @@ type fakeAwake struct {
 	mu       sync.Mutex
 	status   awake.Status
 	toggleFn func(context.Context, awake.Options) (awake.Status, error)
+	stopFn   func() error
 	stopErr  error
 	toggles  []awake.Options
 	stops    int
@@ -246,12 +249,17 @@ func (f *fakeAwake) Toggle(ctx context.Context, opts awake.Options) (awake.Statu
 
 func (f *fakeAwake) Stop() error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.stops++
 	if f.status.Active {
 		f.status.Active = false
 	}
-	return f.stopErr
+	fn := f.stopFn
+	stopErr := f.stopErr
+	f.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return stopErr
 }
 
 func (f *fakeAwake) toggleCalls() []awake.Options {

@@ -94,23 +94,28 @@ func TestCleanupScanSelectionAndDetail(t *testing.T) {
 	if !strings.Contains(plainView(m), "Cleanup — 3 entries · 3 selected") {
 		t.Fatalf("selection count did not update:\n%s", plainView(m))
 	}
+	// 'a' on Cleanup selects ONLY safe entries and clears caution/destructive.
 	press(m, "a")
-	if tab.selectedCount() != 0 {
-		t.Fatalf("select-all toggle count = %d, want 0", tab.selectedCount())
+	if !tab.selected["cache"] || tab.selected["logs"] || tab.selected["big"] || tab.selectedCount() != 1 {
+		t.Fatalf("a did not select safe-only entries: %+v", tab.selected)
 	}
+	if !strings.Contains(tab.status, "safe") {
+		t.Fatalf("safe-only selection status = %q", tab.status)
+	}
+	// Pressing 'a' repeatedly keeps the same safe-only invariant.
 	press(m, "a")
-	if tab.selectedCount() != 3 {
-		t.Fatalf("select-all count = %d, want 3", tab.selectedCount())
+	if !tab.selected["cache"] || tab.selected["logs"] || tab.selected["big"] || tab.selectedCount() != 1 {
+		t.Fatalf("second a changed safe-only selection: %+v", tab.selected)
 	}
 	press(m, "down") // cursor on cache
 	if tab.cursor != 1 {
 		t.Fatalf("down cursor = %d, want 1", tab.cursor)
 	}
 	press(m, "space")
-	if tab.selected["cache"] || tab.selectedCount() != 2 {
+	if tab.selected["cache"] || tab.selectedCount() != 0 {
 		t.Fatalf("space did not deselect cache: %+v", tab.selected)
 	}
-	if !strings.Contains(plainView(m), "Cleanup — 3 entries · 2 selected") {
+	if !strings.Contains(plainView(m), "Cleanup — 3 entries · 0 selected") {
 		t.Fatalf("selection count did not update after deselect:\n%s", plainView(m))
 	}
 
@@ -136,14 +141,14 @@ func TestCleanupScanSelectionAndDetail(t *testing.T) {
 		t.Fatalf("cursor = %d, want 1", tab.cursor)
 	}
 
-	// Enter opens a modal detail with the scan outcome.
-	cmd = press(m, "enter")
+	// 'd' opens the item detail modal with the scan outcome.
+	cmd = press(m, "d")
 	if cmd == nil {
-		t.Fatal("enter returned nil command")
+		t.Fatal("d returned nil command")
 	}
 	msg, ok := cmd().(detailRequestMsg)
 	if !ok {
-		t.Fatalf("enter returned %T, want detailRequestMsg", cmd())
+		t.Fatalf("d returned %T, want detailRequestMsg", cmd())
 	}
 	if !strings.Contains(msg.title, "cache") {
 		t.Fatalf("detail title = %q", msg.title)
@@ -161,6 +166,15 @@ func TestCleanupScanSelectionAndDetail(t *testing.T) {
 	press(m, "esc")
 	if m.dialog != nil {
 		t.Fatal("esc did not close detail dialog")
+	}
+	// 'i' is an alias for the item detail modal.
+	cmd = press(m, "i")
+	if cmd == nil {
+		t.Fatal("i returned nil command")
+	}
+	msg, ok = cmd().(detailRequestMsg)
+	if !ok || !strings.Contains(msg.title, "cache") {
+		t.Fatalf("i returned %T title=%q", msg, msg.title)
 	}
 }
 
@@ -307,8 +321,8 @@ func TestCleanupExecuteConfirmAndStreamingLogs(t *testing.T) {
 	pump(t, m, press(m, "r"))
 	tab := cleanupTab(m)
 
-	// x builds a non-dry-run execution plan and opens a confirmation dialog.
-	pump(t, m, press(m, "x"))
+	// Enter builds a non-dry-run execution plan and opens a confirmation modal.
+	pump(t, m, press(m, "enter"))
 	plans := eng.plans()
 	if len(plans) != 1 {
 		t.Fatalf("plan calls = %d, want 1", len(plans))
@@ -324,10 +338,17 @@ func TestCleanupExecuteConfirmAndStreamingLogs(t *testing.T) {
 		t.Fatal("safe plan should not use danger styling")
 	}
 	view := plainView(m)
-	for _, want := range []string{"Execute cleanup plan?", "Dry run: no", "cache", "6.0 KB", "y/enter execute"} {
+	for _, want := range []string{
+		"Execute cleanup plan?", "Dry run: no", "cache", "6.0 KB",
+		"Deletion mode: Trash-first", "items selected", "y/enter execute",
+		"[safe] cache", "~/Library/Caches/go-build", "~/.npm/_cacache",
+	} {
 		if !strings.Contains(view, want) {
 			t.Errorf("confirm dialog missing %q:\n%s", want, view)
 		}
+	}
+	if strings.Contains(view, "DESTRUCTIVE WARNING") {
+		t.Errorf("safe plan must not show a destructive warning:\n%s", view)
 	}
 	assertViewFits(t, m)
 
@@ -340,7 +361,7 @@ func TestCleanupExecuteConfirmAndStreamingLogs(t *testing.T) {
 	}
 
 	// Re-open the confirm dialog and confirm this time.
-	pump(t, m, press(m, "x"))
+	pump(t, m, press(m, "enter"))
 	if _, ok := m.dialog.(*confirmDialog); !ok {
 		t.Fatalf("second confirm dialog = %T", m.dialog)
 	}
@@ -443,6 +464,7 @@ func TestCleanupConfirmDestructivePlanUsesDanger(t *testing.T) {
 		planFn: func(_ *engine.ScanReport, req engine.PlanRequest) (*engine.Plan, error) {
 			plan := samplePlan(req.DryRun)
 			plan.Entries[0].Risk = safety.RiskDestructive
+			plan.Entries[0].Entry.Risk = registry.RiskDestructive
 			plan.Entries[0].RequiresConfirmation = true
 			plan.Entries[0].Confirmed = true
 			return plan, nil
@@ -451,13 +473,113 @@ func TestCleanupConfirmDestructivePlanUsesDanger(t *testing.T) {
 	m := newTestModel(t, Options{Entries: sampleEntries(), Engine: eng})
 	press(m, "2")
 	pump(t, m, press(m, "r"))
-	pump(t, m, press(m, "x"))
+	pump(t, m, press(m, "enter"))
 	cd, ok := m.dialog.(*confirmDialog)
 	if !ok {
 		t.Fatalf("dialog = %T, want *confirmDialog", m.dialog)
 	}
 	if !cd.danger {
 		t.Fatal("destructive plan confirm dialog should be danger styled")
+	}
+	view := plainView(m)
+	for _, want := range []string{"DESTRUCTIVE WARNING", "[destructive] cache", "estimated 6.0 KB", "Deletion mode: Trash-first"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("destructive confirm dialog missing %q:\n%s", want, view)
+		}
+	}
+}
+
+func TestCleanupConfirmRejectedUntilVisibleAfterResize(t *testing.T) {
+	eng := &fakeEngine{
+		scanFn: func(context.Context, engine.ScanRequest) (*engine.ScanReport, error) {
+			return sampleScanReport(), nil
+		},
+		planFn: func(_ *engine.ScanReport, req engine.PlanRequest) (*engine.Plan, error) {
+			plan := samplePlan(req.DryRun)
+			plan.Entries[0].Risk = safety.RiskDestructive
+			plan.Entries[0].Entry.Risk = registry.RiskDestructive
+			plan.Entries[0].RequiresConfirmation = true
+			plan.Entries[0].Confirmed = true
+			return plan, nil
+		},
+	}
+	eng.executeFn = func(_ context.Context, _ *engine.Plan, req engine.ExecuteRequest) (*engine.ExecuteReport, error) {
+		req.OnProgress(engine.ProgressEvent{Phase: engine.PhaseExecute, Kind: engine.ProgressCompleted, Bytes: 6144})
+		return sampleReport(), nil
+	}
+	m := newTestModel(t, Options{Entries: sampleEntries(), Engine: eng})
+	press(m, "2")
+	pump(t, m, press(m, "r"))
+	pump(t, m, press(m, "enter"))
+	cd, ok := m.dialog.(*confirmDialog)
+	if !ok {
+		t.Fatalf("dialog = %T, want *confirmDialog", m.dialog)
+	}
+
+	// Shrinking the terminal hides the plan/destructive warning: Enter and y
+	// must be refused and the dialog must explain that a resize is needed.
+	for _, size := range []tea.WindowSizeMsg{{Width: 34, Height: 24}, {Width: 120, Height: 8}} {
+		send(m, size)
+		view := plainView(m)
+		if !strings.Contains(view, "Resize needed") && !strings.Contains(view, "too small") {
+			t.Fatalf("small %dx%d view missing resize message:\n%s", size.Width, size.Height, view)
+		}
+		for _, k := range []string{"y", "enter"} {
+			if cmd := press(m, k); cmd != nil {
+				t.Fatalf("%s at %dx%d returned a command; confirmation must be refused", k, size.Width, size.Height)
+			}
+			if m.dialog == nil {
+				t.Fatalf("%s at %dx%d closed the dialog instead of refusing", k, size.Width, size.Height)
+			}
+		}
+	}
+	if len(eng.executes()) != 0 {
+		t.Fatalf("hidden destructive plan executed: %d", len(eng.executes()))
+	}
+	if cd.notice == "" || !strings.Contains(cd.notice, "Resize") {
+		t.Fatalf("dialog notice = %q", cd.notice)
+	}
+
+	// Enlarging the terminal shows the whole plan and warning, and Enter is
+	// then accepted to start the streaming execution.
+	send(m, tea.WindowSizeMsg{Width: 140, Height: 40})
+	view := plainView(m)
+	for _, want := range []string{
+		"Execute cleanup plan?",
+		"DESTRUCTIVE WARNING",
+		"Deletion mode: Trash-first",
+		"estimated 6.0 KB",
+		"[destructive] cache",
+		"~/Library/Caches/go-build",
+	} {
+		if !strings.Contains(view, want) {
+			t.Errorf("resized confirm view missing %q:\n%s", want, view)
+		}
+	}
+	action := press(m, "enter")
+	if action == nil {
+		t.Fatal("enter after resize returned nil action")
+	}
+	if m.dialog != nil {
+		t.Fatal("enter after resize did not close the dialog")
+	}
+	reqMsg, ok := action().(executeRequestMsg)
+	if !ok {
+		t.Fatalf("confirm action produced %T", action())
+	}
+	_, wait := m.Update(reqMsg)
+	if wait == nil {
+		t.Fatal("execute request did not start streaming")
+	}
+	for steps := 0; wait != nil && steps < 50; steps++ {
+		msg := wait()
+		if msg == nil {
+			break
+		}
+		_, wait = m.Update(msg)
+	}
+	if len(eng.executes()) != 1 {
+		t.Fatalf("execute calls = %d, want 1", len(eng.executes()))
 	}
 }
 

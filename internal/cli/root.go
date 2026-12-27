@@ -42,13 +42,15 @@ func Execute(ctx context.Context, opts Options) error {
 	opts = opts.withDefaults()
 	st := newCLIState(opts)
 	root := buildRoot(st)
+	args := resolveArgs(opts.Args)
 	if opts.Args != nil {
 		root.SetArgs(opts.Args)
-		// Pre-seed JSON error handling from the raw arguments so flag-parse
-		// failures (before pflag binds --json) still emit a JSON envelope.
-		if argsRequestJSON(opts.Args) {
-			st.jsonOutput = true
-		}
+	}
+	// Pre-seed JSON error handling from the raw arguments so flag-parse
+	// failures (before pflag binds --json) still emit a JSON envelope. When
+	// Options.Args is nil the process arguments are what Cobra will parse.
+	if argsRequestJSON(args) {
+		st.jsonOutput = true
 	}
 	return fang.Execute(
 		ctx,
@@ -70,9 +72,21 @@ func Execute(ctx context.Context, opts Options) error {
 	)
 }
 
+// resolveArgs returns the arguments Cobra will parse: the explicit Options.Args
+// when provided, otherwise the process arguments.
+func resolveArgs(args []string) []string {
+	if args != nil {
+		return args
+	}
+	return os.Args[1:]
+}
+
 func argsRequestJSON(args []string) bool {
 	enabled := false
 	for _, arg := range args {
+		if arg == "--" {
+			break
+		}
 		switch arg {
 		case "--json", "--json=true":
 			enabled = true

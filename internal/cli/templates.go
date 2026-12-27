@@ -142,8 +142,66 @@ func checkConfigTargetConflict(target string) error {
 	return nil
 }
 
-// writeConfigTarget writes a config file, refusing to overwrite unless force
-// is set. It reports whether an existing file was replaced.
+// canonicalPath resolves a path to an absolute, symlink-resolved form. When
+// the path itself does not exist yet, symlinks in its nearest existing
+// ancestor are resolved so alias paths compare equal to their real target.
+func canonicalPath(path string) string {
+	if strings.TrimSpace(path) == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		abs = filepath.Clean(path)
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved
+	}
+	dir := abs
+	var suffix []string
+	for {
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		suffix = append([]string{filepath.Base(dir)}, suffix...)
+		dir = parent
+		if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+			return filepath.Join(append([]string{resolved}, suffix...)...)
+		}
+	}
+	return abs
+}
+
+// sameConfigFile reports whether two paths refer to the same file, including
+// symlink aliases and hard links.
+func sameConfigFile(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if canonicalPath(a) == canonicalPath(b) {
+		return true
+	}
+	infoA, errA := os.Stat(a)
+	infoB, errB := os.Stat(b)
+	if errA == nil && errB == nil && os.SameFile(infoA, infoB) {
+		return true
+	}
+	return false
+}
+
+// Test hooks for deterministic atomic-write failure injection.
+var (
+	createConfigTempFile = func(dir string) (*os.File, error) {
+		return os.CreateTemp(dir, ".ddup-config-*.tmp")
+	}
+	renameConfigFile = os.Rename
+)
+
+// writeConfigTarget writes a config file atomically: data is written, synced,
+// and closed in a temporary file in the destination directory and then
+// renamed into place. An existing config is never truncated or removed if any
+// step fails. It refuses to overwrite unless force is set and reports whether
+// an existing file was replaced.
 func writeConfigTarget(path string, data []byte, force bool) (overwritten bool, err error) {
 	info, statErr := os.Stat(path)
 	exists := false
@@ -161,30 +219,46 @@ func writeConfigTarget(path string, data []byte, force bool) (overwritten bool, 
 		return false, statErr
 	}
 
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return false, fmt.Errorf("cli: create config directory: %w", err)
 	}
-	flags := os.O_WRONLY | os.O_CREATE
-	if exists || force {
-		flags |= os.O_TRUNC
-	} else {
-		flags |= os.O_EXCL
-	}
-	f, err := os.OpenFile(path, flags, 0o600)
+	f, err := createConfigTempFile(dir)
 	if err != nil {
-		if errors.Is(err, os.ErrExist) {
-			return false, fmt.Errorf("%w: refusing to overwrite %q (pass --force to replace it)", os.ErrExist, path)
-		}
-		return false, fmt.Errorf("cli: write config %q: %w", path, err)
+		return false, fmt.Errorf("cli: create temp config for %q: %w", path, err)
 	}
+	tmp := f.Name()
+	removeTmp := true
+	defer func() {
+		if removeTmp {
+			_ = os.Remove(tmp)
+		}
+	}()
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
-		_ = os.Remove(path)
 		return false, fmt.Errorf("cli: write config %q: %w", path, err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return false, fmt.Errorf("cli: sync config %q: %w", path, err)
 	}
 	if err := f.Close(); err != nil {
 		return false, fmt.Errorf("cli: close config %q: %w", path, err)
 	}
+	if err := os.Chmod(tmp, 0o600); err != nil {
+		return false, fmt.Errorf("cli: chmod config %q: %w", path, err)
+	}
+	if !exists && !force {
+		if _, statErr := os.Stat(path); statErr == nil {
+			return false, fmt.Errorf("%w: refusing to overwrite %q (pass --force to replace it)", os.ErrExist, path)
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return false, statErr
+		}
+	}
+	if err := renameConfigFile(tmp, path); err != nil {
+		return false, fmt.Errorf("cli: replace config %q: %w", path, err)
+	}
+	removeTmp = false
 	return exists, nil
 }
 

@@ -11,6 +11,7 @@ package tui
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -92,16 +93,83 @@ func (o Options) withDefaults() Options {
 	return o
 }
 
+// executionScope owns the lifecycle of background engine executions started
+// by the mutation tabs. The engine writes audit rows and releases its process
+// lock before Execute returns, so Shutdown cancels the scope and waits for
+// every in-flight execution to return before the CLI is allowed to close the
+// state store.
+type executionScope struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	mu      sync.Mutex
+	wg      sync.WaitGroup
+	closing bool
+}
+
+func newExecutionScope(parent context.Context) *executionScope {
+	ctx, cancel := context.WithCancel(parent)
+	return &executionScope{ctx: ctx, cancel: cancel}
+}
+
+// start registers one background execution and returns the cancellable
+// context it must use. It reports false once shutdown has begun so no new
+// store-touching work can start while Shutdown is waiting.
+func (s *executionScope) start() (context.Context, func(), bool) {
+	if s == nil {
+		return context.Background(), func() {}, true
+	}
+	s.mu.Lock()
+	if s.closing {
+		s.mu.Unlock()
+		return nil, nil, false
+	}
+	s.wg.Add(1)
+	ctx := s.ctx
+	s.mu.Unlock()
+
+	var once sync.Once
+	done := func() { once.Do(s.wg.Done) }
+	return ctx, done, true
+}
+
+// cancelNow asks in-flight executions to stop without blocking the caller.
+func (s *executionScope) cancelNow() {
+	if s == nil {
+		return
+	}
+	s.cancel()
+}
+
+// shutdown cancels in-flight executions and waits for them to finish their
+// audit write and lock cleanup.
+func (s *executionScope) shutdown() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.closing = true
+	s.mu.Unlock()
+	s.cancel()
+	s.wg.Wait()
+}
+
 // Run launches the interactive TUI until the user quits or ctx is canceled.
-// It always releases Keep Awake before returning, including on errors and
-// interrupts.
-func Run(ctx context.Context, opts Options) error {
+// Its deferred cleanup waits for in-flight executions and releases Keep Awake
+// before returning, including on normal quit, interrupts, and errors.
+func Run(ctx context.Context, opts Options) (retErr error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	opts = opts.withDefaults()
 	runCtx, cancel := context.WithCancel(ctx)
 	m := NewModel(runCtx, opts)
+
+	defer func() {
+		stopErr := m.Shutdown()
+		cancel()
+		retErr = errors.Join(retErr, stopErr)
+	}()
 
 	runner := opts.runProgram
 	if runner == nil {
@@ -115,8 +183,5 @@ func Run(ctx context.Context, opts Options) error {
 		}
 	}
 
-	runErr := runner(runCtx, m)
-	stopErr := m.Shutdown()
-	cancel()
-	return errors.Join(runErr, stopErr)
+	return runner(runCtx, m)
 }

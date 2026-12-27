@@ -81,6 +81,9 @@ config for manual recreation as declarative v2 entries.`,
 			if err != nil {
 				return err
 			}
+			if sameConfigFile(from, target) {
+				return fmt.Errorf("cli: migrate --from %q and --to %q refer to the same file; refusing to overwrite the legacy config source", from, target)
+			}
 			data, err := renderMigrateConfig(format, from, legacy.Tasks)
 			if err != nil {
 				return err

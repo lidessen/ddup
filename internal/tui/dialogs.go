@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"strings"
 
 	tea "charm.land/bubbletea/v2"
 	uv "github.com/charmbracelet/ultraviolet"
@@ -20,19 +21,81 @@ type dialog interface {
 }
 
 // confirmDialog asks the user to confirm a mutating action. The action command
-// is returned only when the user confirms; canceling discards it.
+// is returned only when the user confirms; canceling discards it. Confirmation
+// is refused unless the complete plan body (including any destructive warning)
+// fits visibly on screen.
 type confirmDialog struct {
 	title        string
 	lines        []string
 	confirmLabel string
 	danger       bool
 	action       tea.Cmd
+	bounds       uv.Rectangle
+	notice       string
+}
+
+const (
+	confirmMinWidth  = 40
+	confirmMinHeight = 5
+)
+
+type confirmLayout struct {
+	width      int
+	height     int
+	innerWidth int
+	needW      int
+	needH      int
+	fits       bool
 }
 
 var _ dialog = (*confirmDialog)(nil)
 
 func (d *confirmDialog) Hints() string {
 	return "y/enter confirm · n/esc cancel"
+}
+
+func (d *confirmDialog) label() string {
+	if d.confirmLabel != "" {
+		return d.confirmLabel
+	}
+	return "y/enter confirm · n/esc cancel"
+}
+
+// layout computes the box geometry needed to show every plan line and the
+// confirm label without truncation. fits is true only when the whole dialog
+// fits inside bounds, so Enter/y can never authorize a partially hidden plan.
+func (d *confirmDialog) layout(bounds uv.Rectangle) confirmLayout {
+	maxW := ansi.StringWidth(d.label())
+	for _, line := range d.lines {
+		if w := ansi.StringWidth(line); w > maxW {
+			maxW = w
+		}
+	}
+	needW := maxW + 4
+	if needW < confirmMinWidth {
+		needW = confirmMinWidth
+	}
+	needH := len(d.lines) + 4 // body + blank + label + border rows
+	if needH < confirmMinHeight {
+		needH = confirmMinHeight
+	}
+	layout := confirmLayout{needW: needW, needH: needH}
+	if bounds.Dx() < confirmMinWidth || bounds.Dy() < needH || bounds.Dx() < needW {
+		return layout
+	}
+	layout.width = needW
+	layout.height = needH
+	layout.innerWidth = needW - 2
+	layout.fits = true
+	return layout
+}
+
+func (d *confirmDialog) layoutNotice(layout confirmLayout) string {
+	return fmt.Sprintf("Resize needed: too small (need %dx%d)", layout.needW, layout.needH)
+}
+
+func (d *confirmDialog) canConfirm() bool {
+	return d.layout(d.bounds).fits
 }
 
 func (d *confirmDialog) Update(msg tea.Msg) (bool, tea.Cmd) {
@@ -42,6 +105,12 @@ func (d *confirmDialog) Update(msg tea.Msg) (bool, tea.Cmd) {
 	}
 	switch key.String() {
 	case "y", "Y", "enter":
+		layout := d.layout(d.bounds)
+		if !layout.fits {
+			d.notice = d.layoutNotice(layout)
+			return false, nil
+		}
+		d.notice = ""
 		return true, d.action
 	case "n", "N", "esc", "q":
 		return true, nil
@@ -50,42 +119,27 @@ func (d *confirmDialog) Update(msg tea.Msg) (bool, tea.Cmd) {
 }
 
 func (d *confirmDialog) Draw(scr uv.ScreenBuffer, bounds uv.Rectangle) {
-	available := bounds.Dy() - 2
-	if bounds.Dx() < 24 || available < 4 {
+	d.bounds = bounds
+	if bounds.Dx() <= 0 || bounds.Dy() <= 0 {
 		return
 	}
-
-	maxBody := available - 4
-	body := d.lines
-	if maxBody <= 0 {
-		body = nil
-	} else if len(body) > maxBody {
-		if maxBody == 1 {
-			body = []string{fmt.Sprintf("… %s lines hidden — preview the plan first", itoa(len(d.lines)))}
-		} else {
-			kept := append([]string(nil), body[:maxBody-1]...)
-			kept = append(kept, fmt.Sprintf("… %s more line(s) hidden", itoa(len(d.lines)-(maxBody-1))))
-			body = kept
+	layout := d.layout(bounds)
+	if !layout.fits {
+		msg := d.layoutNotice(layout)
+		boxW := ansi.StringWidth(msg) + 4
+		if boxW < 20 {
+			boxW = 20
 		}
-	}
-
-	maxW := ansi.StringWidth(d.confirmLabel)
-	for _, line := range body {
-		if w := ansi.StringWidth(line); w > maxW {
-			maxW = w
+		if maxW := bounds.Dx() - 2; boxW > maxW {
+			boxW = maxW
 		}
-	}
-	w := maxW + 4
-	if w < 40 {
-		w = 40
-	}
-	if w > 84 {
-		w = 84
-	}
-	if maxW := bounds.Dx() - 4; w > maxW {
-		w = maxW
-	}
-	if w < 20 {
+		if boxW < 12 || bounds.Dy() < 3 {
+			drawLine(scr, bounds.Min.X, bounds.Min.Y, bounds.Dx(), styles.danger.Render(truncate(msg, bounds.Dx())))
+			return
+		}
+		outer := centerRect(bounds, boxW, 3)
+		drawBox(scr, outer, "Resize needed", []textLine{{text: msg, style: styles.danger}},
+			styles.modalDanger, styles.danger, styles.danger)
 		return
 	}
 
@@ -98,18 +152,18 @@ func (d *confirmDialog) Draw(scr uv.ScreenBuffer, bounds uv.Rectangle) {
 		confirmStyle = styles.danger
 	}
 
-	lines := make([]textLine, 0, len(body)+2)
-	for _, l := range body {
-		lines = append(lines, textLine{text: l, style: styles.body})
+	lines := make([]textLine, 0, len(d.lines)+2)
+	for _, l := range d.lines {
+		style := styles.body
+		if strings.HasPrefix(l, "!! DESTRUCTIVE") {
+			style = styles.danger
+		}
+		lines = append(lines, textLine{text: l, style: style})
 	}
 	lines = append(lines, textLine{text: "", style: styles.body})
-	label := d.confirmLabel
-	if label == "" {
-		label = "y/enter confirm · n/esc cancel"
-	}
-	lines = append(lines, textLine{text: label, style: confirmStyle})
+	lines = append(lines, textLine{text: d.label(), style: confirmStyle})
 
-	outer := centerRect(bounds, w, len(lines)+2)
+	outer := centerRect(bounds, layout.width, layout.height)
 	drawBox(scr, outer, d.title, lines, border, titleStyle, styles.body)
 }
 

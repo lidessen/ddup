@@ -3,6 +3,8 @@ package tui
 import (
 	"context"
 	"strings"
+	"sync"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	uv "github.com/charmbracelet/ultraviolet"
@@ -42,6 +44,7 @@ type Model struct {
 	opts Options
 	ctx  context.Context
 	th   theme
+	exec *executionScope
 
 	width  int
 	height int
@@ -52,10 +55,16 @@ type Model struct {
 
 	dialog dialog
 
-	awakeReleased bool
-	releaseErr    error
-	status        string
-	statusErr     bool
+	quitting bool
+
+	overviewTickGen       int
+	overviewTickScheduled bool
+
+	awakeMu     sync.Mutex
+	awakeClosed bool
+	releaseErr  error
+	status      string
+	statusErr   bool
 }
 
 // NewModel constructs the top-level TUI model from opts.
@@ -64,17 +73,19 @@ func NewModel(ctx context.Context, opts Options) *Model {
 		ctx = context.Background()
 	}
 	opts = opts.withDefaults()
+	exec := newExecutionScope(ctx)
 	m := &Model{
 		opts:   opts,
 		ctx:    ctx,
 		th:     styles,
+		exec:   exec,
 		width:  defaultWidth,
 		height: defaultHeight,
 		scr:    uv.NewScreenBuffer(defaultWidth, defaultHeight),
 	}
 	m.tabs[tabOverview] = newOverviewTab(ctx, opts)
-	m.tabs[tabCleanup] = newMutationTab(ctx, opts, registry.KindCleanup)
-	m.tabs[tabUpgrades] = newMutationTab(ctx, opts, registry.KindUpgrade)
+	m.tabs[tabCleanup] = newMutationTab(ctx, opts, registry.KindCleanup, exec)
+	m.tabs[tabUpgrades] = newMutationTab(ctx, opts, registry.KindUpgrade, exec)
 	m.tabs[tabRegistry] = newRegistryTab(opts)
 	m.tabs[tabHistory] = newHistoryTab(ctx, opts)
 	return m
@@ -100,7 +111,19 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.resize(msg.Width, msg.Height)
-		return m, m.forwardAll(msg)
+		if cd, ok := m.dialog.(*confirmDialog); ok {
+			cd.bounds = uv.Rect(0, 0, m.width, m.height)
+		}
+		cmd := m.forwardAll(msg)
+		var tick tea.Cmd
+		if m.activeTab == tabOverview && !m.quitting && m.opts.Monitor != nil &&
+			!m.overviewTickScheduled && msg.Width > 0 && msg.Height > 0 {
+			m.overviewTickScheduled = true
+			tick = m.scheduleOverviewTick()
+		}
+		return m, tea.Batch(cmd, tick)
+	case overviewTickMsg:
+		return m, m.handleOverviewTick(msg)
 	case detailRequestMsg:
 		m.dialog = &detailDialog{title: msg.title, lines: msg.lines}
 		return m, nil
@@ -111,6 +134,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			confirmLabel: msg.confirmLabel,
 			danger:       msg.danger,
 			action:       msg.action,
+			bounds:       uv.Rect(0, 0, m.width, m.height),
 		}
 		return m, nil
 	case tea.KeyPressMsg:
@@ -132,16 +156,64 @@ func (m *Model) resize(width, height int) {
 	m.scr.Resize(width, height)
 }
 
+// scheduleOverviewTick starts the next periodic telemetry tick for Overview.
+// Each tick carries the generation it was scheduled with, so a stale tick that
+// resolves after leaving the tab or quitting can never reschedule itself.
+func (m *Model) scheduleOverviewTick() tea.Cmd {
+	if m.opts.Monitor == nil {
+		return nil
+	}
+	m.overviewTickGen++
+	gen := m.overviewTickGen
+	return tea.Tick(overviewTickInterval, func(at time.Time) tea.Msg {
+		return overviewTickMsg{gen: gen, at: at}
+	})
+}
+
+func (m *Model) handleOverviewTick(msg overviewTickMsg) tea.Cmd {
+	if msg.gen == 0 || msg.gen != m.overviewTickGen || m.quitting ||
+		m.activeTab != tabOverview || m.opts.Monitor == nil {
+		return nil
+	}
+	ov, ok := m.tabs[tabOverview].(*overviewTab)
+	if !ok {
+		return nil
+	}
+	sample := ov.Update(msg)
+	next := m.scheduleOverviewTick()
+	return tea.Batch(sample, next)
+}
+
+func (m *Model) setActiveTab(idx tabID) tea.Cmd {
+	if idx < 0 || idx >= tabCount {
+		return nil
+	}
+	prev := m.activeTab
+	m.activeTab = idx
+	if prev != idx && prev == tabOverview {
+		m.overviewTickGen++
+		m.overviewTickScheduled = false
+	}
+	if idx == tabOverview && !m.quitting && m.opts.Monitor != nil && !m.overviewTickScheduled {
+		m.overviewTickScheduled = true
+		return m.scheduleOverviewTick()
+	}
+	return nil
+}
+
 func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 
-	// Ctrl+C always quits, even from a modal, and releases Keep Awake.
+	// Ctrl+C always quits, even from a modal or a text input.
 	if key == "ctrl+c" {
 		m.quit()
 		return m, tea.Quit
 	}
 
 	if m.dialog != nil {
+		if cd, ok := m.dialog.(*confirmDialog); ok {
+			cd.bounds = uv.Rect(0, 0, m.width, m.height)
+		}
 		closed, cmd := m.dialog.Update(msg)
 		if closed {
 			m.dialog = nil
@@ -149,20 +221,24 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, cmd
 	}
 
+	// While a tab is capturing text (for example fuzzy search input), every
+	// key except Ctrl+C belongs to the input, never to global hotkeys.
+	if m.activeTabCapturesText() {
+		return m, m.tabs[m.activeTab].Update(msg)
+	}
+
 	switch key {
 	case "q":
 		m.quit()
 		return m, tea.Quit
 	case "tab":
-		m.activeTab = (m.activeTab + 1) % tabCount
-		return m, nil
+		return m, m.setActiveTab((m.activeTab + 1) % tabCount)
 	case "shift+tab":
-		m.activeTab = (m.activeTab + tabCount - 1) % tabCount
-		return m, nil
+		return m, m.setActiveTab((m.activeTab + tabCount - 1) % tabCount)
 	case "1", "2", "3", "4", "5":
 		idx := tabID(int(key[0] - '1'))
 		if idx >= 0 && idx < tabCount {
-			m.activeTab = idx
+			return m, m.setActiveTab(idx)
 		}
 		return m, nil
 	}
@@ -171,6 +247,20 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, m.tabs[m.activeTab].Update(msg)
 	}
 	return m, nil
+}
+
+// textInputCapture is implemented by tabs that temporarily own raw key input
+// (such as fuzzy search) so global hotkeys do not steal typed characters.
+type textInputCapture interface {
+	CapturesTextInput() bool
+}
+
+func (m *Model) activeTabCapturesText() bool {
+	if m.activeTab < 0 || int(m.activeTab) >= len(m.tabs) || m.tabs[m.activeTab] == nil {
+		return false
+	}
+	ti, ok := m.tabs[m.activeTab].(textInputCapture)
+	return ok && ti.CapturesTextInput()
 }
 
 // forwardAll delivers a non-key message to every tab so background results
@@ -189,28 +279,44 @@ func (m *Model) forwardAll(msg tea.Msg) tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
-// quit releases Keep Awake before the program exits.
+// quit stops background work without blocking Bubble Tea's Update loop. Keep
+// Awake teardown runs in Shutdown, which Run defers until after the program
+// loop has returned.
 func (m *Model) quit() {
-	m.releaseAwake()
+	m.quitting = true
+	m.overviewTickScheduled = false
+	m.overviewTickGen++
+	m.exec.cancelNow()
 }
 
-func (m *Model) releaseAwake() {
-	if m.awakeReleased || m.opts.Awake == nil {
-		return
+// releaseAwake stops any active Keep Awake assertion exactly once.
+func (m *Model) releaseAwake() error {
+	m.awakeMu.Lock()
+	defer m.awakeMu.Unlock()
+	if m.awakeClosed {
+		return m.releaseErr
 	}
-	m.awakeReleased = true
+	m.awakeClosed = true
+	if m.opts.Awake == nil {
+		return nil
+	}
 	if err := m.opts.Awake.Stop(); err != nil {
 		m.releaseErr = err
 		m.status = "keep awake release failed: " + err.Error()
 		m.statusErr = true
 	}
+	return m.releaseErr
 }
 
-// Shutdown releases Keep Awake and is idempotent. Run calls it after the
-// Bubble Tea program returns (including interrupts and errors).
+// Shutdown waits for in-flight executions to finish their audit write and
+// lock cleanup, then releases Keep Awake. It is idempotent; Run defers it so
+// it executes on normal quit, Ctrl+C, and program errors alike.
 func (m *Model) Shutdown() error {
-	m.releaseAwake()
-	return m.releaseErr
+	m.quitting = true
+	m.overviewTickScheduled = false
+	m.overviewTickGen++
+	m.exec.shutdown()
+	return m.releaseAwake()
 }
 
 // View implements tea.Model. It redraws the single uv.ScreenBuffer and hands

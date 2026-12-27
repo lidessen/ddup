@@ -4,18 +4,34 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	uv "github.com/charmbracelet/ultraviolet"
 
 	"github.com/lidessen/ddup/internal/awake"
+	"github.com/lidessen/ddup/internal/engine"
 	"github.com/lidessen/ddup/internal/monitor"
 	"github.com/lidessen/ddup/internal/registry"
 )
 
+// overviewTickInterval is the live telemetry refresh cadence while the
+// Overview tab is active.
+var overviewTickInterval = 2 * time.Second
+
 type overviewSampleMsg struct {
 	snap monitor.Snapshot
 	err  error
+}
+
+type overviewTickMsg struct {
+	gen int
+	at  time.Time
+}
+
+type overviewScanResultMsg struct {
+	report *engine.ScanReport
+	err    error
 }
 
 type awakeStatusMsg struct {
@@ -45,6 +61,10 @@ type overviewTab struct {
 	awakeKnown  bool
 	awakeBusy   bool
 	awakeErr    error
+
+	scanning   bool
+	scanReport *engine.ScanReport
+	scanErr    error
 
 	scroll  int
 	visible int
@@ -100,6 +120,21 @@ func (t *overviewTab) toggleAwakeCmd(preventDisplay bool) tea.Cmd {
 	}
 }
 
+func (t *overviewTab) scanAllCmd() tea.Cmd {
+	if t.opts.Engine == nil {
+		return nil
+	}
+	eng, ctx := t.opts.Engine, t.ctx
+	return func() tea.Msg {
+		report, err := eng.Scan(ctx, engine.ScanRequest{
+			Kind:            "",
+			IncludeDisabled: true,
+			UseCache:        false,
+		})
+		return overviewScanResultMsg{report: report, err: err}
+	}
+}
+
 func (t *overviewTab) Update(msg tea.Msg) tea.Cmd {
 	switch msg := msg.(type) {
 	case overviewSampleMsg:
@@ -110,6 +145,22 @@ func (t *overviewTab) Update(msg tea.Msg) tea.Cmd {
 			t.snap = msg.snap
 			t.hasSnap = true
 			t.snapErr = nil
+		}
+		return nil
+	case overviewTickMsg:
+		if t.opts.Monitor == nil || t.snapLoading {
+			return nil
+		}
+		t.snapLoading = true
+		t.snapErr = nil
+		return t.sampleCmd()
+	case overviewScanResultMsg:
+		t.scanning = false
+		if msg.err != nil {
+			t.scanErr = msg.err
+		} else {
+			t.scanReport = msg.report
+			t.scanErr = nil
 		}
 		return nil
 	case awakeStatusMsg:
@@ -131,6 +182,13 @@ func (t *overviewTab) Update(msg tea.Msg) tea.Cmd {
 				t.snapErr = nil
 				return t.sampleCmd()
 			}
+		case "s":
+			if t.opts.Engine == nil || t.scanning {
+				return nil
+			}
+			t.scanning = true
+			t.scanErr = nil
+			return t.scanAllCmd()
 		case "k":
 			if t.opts.Awake != nil {
 				t.awakeBusy = true
@@ -182,7 +240,7 @@ func (t *overviewTab) clampScroll(total int) {
 }
 
 func (t *overviewTab) KeyHints() string {
-	return "r refresh · k keep awake · K keep awake+display · ↑↓ scroll"
+	return "r refresh · s scan all · k keep awake · K keep awake+display · ↑↓ scroll"
 }
 
 func (t *overviewTab) Draw(scr uv.ScreenBuffer, area uv.Rectangle) {
@@ -204,9 +262,12 @@ func (t *overviewTab) Draw(scr uv.ScreenBuffer, area uv.Rectangle) {
 			style = t.th.section
 		case strings.HasPrefix(line, "  ACTIVE"):
 			style = t.th.success
-		case strings.HasPrefix(line, "  error:"), strings.HasPrefix(line, "  telemetry error:"):
+		case strings.HasPrefix(line, "  error:"), strings.HasPrefix(line, "  telemetry error:"),
+			strings.HasPrefix(line, "  scan error:"):
 			style = t.th.danger
-		case strings.HasPrefix(line, "  unsupported"):
+		case strings.HasPrefix(line, "  unsupported"),
+			strings.HasPrefix(line, "  processes unavailable"),
+			strings.HasPrefix(line, "  processes degraded"):
 			style = t.th.warning
 		}
 		drawLine(scr, area.Min.X, area.Min.Y+row, area.Dx(), style.Render(truncate(line, area.Dx())))
@@ -215,7 +276,7 @@ func (t *overviewTab) Draw(scr uv.ScreenBuffer, area uv.Rectangle) {
 
 func isOverviewSection(line string) bool {
 	switch line {
-	case "SYSTEM HEALTH", "KEEP AWAKE", "REGISTRY & CONFIG":
+	case "SYSTEM HEALTH", "TOP PROCESSES", "SCAN", "KEEP AWAKE", "REGISTRY & CONFIG":
 		return true
 	default:
 		return false
@@ -323,6 +384,26 @@ func (t *overviewTab) lines() []string {
 		lines = append(lines, "  press r to sample telemetry")
 	}
 
+	lines = append(lines, "", "TOP PROCESSES")
+	lines = t.appendTopProcesses(lines)
+
+	lines = append(lines, "", "SCAN")
+	switch {
+	case t.opts.Engine == nil:
+		lines = append(lines, "  engine unavailable")
+	case t.scanning:
+		lines = append(lines, "  scanning all entries…")
+	case t.scanErr != nil:
+		lines = append(lines, "  scan error: "+t.scanErr.Error())
+	case t.scanReport != nil:
+		lines = append(lines, fmt.Sprintf("  last scan: %s · %s · %s",
+			plural(len(t.scanReport.Entries), "entry", "entries"),
+			plural(t.scanReport.TotalItems, "item", "items"),
+			formatBytes(t.scanReport.TotalBytes)))
+	default:
+		lines = append(lines, "  press s to scan all entries")
+	}
+
 	lines = append(lines, "", "KEEP AWAKE")
 	switch {
 	case t.opts.Awake == nil:
@@ -390,6 +471,56 @@ func (t *overviewTab) lines() []string {
 			yesNo(cfg.Safety.TrashFirst), destructive, cfg.Safety.MaxConcurrency))
 	} else {
 		lines = append(lines, "  safety: defaults (trash-first yes · destructive blocked)")
+	}
+	return lines
+}
+
+// appendTopProcesses renders the monitor's Top Processes panel with explicit
+// empty and degraded states instead of pretending zero samples are healthy.
+func (t *overviewTab) appendTopProcesses(lines []string) []string {
+	if !t.hasSnap {
+		switch {
+		case t.snapErr != nil:
+			lines = append(lines, "  no process data (telemetry error)")
+		case t.snapLoading:
+			lines = append(lines, "  sampling processes…")
+		case t.opts.Monitor == nil:
+			lines = append(lines, "  monitor unavailable")
+		default:
+			lines = append(lines, "  no process data yet")
+		}
+		return lines
+	}
+	tp := t.snap.TopProcesses
+	degraded := tp.Status == monitor.StatusDegraded || tp.Status == monitor.StatusUnavailable
+	if degraded || (tp.Status != "" && tp.Status != monitor.StatusAvailable) {
+		msg := "  processes " + string(tp.Status)
+		if tp.Diagnostic != "" {
+			msg += " — " + tp.Diagnostic
+		}
+		lines = append(lines, msg)
+	}
+	if len(tp.ByCPU) == 0 && len(tp.ByMemory) == 0 {
+		if !degraded {
+			lines = append(lines, "  no top process samples available")
+		}
+		return lines
+	}
+	lines = append(lines, "  by CPU:")
+	if len(tp.ByCPU) == 0 {
+		lines = append(lines, "    (none)")
+	}
+	for _, p := range tp.ByCPU {
+		lines = append(lines, fmt.Sprintf("    %s · pid %d · cpu %.1f%% · mem %s",
+			nonEmpty(p.Name, "unknown"), p.PID, p.CPUPercent, formatBytes(int64(p.MemoryBytes))))
+	}
+	lines = append(lines, "  by memory:")
+	if len(tp.ByMemory) == 0 {
+		lines = append(lines, "    (none)")
+	}
+	for _, p := range tp.ByMemory {
+		lines = append(lines, fmt.Sprintf("    %s · pid %d · mem %s · cpu %.1f%%",
+			nonEmpty(p.Name, "unknown"), p.PID, formatBytes(int64(p.MemoryBytes)), p.CPUPercent))
 	}
 	return lines
 }
