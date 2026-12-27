@@ -108,8 +108,9 @@ Options:
                      kept for inspection and defaults to <repo>/dist. In install
                      mode, DIR stages the build outputs and is kept when given;
                      otherwise a temporary directory is used and removed on exit.
-                     Existing staging outputs are replaced only after a
-                     successful build.
+                     In install mode DIR must be distinct from --app-dir and
+                     --cli-dir. Existing staging outputs are replaced only after
+                     a successful build.
   --cli-only         Build/install only the ddup CLI; skip the web frontend and
                      DDUP.app. Alias: --no-app.
   --no-app           Alias for --cli-only.
@@ -217,6 +218,48 @@ normalize_dir() {
       printf '%s/%s\n' "$PWD" "$p"
       ;;
   esac
+}
+
+# canonicalize_path resolves the deepest existing ancestor with `cd -P` (so
+# symlinks such as /tmp -> /private/tmp compare equal) and re-appends any
+# not-yet-existing path components.
+canonicalize_path() {
+  local path="$1"
+  local suffix=""
+  local base parent
+  while [[ ! -e "$path" && ! -L "$path" ]]; do
+    base="$(basename "$path")"
+    suffix="/$base$suffix"
+    parent="$(dirname "$path")"
+    if [[ "$parent" == "$path" ]]; then
+      break
+    fi
+    path="$parent"
+  done
+  local resolved
+  if [[ -d "$path" ]]; then
+    if resolved="$(cd -P "$path" 2>/dev/null && pwd -P)"; then
+      if [[ "$resolved" == "/" ]]; then
+        printf '/%s\n' "${suffix#/}"
+      else
+        printf '%s%s\n' "$resolved" "$suffix"
+      fi
+    else
+      printf '%s%s\n' "$path" "$suffix"
+    fi
+    return 0
+  fi
+  base="$(basename "$path")"
+  parent="$(dirname "$path")"
+  if resolved="$(cd -P "$parent" 2>/dev/null && pwd -P)"; then
+    if [[ "$resolved" == "/" ]]; then
+      printf '/%s%s\n' "$base" "$suffix"
+    else
+      printf '%s/%s%s\n' "$resolved" "$base" "$suffix"
+    fi
+  else
+    printf '%s%s\n' "$path" "$suffix"
+  fi
 }
 
 json_field() {
@@ -526,6 +569,12 @@ publish_app() {
   local dir
   dir="$(dirname "$dst")"
   mkdir -p "$dir" || die "cannot create staging directory $dir"
+  local lock_dir="$dir/.$APP_BUNDLE_NAME.install.lock"
+  if ! mkdir "$lock_dir"; then
+    die "another $APP_BUNDLE_NAME publish or install appears to be in progress (lock: $lock_dir); wait for it to finish or remove the stale lock directory"
+  fi
+  APP_LOCK_DIR="$lock_dir"
+  APP_LOCK_SUDO=0
   local tmp="$dir/.$APP_BUNDLE_NAME.publish.$$"
   local tmp_name
   tmp_name="$(basename "$tmp")"
@@ -576,6 +625,7 @@ publish_app() {
   fi
   APP_DEST_PATH=""
   APP_SUDO=0
+  release_app_lock 0 "$lock_dir"
 }
 
 build_artifacts() {
@@ -1026,6 +1076,22 @@ main() {
   load_git_version
   if [[ "$WANT_APP" == "1" ]]; then
     load_app_metadata
+  fi
+
+  if [[ "$BUILD_ONLY" == "0" && "$UNINSTALL" == "0" && "$STAGING_DIR_SET" == "1" ]]; then
+    local staging_canon cli_canon
+    staging_canon="$(canonicalize_path "$STAGING_DIR")"
+    cli_canon="$(canonicalize_path "$CLI_DIR")"
+    if [[ "$staging_canon" == "$cli_canon" ]]; then
+      die "--staging-dir must be distinct from --app-dir and --cli-dir during installation (staging and --cli-dir both resolve to $cli_canon)"
+    fi
+    if [[ "$WANT_APP" == "1" ]]; then
+      local app_canon
+      app_canon="$(canonicalize_path "$APP_DIR")"
+      if [[ "$staging_canon" == "$app_canon" ]]; then
+        die "--staging-dir must be distinct from --app-dir and --cli-dir during installation (staging and --app-dir both resolve to $app_canon)"
+      fi
+    fi
   fi
 
   if [[ "$UNINSTALL" == "1" ]]; then

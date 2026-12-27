@@ -45,8 +45,10 @@ Command Line Tools (`sips`, `iconutil`, `codesign`, `xattr`, `plutil`,
   `cmd/`, so the tracked `cmd/ddup-app/dist` is never modified.
 - **Normal install** asks a running `DDUP.app` to quit, stages the new bundle
   next to the target, backs up the previous bundle, and restores it if the
-  swap fails. It uses `sudo` only when the target directory is not writable and
-  warns when the CLI directory is not on `PATH`. The app is not relaunched.
+  swap fails. In install mode, `--staging-dir` must be distinct from
+  `--app-dir` and `--cli-dir`. It uses `sudo` only when the target directory
+  is not writable and warns when the CLI directory is not on `PATH`. The app is
+  not relaunched.
 - **`--uninstall`** removes the installed CLI and (unless `--cli-only`)
   `DDUP.app`; user config (`~/.config/ddup`) and state (`~/.ddup`) are
   preserved.
