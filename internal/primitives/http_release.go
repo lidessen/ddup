@@ -839,7 +839,8 @@ func (p *httpReleasePrimitive) Execute(ctx context.Context, entry registry.Entry
 	addDiag := func(d Diagnostic) { res.Diagnostics = append(res.Diagnostics, d) }
 	for _, it := range items {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			// Completed results are never discarded on cancellation.
+			return res, err
 		}
 		if len(opts.SelectedItemIDs) > 0 && !opts.SelectedItemIDs[it.ID] {
 			res.Results = append(res.Results, skippedResult(it, ActionUpgrade))

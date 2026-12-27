@@ -113,6 +113,7 @@ entries:
       type: app.bundle
       app_bundle:
         scan_paths: ["/Applications", "~/Applications"]
+        caskroom_paths: ["/opt/homebrew/Caskroom", "/usr/local/Caskroom"]
         check_sparkle: true
         check_mas: true
         check_brew_cask: true

@@ -139,6 +139,10 @@ type executeRun struct {
 	audit    *auditWriter
 	problems *problemCollector
 	osName   string
+	// auditCtx is a bounded context detached from the run context. Audit
+	// writes and cache invalidation for work that already mutated state must
+	// complete even when the caller cancels mid-execution.
+	auditCtx context.Context
 }
 
 // Execute runs a plan.
@@ -213,6 +217,9 @@ func (e *Engine) Execute(ctx context.Context, plan *Plan, req ExecuteRequest) (r
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	auditCtx, auditCancel := context.WithTimeout(context.WithoutCancel(ctx), auditTimeout)
+	defer auditCancel()
+
 	audit := &auditWriter{store: e.store}
 	audit.onError = func(auditErr error) {
 		problems.add(Problem{Stage: StageAudit, Err: auditErr})
@@ -228,6 +235,7 @@ func (e *Engine) Execute(ctx context.Context, plan *Plan, req ExecuteRequest) (r
 		audit:    audit,
 		problems: problems,
 		osName:   osName,
+		auditCtx: auditCtx,
 	}
 	run.emit.started()
 
@@ -346,11 +354,11 @@ func (r *executeRun) entry(ctx context.Context, pe PlannedEntry, entry registry.
 
 	risk, err := entry.Risk.ToSafetyRisk()
 	if err != nil {
-		return r.failEntry(ctx, entry, out, e.policy.DeletionMode(), err)
+		return r.failEntry(entry, out, e.policy.DeletionMode(), err)
 	}
 	decision, err := e.policy.Evaluate(risk)
 	if err != nil {
-		return r.failEntry(ctx, entry, out, e.policy.DeletionMode(), err)
+		return r.failEntry(entry, out, e.policy.DeletionMode(), err)
 	}
 	mode := decision.DeletionMode
 
@@ -359,7 +367,7 @@ func (r *executeRun) entry(ctx context.Context, pe PlannedEntry, entry registry.
 		out.Status = ExecStatusBlocked
 		out.Reason = reason
 		for _, pi := range selectedPlanned {
-			r.recordItem(ctx, entry, mode, pi.Item, "", primitives.StatusBlocked, reason, 0, "", "")
+			r.recordItem(entry, mode, pi.Item, "", primitives.StatusBlocked, reason, 0, "", "")
 		}
 		r.emit.entrySkipped(entry, reason)
 		return out
@@ -370,7 +378,7 @@ func (r *executeRun) entry(ctx context.Context, pe PlannedEntry, entry registry.
 		if reason == "" {
 			reason = blockReasonFor(pi.Item)
 		}
-		r.recordItem(ctx, entry, mode, pi.Item, "", primitives.StatusBlocked, reason, 0, "", "")
+		r.recordItem(entry, mode, pi.Item, "", primitives.StatusBlocked, reason, 0, "", "")
 	}
 	if len(executable) == 0 {
 		out.Status = ExecStatusSkipped
@@ -381,7 +389,7 @@ func (r *executeRun) entry(ctx context.Context, pe PlannedEntry, entry registry.
 
 	prim, err := e.primitives.Get(entry.Primitive.Type)
 	if err != nil {
-		return r.failEntry(ctx, entry, out, mode, err)
+		return r.failEntry(entry, out, mode, err)
 	}
 
 	opts := primitives.ExecuteOptions{
@@ -390,24 +398,32 @@ func (r *executeRun) entry(ctx context.Context, pe PlannedEntry, entry registry.
 		Force:           r.req.Force,
 		SelectedItemIDs: selectedIDs,
 	}
+	// From here on the entry may mutate state: every scan snapshot taken so
+	// far for this cache key is stale and must not be written back.
+	if !r.dryRun && e.store != nil {
+		e.bumpGeneration(e.scanCacheKey(entry, r.osName))
+	}
 	res, execErr := prim.Execute(ctx, entry, executable, opts)
 
+	// A primitive may return a partial result together with an error (for
+	// example cancellation after the first item already mutated disk). Every
+	// completed item is audited and the cache is invalidated regardless.
 	if res != nil {
 		out.Results = res.Results
 		out.BytesReclaimed = res.BytesReclaimed
 		out.Diagnostics = res.Diagnostics
 		for _, itemResult := range res.Results {
-			r.recordResult(ctx, entry, mode, itemResult)
+			r.recordResult(entry, mode, itemResult)
 		}
 	}
 	if execErr != nil {
 		out.Status = ExecStatusFailed
 		out.Error = execErr.Error()
 		if len(out.Results) == 0 {
-			r.recordItem(ctx, entry, mode, primitives.Item{ID: entry.ID, Title: entry.Name, Target: ""},
+			r.recordItem(entry, mode, primitives.Item{ID: entry.ID, Title: entry.Name, Target: ""},
 				intendedAction(entry, primitives.Item{}, mode), primitives.StatusFailed, execErr.Error(), 0, "", "")
 		}
-		r.invalidateCache(ctx, entry)
+		r.invalidateCache(entry)
 		r.emit.entryFailed(entry, out.Error)
 		return out
 	}
@@ -416,10 +432,10 @@ func (r *executeRun) entry(ctx context.Context, pe PlannedEntry, entry registry.
 		if r.dryRun {
 			status = primitives.StatusDryRun
 		}
-		r.recordItem(ctx, entry, mode, primitives.Item{ID: entry.ID, Title: entry.Name},
+		r.recordItem(entry, mode, primitives.Item{ID: entry.ID, Title: entry.Name},
 			intendedAction(entry, primitives.Item{}, mode), status, "", 0, "", "")
 	}
-	r.invalidateCache(ctx, entry)
+	r.invalidateCache(entry)
 
 	if r.dryRun {
 		out.Status = ExecStatusDryRun
@@ -432,29 +448,30 @@ func (r *executeRun) entry(ctx context.Context, pe PlannedEntry, entry registry.
 }
 
 // failEntry records an entry that could not be executed at all.
-func (r *executeRun) failEntry(ctx context.Context, entry registry.Entry, out EntryExecution, mode safety.DeletionMode, err error) EntryExecution {
+func (r *executeRun) failEntry(entry registry.Entry, out EntryExecution, mode safety.DeletionMode, err error) EntryExecution {
 	out.Status = ExecStatusFailed
 	out.Error = err.Error()
-	r.recordItem(ctx, entry, mode, primitives.Item{ID: entry.ID, Title: entry.Name},
+	r.recordItem(entry, mode, primitives.Item{ID: entry.ID, Title: entry.Name},
 		intendedAction(entry, primitives.Item{}, mode), primitives.StatusFailed, out.Error, 0, "", "")
 	r.emit.entryFailed(entry, out.Error)
 	return out
 }
 
 // invalidateCache drops the entry's scan cache after a mutating execution so
-// later scans never serve pre-cleanup state.
-func (r *executeRun) invalidateCache(ctx context.Context, entry registry.Entry) {
+// later scans never serve pre-cleanup state. It uses the bounded, non-canceled
+// audit context so cancellation cannot leave stale state behind.
+func (r *executeRun) invalidateCache(entry registry.Entry) {
 	e := r.engine
 	if r.dryRun || e.store == nil {
 		return
 	}
 	key := e.scanCacheKey(entry, r.osName)
-	if err := e.store.InvalidateScanCache(ctx, key); err != nil {
+	if err := e.invalidateScanCache(r.auditCtx, key); err != nil {
 		r.problems.add(Problem{Stage: StageCacheInvalidation, EntryID: entry.ID, Err: err})
 	}
 }
 
-func (r *executeRun) recordResult(ctx context.Context, entry registry.Entry, mode safety.DeletionMode, res primitives.ItemResult) {
+func (r *executeRun) recordResult(entry registry.Entry, mode safety.DeletionMode, res primitives.ItemResult) {
 	action := res.Action
 	if action == "" {
 		action = intendedAction(entry, res.Item, mode)
@@ -463,10 +480,13 @@ func (r *executeRun) recordResult(ctx context.Context, entry registry.Entry, mod
 	if bytes < 0 {
 		bytes = 0
 	}
-	r.recordItem(ctx, entry, mode, res.Item, action, res.Status, res.Error, bytes, res.TrashPath, res.Output)
+	r.recordItem(entry, mode, res.Item, action, res.Status, res.Error, bytes, res.TrashPath, res.Output)
 }
 
-func (r *executeRun) recordItem(ctx context.Context, entry registry.Entry, mode safety.DeletionMode, item primitives.Item, action, status, errMsg string, bytes int64, trashPath, output string) {
+// recordItem appends one audit row. Audit writes always use the bounded,
+// non-canceled audit context: a mutation that already happened must be
+// recorded even when the run itself was cancelled.
+func (r *executeRun) recordItem(entry registry.Entry, mode safety.DeletionMode, item primitives.Item, action, status, errMsg string, bytes int64, trashPath, output string) {
 	target := item.Target
 	if target == "" {
 		target = item.ID
@@ -480,7 +500,7 @@ func (r *executeRun) recordItem(ctx context.Context, entry registry.Entry, mode 
 		r.audit.fail(err)
 		return
 	}
-	r.audit.record(ctx, store.AuditRecord{
+	r.audit.record(r.auditCtx, store.AuditRecord{
 		EntryID:        entry.ID,
 		Kind:           string(entry.Kind),
 		Action:         action,

@@ -52,6 +52,17 @@ func runGit(ctx context.Context, runner ExecRunner, dir string, args ...string) 
 	return runDirect(ctx, runner, Command{Name: "git", Args: full})
 }
 
+// runGitReadOnly runs a query that must never touch the working tree's state.
+// --no-optional-locks stops Git from refreshing or writing .git/index (for
+// example the opportunistic index refresh done by `git status`), so neither a
+// scan nor a dry-run can mutate a repository.
+func runGitReadOnly(ctx context.Context, runner ExecRunner, dir string, args ...string) (ExecOutput, error) {
+	full := make([]string, 0, len(args)+3)
+	full = append(full, "--no-optional-locks", "-C", dir)
+	full = append(full, args...)
+	return runDirect(ctx, runner, Command{Name: "git", Args: full})
+}
+
 func parseWorktreePorcelain(data []byte) []porcelainWorktree {
 	var out []porcelainWorktree
 	var cur *porcelainWorktree
@@ -284,25 +295,25 @@ func (p *gitWorktreePrimitive) discoverRepos(ctx context.Context, entry registry
 // branch, a conventional main/master branch, or the main worktree HEAD commit.
 func (p *gitWorktreePrimitive) resolveBaseRef(ctx context.Context, repo string, entries []porcelainWorktree) string {
 	runner := p.deps.ExecRunner
-	if out, err := runGit(ctx, runner, repo, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"); err == nil {
+	if out, err := runGitReadOnly(ctx, runner, repo, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"); err == nil {
 		if ref := strings.TrimSpace(string(out.Stdout)); ref != "" {
 			return ref
 		}
 	}
-	if out, err := runGit(ctx, runner, repo, "symbolic-ref", "--quiet", "--short", "HEAD"); err == nil {
+	if out, err := runGitReadOnly(ctx, runner, repo, "symbolic-ref", "--quiet", "--short", "HEAD"); err == nil {
 		if ref := strings.TrimSpace(string(out.Stdout)); ref != "" {
 			return ref
 		}
 	}
 	for _, ref := range []string{"main", "master"} {
-		if out, err := runGit(ctx, runner, repo, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err == nil && strings.TrimSpace(string(out.Stdout)) != "" {
+		if out, err := runGitReadOnly(ctx, runner, repo, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err == nil && strings.TrimSpace(string(out.Stdout)) != "" {
 			return ref
 		}
 	}
 	if len(entries) > 0 && entries[0].HEAD != "" && !isZeroSHA(entries[0].HEAD) {
 		return entries[0].HEAD
 	}
-	if out, err := runGit(ctx, runner, repo, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"); err == nil {
+	if out, err := runGitReadOnly(ctx, runner, repo, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"); err == nil {
 		if sha := strings.TrimSpace(string(out.Stdout)); sha != "" {
 			return sha
 		}
@@ -313,32 +324,34 @@ func (p *gitWorktreePrimitive) resolveBaseRef(ctx context.Context, repo string, 
 // verifyWorktreeState reports whether a worktree has uncommitted changes or
 // unpushed commits. Any failure to verify returns an error and callers must
 // treat the worktree as unsafe to remove.
-func (p *gitWorktreePrimitive) verifyWorktreeState(ctx context.Context, repo string, wt porcelainWorktree, baseRef string) (dirty bool, unpushed bool, err error) {
-	statusOut, statusErr := runGit(ctx, p.deps.ExecRunner, wt.Path, "status", "--porcelain")
+//
+// The worktree's HEAD is always resolved live from the worktree itself: a
+// worktree can gain commits between scan and execute, and item metadata is
+// never trusted for safety decisions.
+func (p *gitWorktreePrimitive) verifyWorktreeState(ctx context.Context, repo, wtPath, baseRef string) (dirty bool, unpushed bool, err error) {
+	runner := p.deps.ExecRunner
+	statusOut, statusErr := runGitReadOnly(ctx, runner, wtPath, "status", "--porcelain")
 	if statusErr != nil {
 		return false, false, fmt.Errorf("git status: %s", commandErrorDetail(statusErr, statusOut))
 	}
 	dirty = strings.TrimSpace(string(statusOut.Stdout)) != ""
 
-	head := wt.HEAD
-	if head == "" {
-		out, headErr := runGit(ctx, p.deps.ExecRunner, wt.Path, "rev-parse", "HEAD")
-		if headErr != nil {
-			if isExitError(headErr) {
-				// Unborn branch: no commits to push.
-				return dirty, false, nil
-			}
-			return dirty, false, fmt.Errorf("git rev-parse HEAD: %s", commandErrorDetail(headErr, out))
+	headOut, headErr := runGitReadOnly(ctx, runner, wtPath, "rev-parse", "HEAD")
+	if headErr != nil {
+		if isExitError(headErr) {
+			// Unborn branch: no commits to push.
+			return dirty, false, nil
 		}
-		head = strings.TrimSpace(string(out.Stdout))
+		return dirty, false, fmt.Errorf("git rev-parse HEAD: %s", commandErrorDetail(headErr, headOut))
 	}
+	head := strings.TrimSpace(string(headOut.Stdout))
 	if head == "" || isZeroSHA(head) {
 		return dirty, false, nil
 	}
 
-	upOut, upErr := runGit(ctx, p.deps.ExecRunner, wt.Path, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+	upOut, upErr := runGitReadOnly(ctx, runner, wtPath, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
 	if upErr == nil && strings.TrimSpace(string(upOut.Stdout)) != "" {
-		countOut, countErr := runGit(ctx, p.deps.ExecRunner, wt.Path, "rev-list", "--count", "@{u}..HEAD")
+		countOut, countErr := runGitReadOnly(ctx, runner, wtPath, "rev-list", "--count", "@{u}..HEAD")
 		if countErr != nil {
 			return dirty, false, fmt.Errorf("git rev-list @{u}..HEAD: %s", commandErrorDetail(countErr, countOut))
 		}
@@ -352,11 +365,27 @@ func (p *gitWorktreePrimitive) verifyWorktreeState(ctx context.Context, repo str
 		return dirty, false, fmt.Errorf("git rev-parse @{u}: %s", commandErrorDetail(upErr, upOut))
 	}
 
-	args := []string{"rev-list", "--count", head, "--not", "--remotes"}
-	if baseRef != "" {
-		args = append(args, baseRef)
+	remotesOut, remotesErr := runGitReadOnly(ctx, runner, repo, "remote")
+	if remotesErr != nil {
+		return dirty, false, fmt.Errorf("git remote: %s", commandErrorDetail(remotesErr, remotesOut))
 	}
-	countOut, countErr := runGit(ctx, p.deps.ExecRunner, repo, args...)
+	var args []string
+	switch {
+	case strings.TrimSpace(string(remotesOut.Stdout)) != "":
+		// The repository has remotes, so "pushed" means reachable from a
+		// remote-tracking ref. Reachability from a local branch proves
+		// nothing: a commit merged into local main but never pushed is
+		// still unpushed.
+		args = []string{"rev-list", "--count", "HEAD", "--not", "--remotes"}
+	case baseRef != "":
+		// No remotes at all: local reachability from the base ref is the
+		// only available signal, and unmerged commits count as unpushed.
+		args = []string{"rev-list", "--count", head, "--not", baseRef}
+	default:
+		// Nothing can prove the commits were shared anywhere.
+		return dirty, true, nil
+	}
+	countOut, countErr := runGitReadOnly(ctx, runner, wtPath, args...)
 	if countErr != nil {
 		return dirty, false, fmt.Errorf("git rev-list unpushed: %s", commandErrorDetail(countErr, countOut))
 	}
@@ -390,7 +419,7 @@ func (p *gitWorktreePrimitive) Scan(ctx context.Context, entry registry.Entry) (
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		listOut, listErr := runGit(ctx, p.deps.ExecRunner, repo, "worktree", "list", "--porcelain")
+		listOut, listErr := runGitReadOnly(ctx, p.deps.ExecRunner, repo, "worktree", "list", "--porcelain")
 		if listErr != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -442,7 +471,7 @@ func (p *gitWorktreePrimitive) Scan(ctx context.Context, entry registry.Entry) (
 
 			var commitTime time.Time
 			if wt.HEAD != "" && !isZeroSHA(wt.HEAD) {
-				if out, err := runGit(ctx, p.deps.ExecRunner, repo, "show", "-s", "--format=%ct", wt.HEAD); err == nil {
+				if out, err := runGitReadOnly(ctx, p.deps.ExecRunner, repo, "show", "-s", "--format=%ct", wt.HEAD); err == nil {
 					if secs, perr := strconv.ParseInt(strings.TrimSpace(string(out.Stdout)), 10, 64); perr == nil && secs > 0 {
 						commitTime = time.Unix(secs, 0)
 					}
@@ -458,7 +487,7 @@ func (p *gitWorktreePrimitive) Scan(ctx context.Context, entry registry.Entry) (
 
 			merged := false
 			if !prunable && baseRef != "" && wt.HEAD != "" && !isZeroSHA(wt.HEAD) {
-				_, mergeErr := runGit(ctx, p.deps.ExecRunner, repo, "merge-base", "--is-ancestor", wt.HEAD, baseRef)
+				_, mergeErr := runGitReadOnly(ctx, p.deps.ExecRunner, repo, "merge-base", "--is-ancestor", wt.HEAD, baseRef)
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
@@ -512,7 +541,7 @@ func (p *gitWorktreePrimitive) Scan(ctx context.Context, entry registry.Entry) (
 			if inspectErr != nil {
 				verifyErr = inspectErr
 			} else if !prunable {
-				dirty, unpushed, verifyErr = p.verifyWorktreeState(ctx, repo, wt, baseRef)
+				dirty, unpushed, verifyErr = p.verifyWorktreeState(ctx, repo, wt.Path, baseRef)
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
@@ -579,7 +608,7 @@ func sameCleanPath(a, b string) bool {
 }
 
 func (p *gitWorktreePrimitive) resolveRepoForWorktree(ctx context.Context, wtPath string) (string, error) {
-	out, err := runGit(ctx, p.deps.ExecRunner, wtPath, "rev-parse", "--git-common-dir")
+	out, err := runGitReadOnly(ctx, p.deps.ExecRunner, wtPath, "rev-parse", "--git-common-dir")
 	if err != nil {
 		return "", fmt.Errorf("resolve repository for worktree %q: %s", wtPath, commandErrorDetail(err, out))
 	}
@@ -591,6 +620,24 @@ func (p *gitWorktreePrimitive) resolveRepoForWorktree(ctx context.Context, wtPat
 		common = filepath.Join(wtPath, common)
 	}
 	return filepath.Dir(filepath.Clean(common)), nil
+}
+
+// resolveRepo determines the repository that owns a worktree. The live
+// repository is derived from the worktree itself; item metadata is only a
+// fallback for worktrees whose checkout is already missing (prunable
+// metadata) and is never trusted for anything else.
+func (p *gitWorktreePrimitive) resolveRepo(ctx context.Context, target, metaRepo string) (string, error) {
+	derived, err := p.resolveRepoForWorktree(ctx, target)
+	if err == nil {
+		return derived, nil
+	}
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if metaRepo != "" {
+		return filepath.Clean(metaRepo), nil
+	}
+	return "", fmt.Errorf("cannot determine the repository for worktree %q: %v", target, err)
 }
 
 func (p *gitWorktreePrimitive) removeCommandArgs(target string, force bool) []string {
@@ -622,23 +669,26 @@ func (p *gitWorktreePrimitive) Execute(ctx context.Context, entry registry.Entry
 	}
 	res := &ExecuteResult{EntryID: entry.ID}
 	addDiag := func(d Diagnostic) { res.Diagnostics = append(res.Diagnostics, d) }
+	scope := newRootScope(p.deps.Guard, spec.Paths)
 
 	for _, it := range items {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			// Completed removals are never discarded: return them with the
+			// cancellation so callers can still audit what already happened.
+			return res, err
 		}
 		if len(opts.SelectedItemIDs) > 0 && !opts.SelectedItemIDs[it.ID] {
 			res.Results = append(res.Results, skippedResult(it, gitActionForCommand(spec.Command)))
 			continue
 		}
-		r := p.executeItem(ctx, entry, spec, it, opts, addDiag)
+		r := p.executeItem(ctx, entry, spec, it, opts, scope, addDiag)
 		res.Results = append(res.Results, r)
 		res.BytesReclaimed += r.BytesReclaimed
 	}
 	return res, nil
 }
 
-func (p *gitWorktreePrimitive) executeItem(ctx context.Context, entry registry.Entry, spec *registry.GitWorktreeSpec, it Item, opts ExecuteOptions, addDiag func(Diagnostic)) ItemResult {
+func (p *gitWorktreePrimitive) executeItem(ctx context.Context, entry registry.Entry, spec *registry.GitWorktreeSpec, it Item, opts ExecuteOptions, scope pathScope, addDiag func(Diagnostic)) ItemResult {
 	r := ItemResult{Item: it, Action: gitActionForCommand(spec.Command)}
 	target := it.Target
 	if target == "" {
@@ -661,22 +711,54 @@ func (p *gitWorktreePrimitive) executeItem(ctx context.Context, entry registry.E
 		}
 		return r
 	}
+	// Re-validate the worktree against the descriptor's own scope: items may
+	// come from a stale or tampered plan.
+	if !scope.contains(target) {
+		r.Status = StatusBlocked
+		r.Error = fmt.Sprintf("worktree %q is outside the scope of entry %q", target, entry.ID)
+		addDiag(Diagnostic{Level: LevelWarn, Code: CodeOutOfScope, Message: r.Error, Target: target})
+		return r
+	}
 
-	repo := it.Metadata["repo"]
-	if repo == "" {
-		derived, err := p.resolveRepoForWorktree(ctx, target)
-		if err != nil {
-			if ctx.Err() != nil {
-				r.Status = StatusFailed
-				r.Error = ctx.Err().Error()
-				return r
-			}
+	repo, err := p.resolveRepo(ctx, target, it.Metadata["repo"])
+	if err != nil {
+		r.Status = StatusFailed
+		r.Error = err.Error()
+		if ctx.Err() == nil {
+			addDiag(Diagnostic{Level: LevelError, Code: CodeGitError, Message: err.Error(), Target: target})
+		}
+		return r
+	}
+	if repoKind(repo) == repoNone {
+		r.Status = StatusBlocked
+		r.Error = fmt.Sprintf("repository %q for worktree %q is not a Git repository", repo, target)
+		addDiag(Diagnostic{Level: LevelWarn, Code: CodeWorktreeBlocked, Message: r.Error, Target: repo})
+		return r
+	}
+	// The repository is resolved from the worktree itself and must itself be
+	// allowed and in scope: `git worktree remove/prune` runs inside it.
+	if err := p.deps.Guard.Check(repo); err != nil {
+		switch {
+		case isProtectedErr(err):
+			r.Status = StatusBlocked
+			r.Error = err.Error()
+			addDiag(Diagnostic{Level: LevelWarn, Code: CodePathProtected, Message: err.Error(), Target: repo})
+		case isPermissionErr(err):
 			r.Status = StatusFailed
 			r.Error = err.Error()
-			addDiag(Diagnostic{Level: LevelError, Code: CodeGitError, Message: err.Error(), Target: target})
-			return r
+			addDiag(permissionDiagnostic(entry, repo, err))
+		default:
+			r.Status = StatusFailed
+			r.Error = err.Error()
+			addDiag(Diagnostic{Level: LevelError, Code: CodeInvalidPath, Message: err.Error(), Target: repo})
 		}
-		repo = derived
+		return r
+	}
+	if !scope.contains(repo) {
+		r.Status = StatusBlocked
+		r.Error = fmt.Sprintf("repository %q is outside the scope of entry %q", repo, entry.ID)
+		addDiag(Diagnostic{Level: LevelWarn, Code: CodeOutOfScope, Message: r.Error, Target: repo})
+		return r
 	}
 
 	prunableNow := false
@@ -730,8 +812,7 @@ func (p *gitWorktreePrimitive) executeItem(ctx context.Context, entry registry.E
 
 	if runRemove {
 		baseRef := p.resolveBaseRef(ctx, repo, nil)
-		wtState := porcelainWorktree{Path: target, HEAD: it.Metadata["head"], Branch: it.Metadata["branch"]}
-		dirty, unpushed, verifyErr := p.verifyWorktreeState(ctx, repo, wtState, baseRef)
+		dirty, unpushed, verifyErr := p.verifyWorktreeState(ctx, repo, target, baseRef)
 		if ctx.Err() != nil {
 			r.Status = StatusFailed
 			r.Error = ctx.Err().Error()

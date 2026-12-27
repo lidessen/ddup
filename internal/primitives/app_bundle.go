@@ -102,8 +102,12 @@ func (p *appBundlePrimitive) discoverBundles(ctx context.Context, entry registry
 			full := filepath.Join(expanded, de.Name())
 			appInfo, appErr := os.Stat(full)
 			if appErr != nil {
-				if isPermissionErr(appErr) {
+				switch {
+				case isMissingErr(appErr):
+				case isPermissionErr(appErr):
 					addDiag(permissionDiagnostic(entry, full, appErr))
+				default:
+					addDiag(Diagnostic{Level: LevelError, Code: CodeInvalidPath, Message: appErr.Error(), Target: full})
 				}
 				continue
 			}
@@ -213,10 +217,11 @@ func caskTokenFromPath(p string) string {
 	return ""
 }
 
-// detectBrewCask finds a Homebrew Cask association from symlink targets into
-// Caskroom/<token>/..., or by matching installed Caskroom app bundle IDs under
-// a discoverable HOMEBREW_PREFIX.
-func (p *appBundlePrimitive) detectBrewCask(ctx context.Context, bundlePath, bundleID string) (string, error) {
+// detectBrewCask finds a Homebrew Cask association from symlink targets into a
+// Caskroom/<token>/... layout, or by matching installed bundle identifiers in
+// the descriptor's read-only caskroom_paths. Search locations are declarative:
+// this package never guesses a Homebrew prefix.
+func (p *appBundlePrimitive) detectBrewCask(ctx context.Context, entry registry.Entry, bundlePath, bundleID string, caskroomPaths []string, addDiag func(Diagnostic)) (string, error) {
 	if token := caskTokenFromPath(bundlePath); token != "" {
 		return token, nil
 	}
@@ -225,59 +230,86 @@ func (p *appBundlePrimitive) detectBrewCask(ctx context.Context, bundlePath, bun
 			return token, nil
 		}
 	}
-	prefix := strings.TrimSpace(os.Getenv("HOMEBREW_PREFIX"))
-	if prefix == "" || bundleID == "" {
+	if len(caskroomPaths) == 0 || bundleID == "" {
 		return "", nil
 	}
-	return p.caskFromPrefix(ctx, prefix, bundleID)
+	return p.caskFromCaskroomPaths(ctx, entry, caskroomPaths, bundleID, addDiag)
 }
 
-func (p *appBundlePrimitive) caskFromPrefix(ctx context.Context, prefix, bundleID string) (string, error) {
-	caskroom := filepath.Join(prefix, "Caskroom")
-	tokens, err := os.ReadDir(caskroom)
-	if err != nil {
-		if isMissingErr(err) {
-			return "", nil
+func (p *appBundlePrimitive) caskFromCaskroomPaths(ctx context.Context, entry registry.Entry, caskroomPaths []string, bundleID string, addDiag func(Diagnostic)) (string, error) {
+	for _, raw := range caskroomPaths {
+		if err := ctx.Err(); err != nil {
+			return "", err
 		}
-		return "", err
-	}
-	for _, tok := range tokens {
-		if !tok.IsDir() {
-			continue
-		}
-		tokenDir := filepath.Join(caskroom, tok.Name())
-		versions, err := os.ReadDir(tokenDir)
+		caskroom, err := p.deps.Guard.Expand(raw)
 		if err != nil {
-			if isPermissionErr(err) {
-				return "", err
-			}
+			addDiag(Diagnostic{Level: LevelError, Code: CodeInvalidPath, Message: err.Error(), Target: raw})
 			continue
 		}
-		for _, ver := range versions {
-			if !ver.IsDir() || strings.HasPrefix(ver.Name(), ".") {
+		tokens, err := os.ReadDir(caskroom)
+		if err != nil {
+			readDiagnostic(entry, caskroom, err, addDiag)
+			continue
+		}
+		for _, tok := range tokens {
+			if !tok.IsDir() {
 				continue
 			}
-			verDir := filepath.Join(tokenDir, ver.Name())
-			apps, err := os.ReadDir(verDir)
+			tokenDir := filepath.Join(caskroom, tok.Name())
+			versions, err := os.ReadDir(tokenDir)
 			if err != nil {
+				readDiagnostic(entry, tokenDir, err, addDiag)
 				continue
 			}
-			for _, app := range apps {
-				if !strings.EqualFold(filepath.Ext(app.Name()), ".app") {
+			for _, ver := range versions {
+				if !ver.IsDir() || strings.HasPrefix(ver.Name(), ".") {
 					continue
 				}
-				plistPath := filepath.Join(verDir, app.Name(), "Contents", "Info.plist")
-				m, rerr := p.readPlist(ctx, plistPath)
-				if rerr != nil {
+				verDir := filepath.Join(tokenDir, ver.Name())
+				apps, err := os.ReadDir(verDir)
+				if err != nil {
+					readDiagnostic(entry, verDir, err, addDiag)
 					continue
 				}
-				if plistString(m, "CFBundleIdentifier") == bundleID {
-					return tok.Name(), nil
+				for _, app := range apps {
+					if !strings.EqualFold(filepath.Ext(app.Name()), ".app") {
+						continue
+					}
+					plistPath := filepath.Join(verDir, app.Name(), "Contents", "Info.plist")
+					m, rerr := p.readPlist(ctx, plistPath)
+					if rerr != nil {
+						if ctx.Err() != nil {
+							return "", ctx.Err()
+						}
+						switch {
+						case isMissingErr(rerr):
+						case isPermissionErr(rerr):
+							addDiag(permissionDiagnostic(entry, plistPath, rerr))
+						default:
+							addDiag(Diagnostic{Level: LevelWarn, Code: CodePlistParseFailed, Message: rerr.Error(), Target: plistPath})
+						}
+						continue
+					}
+					if plistString(m, "CFBundleIdentifier") == bundleID {
+						return tok.Name(), nil
+					}
 				}
 			}
 		}
 	}
 	return "", nil
+}
+
+// readDiagnostic reports a directory read failure honestly: permission
+// problems become degraded diagnostics instead of a silently empty result.
+func readDiagnostic(entry registry.Entry, target string, err error, addDiag func(Diagnostic)) {
+	switch {
+	case isMissingErr(err):
+	case isPermissionErr(err):
+		addDiag(permissionDiagnostic(entry, target, err))
+	default:
+		addDiag(Diagnostic{Level: LevelWarn, Code: CodeInvalidPath, Message: err.Error(), Target: target})
+	}
 }
 
 func bundleBaseMetadata(b bundleInfo, mas bool, cask string) map[string]string {
@@ -417,9 +449,12 @@ func (p *appBundlePrimitive) Scan(ctx context.Context, entry registry.Entry) (*S
 		cask := ""
 		if spec.CheckBrewCask {
 			var cerr error
-			cask, cerr = p.detectBrewCask(ctx, b.Path, b.BundleID)
-			if cerr != nil && isPermissionErr(cerr) {
-				addDiag(permissionDiagnostic(entry, b.Path, cerr))
+			cask, cerr = p.detectBrewCask(ctx, entry, b.Path, b.BundleID, spec.CaskroomPaths, addDiag)
+			if cerr != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				addDiag(Diagnostic{Level: LevelWarn, Code: CodeInvalidPath, Message: cerr.Error(), Target: b.Path})
 			}
 		}
 
@@ -539,6 +574,11 @@ func (p *appBundlePrimitive) Scan(ctx context.Context, entry registry.Entry) (*S
 
 // Execute cleans cache items through the fs primitive and reports application
 // discovery items as skipped/info results without touching /Applications.
+//
+// Cache items are only routed to the fs primitive by metadata; the fs
+// primitive then re-validates every target against spec.Caches and the path
+// guard, so a forged cache item can never reach outside the descriptor's
+// declared caches.
 func (p *appBundlePrimitive) Execute(ctx context.Context, entry registry.Entry, items []Item, opts ExecuteOptions) (*ExecuteResult, error) {
 	spec, err := appBundleSpecFor(entry)
 	if err != nil {
@@ -567,17 +607,20 @@ func (p *appBundlePrimitive) Execute(ctx context.Context, entry registry.Entry, 
 		}
 		fsEntry.Primitive = registry.PrimitiveSpec{Type: registry.PrimitiveFS, FS: fsSpec}
 		cacheRes, cacheErr := p.fs.Execute(ctx, fsEntry, cacheItems, opts)
-		if cacheErr != nil {
-			return nil, cacheErr
+		if cacheRes != nil {
+			res.Results = append(res.Results, cacheRes.Results...)
+			res.BytesReclaimed += cacheRes.BytesReclaimed
+			res.Diagnostics = append(res.Diagnostics, cacheRes.Diagnostics...)
 		}
-		res.Results = append(res.Results, cacheRes.Results...)
-		res.BytesReclaimed += cacheRes.BytesReclaimed
-		res.Diagnostics = append(res.Diagnostics, cacheRes.Diagnostics...)
+		if cacheErr != nil {
+			// Completed cache cleanups are kept in the partial result.
+			return res, cacheErr
+		}
 	}
 
 	for _, it := range appItems {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return res, err
 		}
 		if len(opts.SelectedItemIDs) > 0 && !opts.SelectedItemIDs[it.ID] {
 			res.Results = append(res.Results, skippedResult(it, ActionUpgrade))

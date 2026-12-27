@@ -556,3 +556,18 @@ func TestHTTPReleaseExecuteNeverMutates(t *testing.T) {
 		t.Errorf("install path was mutated: %q", got)
 	}
 }
+
+func TestHTTPReleaseExecuteCancellationKeepsResult(t *testing.T) {
+	set, _, _ := newTestSet(t)
+	entry := httpReleaseEntry("rel", &registry.HTTPReleaseSpec{URL: "https://example.invalid/releases.json"})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	res, err := set.httpRelease.Execute(ctx, entry, []Item{{ID: "x", Title: "x"}}, ExecuteOptions{})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if res == nil {
+		t.Fatal("Execute must return a result alongside the cancellation error")
+	}
+}

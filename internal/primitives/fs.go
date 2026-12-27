@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/lidessen/ddup/internal/registry"
@@ -102,13 +103,7 @@ func (p *fsPrimitive) Scan(ctx context.Context, entry registry.Entry) (*ScanResu
 			continue
 		}
 		if hasGlobMeta(expanded) {
-			matches, globErr := filepath.Glob(expanded)
-			if globErr != nil {
-				addDiag(Diagnostic{Level: LevelError, Code: CodeInvalidPath, Message: globErr.Error(), Target: rawRoot})
-				continue
-			}
-			sort.Strings(matches)
-			for _, m := range matches {
+			for _, m := range p.expandGlob(entry, expanded, addDiag) {
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
@@ -137,6 +132,10 @@ func (p *fsPrimitive) Scan(ctx context.Context, entry registry.Entry) (*ScanResu
 			continue
 		}
 		if !hasSelectors(spec) {
+			if root, protected := p.protectedDescendant(expanded); protected {
+				addDiag(protectedDescendantDiagnostic(entry, expanded, root))
+				continue
+			}
 			size := p.dirSize(ctx, expanded, entry, addDiag)
 			p.recordItem(entry, spec, expanded, size, info.ModTime(), res, seen)
 			continue
@@ -188,6 +187,12 @@ func (p *fsPrimitive) considerGlobMatch(ctx context.Context, entry registry.Entr
 	isDir := info.IsDir()
 	if isDir && !spec.IncludeDirs {
 		return
+	}
+	if isDir {
+		if root, protected := p.protectedDescendant(target); protected {
+			addDiag(protectedDescendantDiagnostic(entry, target, root))
+			return
+		}
 	}
 	base := filepath.Base(target)
 	if len(spec.Patterns) > 0 && !matchesAnyPattern(spec.Patterns, base, base) {
@@ -284,6 +289,10 @@ func (p *fsPrimitive) walkRoot(ctx context.Context, entry registry.Entry, spec *
 		}
 		size := info.Size()
 		if isDir {
+			if root, protected := p.protectedDescendant(current); protected {
+				addDiag(protectedDescendantDiagnostic(entry, current, root))
+				return filepath.SkipDir
+			}
 			size = p.dirSize(ctx, current, entry, addDiag)
 		}
 		if spec.MinSizeBytes > 0 && size < spec.MinSizeBytes {
@@ -327,6 +336,86 @@ func (p *fsPrimitive) recordItem(entry registry.Entry, spec *registry.FSSpec, ta
 		ModTime:  modTime,
 		Metadata: map[string]string{"action": fsAction(spec)},
 	})
+}
+
+// expandGlob expands a path containing glob metacharacters one component at a
+// time. Unlike filepath.Glob it reports unreadable directories instead of
+// silently returning no matches, so permission problems surface as explicit
+// degraded diagnostics rather than an empty scan.
+func (p *fsPrimitive) expandGlob(entry registry.Entry, pattern string, addDiag func(Diagnostic)) []string {
+	sep := string(filepath.Separator)
+	volume := filepath.VolumeName(pattern)
+	components := strings.Split(strings.TrimPrefix(pattern[len(volume):], sep), sep)
+	matches := []string{volume + sep}
+	for _, component := range components {
+		if component == "" || component == "." {
+			continue
+		}
+		if !hasGlobMeta(component) {
+			next := make([]string, 0, len(matches))
+			for _, m := range matches {
+				next = append(next, filepath.Join(m, component))
+			}
+			matches = next
+			continue
+		}
+		var next []string
+		for _, dir := range matches {
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				if isMissingErr(err) || errors.Is(err, syscall.ENOTDIR) {
+					continue
+				}
+				if isPermissionErr(err) {
+					addDiag(permissionDiagnostic(entry, dir, err))
+					continue
+				}
+				addDiag(Diagnostic{Level: LevelError, Code: CodeInvalidPath, Message: err.Error(), Target: dir})
+				continue
+			}
+			for _, de := range entries {
+				ok, matchErr := filepath.Match(component, de.Name())
+				if matchErr != nil {
+					addDiag(Diagnostic{Level: LevelError, Code: CodeInvalidPath, Message: matchErr.Error(), Target: pattern})
+					return nil
+				}
+				if ok {
+					next = append(next, filepath.Join(dir, de.Name()))
+				}
+			}
+		}
+		matches = next
+	}
+	sort.Strings(matches)
+	return matches
+}
+
+// protectedDescendant reports the first protected root (core or user-configured
+// extra_protected_paths) that lies inside dir. Trashing or removing dir would
+// take that root with it, so whole-directory operations on dir are refused.
+func (p *fsPrimitive) protectedDescendant(dir string) (string, bool) {
+	roots := append(p.deps.Guard.ExactProtectedRoots(), p.deps.Guard.SubtreeProtectedRoots()...)
+	for _, variant := range scopeVariants(dir) {
+		for _, root := range roots {
+			if root == string(filepath.Separator) {
+				continue
+			}
+			if !strings.EqualFold(variant, root) && underPathFold(variant, root) {
+				return root, true
+			}
+		}
+	}
+	return "", false
+}
+
+func protectedDescendantDiagnostic(entry registry.Entry, dir, root string) Diagnostic {
+	return Diagnostic{
+		Level: LevelWarn,
+		Code:  CodePathProtected,
+		Message: fmt.Sprintf("directory %q contains protected path %q; whole-directory cleanup of %q is refused",
+			dir, root, entry.ID),
+		Target: dir,
+	}
 }
 
 // dirSize computes the recursive byte size of root without following symlinks
@@ -387,23 +476,26 @@ func (p *fsPrimitive) Execute(ctx context.Context, entry registry.Entry, items [
 	}
 	res := &ExecuteResult{EntryID: entry.ID}
 	addDiag := func(d Diagnostic) { res.Diagnostics = append(res.Diagnostics, d) }
+	scope := newFSScope(p.deps.Guard, spec)
 
 	for _, it := range items {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			// Completed mutations are never discarded: return them with the
+			// cancellation so callers can still audit what already happened.
+			return res, err
 		}
 		if len(opts.SelectedItemIDs) > 0 && !opts.SelectedItemIDs[it.ID] {
 			res.Results = append(res.Results, skippedResult(it, action))
 			continue
 		}
-		r := p.executeItem(ctx, entry, it, mode, action, opts, addDiag)
+		r := p.executeItem(ctx, entry, it, mode, action, opts, scope, addDiag)
 		res.Results = append(res.Results, r)
 		res.BytesReclaimed += r.BytesReclaimed
 	}
 	return res, nil
 }
 
-func (p *fsPrimitive) executeItem(ctx context.Context, entry registry.Entry, it Item, mode safety.DeletionMode, action string, opts ExecuteOptions, addDiag func(Diagnostic)) ItemResult {
+func (p *fsPrimitive) executeItem(ctx context.Context, entry registry.Entry, it Item, mode safety.DeletionMode, action string, opts ExecuteOptions, scope pathScope, addDiag func(Diagnostic)) ItemResult {
 	r := ItemResult{Item: it, Action: action}
 	target := it.Target
 	if target == "" {
@@ -425,6 +517,23 @@ func (p *fsPrimitive) executeItem(ctx context.Context, entry registry.Entry, it 
 			addDiag(Diagnostic{Level: LevelError, Code: CodeInvalidPath, Message: err.Error(), Target: target})
 		}
 		return r
+	}
+	// Re-validate the target against the descriptor's own scope: items may
+	// come from a stale or tampered plan, and must never widen what this
+	// entry is allowed to touch.
+	if !scope.contains(target) {
+		r.Status = StatusBlocked
+		r.Error = fmt.Sprintf("target %q is outside the scope of entry %q", target, entry.ID)
+		addDiag(Diagnostic{Level: LevelWarn, Code: CodeOutOfScope, Message: r.Error, Target: target})
+		return r
+	}
+	if info, statErr := os.Lstat(target); statErr == nil && info.IsDir() {
+		if root, protected := p.protectedDescendant(target); protected {
+			r.Status = StatusBlocked
+			r.Error = fmt.Sprintf("directory %q contains protected path %q", target, root)
+			addDiag(protectedDescendantDiagnostic(entry, target, root))
+			return r
+		}
 	}
 	if opts.DryRun {
 		r.Status = StatusDryRun

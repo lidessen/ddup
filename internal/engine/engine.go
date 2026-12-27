@@ -36,6 +36,10 @@ import (
 // set CacheTTL.
 const DefaultCacheTTL = 5 * time.Minute
 
+// auditTimeout bounds the non-canceled context used to persist audit records
+// and cache invalidation for work that already mutated user state.
+const auditTimeout = 5 * time.Second
+
 // Options configures New. Every field is optional; New fills in safe defaults.
 type Options struct {
 	// Config is the user configuration. Nil uses config.DefaultConfig().
@@ -86,6 +90,12 @@ type Engine struct {
 	now        func() time.Time
 	lookPath   func(string) (string, error)
 	lookupEnv  func(string) (string, bool)
+
+	// genMu guards gens, the per-cache-key generation counters that stop an
+	// in-flight scan from repopulating a cache entry a mutating execution
+	// has already invalidated.
+	genMu sync.Mutex
+	gens  map[string]uint64
 }
 
 // New constructs an Engine with all collaborators wired up.
@@ -202,7 +212,32 @@ func New(opts Options) (*Engine, error) {
 		now:        now,
 		lookPath:   lookPath,
 		lookupEnv:  lookupEnv,
+		gens:       make(map[string]uint64),
 	}, nil
+}
+
+// generation returns the current cache generation for key.
+func (e *Engine) generation(key string) uint64 {
+	e.genMu.Lock()
+	defer e.genMu.Unlock()
+	return e.gens[key]
+}
+
+// bumpGeneration marks every scan snapshot taken so far for key as stale.
+func (e *Engine) bumpGeneration(key string) {
+	e.genMu.Lock()
+	defer e.genMu.Unlock()
+	e.gens[key]++
+}
+
+// invalidateScanCache drops the stored payload and bumps the key's generation
+// in one critical section, so a scan that started before the invalidation can
+// never repopulate the cache with its pre-cleanup snapshot.
+func (e *Engine) invalidateScanCache(ctx context.Context, key string) error {
+	e.genMu.Lock()
+	defer e.genMu.Unlock()
+	e.gens[key]++
+	return e.store.InvalidateScanCache(ctx, key)
 }
 
 // Entries returns copies of the resolved Registry entries sorted by ID.
@@ -424,6 +459,7 @@ func cloneEntry(e registry.Entry) registry.Entry {
 		s := *e.Primitive.AppBundle
 		s.BundleIDs = cloneSlice(s.BundleIDs)
 		s.ScanPaths = cloneSlice(s.ScanPaths)
+		s.CaskroomPaths = cloneSlice(s.CaskroomPaths)
 		s.Caches = cloneSlice(s.Caches)
 		p.AppBundle = &s
 	}

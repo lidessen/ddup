@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/lidessen/ddup/internal/registry"
@@ -893,5 +894,39 @@ func TestParseByteSize(t *testing.T) {
 		if got := parseByteSize(in); got != want {
 			t.Errorf("parseByteSize(%q) = %d, want %d", in, got, want)
 		}
+	}
+}
+
+func TestCmdExecuteCancellationReturnsCompletedResults(t *testing.T) {
+	home := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var calls int32
+	runner := &fakeRunner{run: func(ctx context.Context, cmd Command) (ExecOutput, error) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			cancel()
+			return ExecOutput{Stdout: []byte("done\n")}, nil
+		}
+		return ExecOutput{}, ctx.Err()
+	}}
+	set := newTestSetAt(t, home, withRunner(runner))
+	entry := cmdEntry("per-item", "Per Item", &registry.CmdSpec{
+		Run: &registry.CmdRunSpec{Command: "tool", Args: []string{"--item"}, PerItem: true},
+	})
+	items := []Item{{ID: "one", Target: "one"}, {ID: "two", Target: "two"}}
+
+	res, err := set.cmd.Execute(ctx, entry, items, ExecuteOptions{})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if res == nil {
+		t.Fatal("completed results were discarded on cancellation")
+	}
+	if len(res.Results) != 1 || res.Results[0].Item.ID != "one" || res.Results[0].Status != StatusOK {
+		t.Fatalf("partial results = %+v, want the completed first item", res.Results)
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Errorf("runner calls = %d, want 1", got)
 	}
 }

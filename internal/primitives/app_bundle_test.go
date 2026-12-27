@@ -2,6 +2,7 @@ package primitives
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -89,8 +90,6 @@ func appBundleEntry(id string, spec *registry.AppBundleSpec) registry.Entry {
 }
 
 func TestAppBundleScanSparkleMASAndCask(t *testing.T) {
-	t.Setenv("HOMEBREW_PREFIX", "")
-
 	var alphaHits, noUpdateHits int32
 	mux := http.NewServeMux()
 	mux.HandleFunc("/alpha.xml", func(w http.ResponseWriter, r *http.Request) {
@@ -240,14 +239,29 @@ func TestAppBundleScanSparkleMASAndCask(t *testing.T) {
 
 func TestAppBundleCaskroomPrefixMatch(t *testing.T) {
 	set, home, _ := newTestSet(t)
-	prefix := filepath.Join(home, "brew")
-	t.Setenv("HOMEBREW_PREFIX", prefix)
+	caskroom := filepath.Join(home, "brew", "Caskroom")
 	appsDir := filepath.Join(home, "Applications")
-	writeTestBundle(t, filepath.Join(prefix, "Caskroom", "delta", "2.0.0"), "Delta.app", infoPlistXML("com.example.delta", "Delta", "Delta", "2.0.0", "200", ""))
+	writeTestBundle(t, filepath.Join(caskroom, "delta", "2.0.0"), "Delta.app", infoPlistXML("com.example.delta", "Delta", "Delta", "2.0.0", "200", ""))
 	writeTestBundle(t, appsDir, "Delta.app", infoPlistXML("com.example.delta", "Delta", "Delta", "2.0.0", "200", ""))
+
+	// Caskroom locations are declarative: an ambient HOMEBREW_PREFIX is never
+	// consulted, so an entry without caskroom_paths finds nothing.
+	t.Setenv("HOMEBREW_PREFIX", filepath.Join(home, "brew"))
+	guessing := appBundleEntry("delta-guess", &registry.AppBundleSpec{
+		ScanPaths:     []string{appsDir},
+		CheckBrewCask: true,
+	})
+	gres, err := set.appBundle.Scan(context.Background(), guessing)
+	if err != nil {
+		t.Fatalf("Scan without caskroom_paths: %v", err)
+	}
+	if len(gres.Items) != 0 {
+		t.Fatalf("items without caskroom_paths = %+v, want none", gres.Items)
+	}
 
 	entry := appBundleEntry("delta", &registry.AppBundleSpec{
 		ScanPaths:     []string{appsDir},
+		CaskroomPaths: []string{caskroom},
 		CheckBrewCask: true,
 	})
 	res, err := set.appBundle.Scan(context.Background(), entry)
@@ -260,6 +274,141 @@ func TestAppBundleCaskroomPrefixMatch(t *testing.T) {
 	it := res.Items[0]
 	if it.ID != "com.example.delta" || it.Metadata["source"] != "brew_cask" || it.Metadata["brew_cask"] != "delta" {
 		t.Errorf("item = %+v metadata=%+v", it, it.Metadata)
+	}
+}
+
+func TestAppBundleCaskroomPermissionDegraded(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission tests are unreliable as root")
+	}
+	set, home, _ := newTestSet(t)
+	caskroom := filepath.Join(home, "brew", "Caskroom")
+	appsDir := filepath.Join(home, "Applications")
+	writeTestBundle(t, filepath.Join(caskroom, "delta", "2.0.0"), "Delta.app", infoPlistXML("com.example.delta", "Delta", "Delta", "2.0.0", "200", ""))
+	writeTestBundle(t, appsDir, "Delta.app", infoPlistXML("com.example.delta", "Delta", "Delta", "2.0.0", "200", ""))
+	if err := os.Chmod(caskroom, 0o000); err != nil {
+		t.Fatalf("Chmod: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(caskroom, 0o755) })
+
+	entry := appBundleEntry("delta", &registry.AppBundleSpec{
+		ScanPaths:     []string{appsDir},
+		CaskroomPaths: []string{caskroom},
+		CheckBrewCask: true,
+	})
+	entry.RequiresFDA = true
+	res, err := set.appBundle.Scan(context.Background(), entry)
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	diag, ok := diagnosticByCode(res.Diagnostics, CodeFDARequired)
+	if !ok || diag.Level != LevelDegraded || diag.Target != caskroom {
+		t.Fatalf("diagnostics = %+v, want degraded %s for %s", res.Diagnostics, CodeFDARequired, caskroom)
+	}
+}
+
+func TestAppBundleInfoPlistPermissionDegraded(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission tests are unreliable as root")
+	}
+	set, home, _ := newTestSet(t)
+	appsDir := filepath.Join(home, "Applications")
+	bundle := writeTestBundle(t, appsDir, "Locked.app", infoPlistXML("com.example.locked", "Locked", "Locked", "1.0.0", "100", ""))
+	plist := filepath.Join(bundle, "Contents", "Info.plist")
+	if err := os.Chmod(plist, 0o000); err != nil {
+		t.Fatalf("Chmod: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(plist, 0o644) })
+
+	entry := appBundleEntry("locked", &registry.AppBundleSpec{ScanPaths: []string{appsDir}})
+	res, err := set.appBundle.Scan(context.Background(), entry)
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	diag, ok := diagnosticByCode(res.Diagnostics, CodePermissionDenied)
+	if !ok || diag.Level != LevelDegraded || diag.Target != plist {
+		t.Fatalf("diagnostics = %+v, want degraded %s for %s", res.Diagnostics, CodePermissionDenied, plist)
+	}
+}
+
+func TestAppBundleExecuteRejectsForgedCacheItems(t *testing.T) {
+	set, home, trashDir := newTestSet(t)
+	appsDir := filepath.Join(home, "Applications")
+	cacheDir := filepath.Join(home, "Library", "Caches", "com.example.cached")
+	writeTestFile(t, filepath.Join(cacheDir, "real.bin"), "real")
+	outsider := filepath.Join(home, "elsewhere", "secret.bin")
+	writeTestFile(t, outsider, "secret")
+	protected := filepath.Join(home, "Documents", "keep.bin")
+	writeTestFile(t, protected, "keep")
+
+	entry := appBundleEntry("cached", &registry.AppBundleSpec{
+		BundleIDs: []string{"com.example.cached"},
+		ScanPaths: []string{appsDir},
+		Caches:    []string{cacheDir},
+	})
+	items := []Item{
+		{ID: outsider, Target: outsider, Metadata: map[string]string{"cache": "true", "source": "cache"}},
+		{ID: protected, Target: protected, Metadata: map[string]string{"cache": "true", "source": "cache"}},
+		{ID: cacheDir, Target: cacheDir, Metadata: map[string]string{"cache": "true", "source": "cache"}},
+	}
+	res, err := set.appBundle.Execute(context.Background(), entry, items, ExecuteOptions{})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if len(res.Results) != 3 {
+		t.Fatalf("results = %+v, want 3", res.Results)
+	}
+	for _, id := range []string{outsider, protected} {
+		r, _ := resultByID(res.Results, id)
+		if r.Status != StatusBlocked {
+			t.Errorf("forged item %s status = %q, want blocked", id, r.Status)
+		}
+	}
+	if !pathExists(outsider) || !pathExists(protected) {
+		t.Error("forged cache item was executed")
+	}
+	if !hasDiagnostic(res.Diagnostics, CodeOutOfScope) || !hasDiagnostic(res.Diagnostics, CodePathProtected) {
+		t.Errorf("diagnostics = %+v, want out_of_scope and path_protected", res.Diagnostics)
+	}
+	real, _ := resultByID(res.Results, cacheDir)
+	if real.Status != StatusOK || !pathExists(real.TrashPath) || pathExists(cacheDir) {
+		t.Errorf("declared cache result = %+v", real)
+	}
+	if !strings.HasPrefix(real.TrashPath, trashDir+string(os.PathSeparator)) {
+		t.Errorf("TrashPath = %q, want under %q", real.TrashPath, trashDir)
+	}
+}
+
+func TestAppBundleExecuteCancellationReturnsCompletedResults(t *testing.T) {
+	set, home, _ := newTestSet(t)
+	appsDir := filepath.Join(home, "Applications")
+	cacheA := filepath.Join(home, "Library", "Caches", "com.example.a")
+	cacheB := filepath.Join(home, "Library", "Caches", "com.example.b")
+	writeTestFile(t, filepath.Join(cacheA, "a.bin"), "a")
+	writeTestFile(t, filepath.Join(cacheB, "b.bin"), "b")
+
+	entry := appBundleEntry("caches", &registry.AppBundleSpec{
+		BundleIDs: []string{"com.example.a"},
+		ScanPaths: []string{appsDir},
+		Caches:    []string{cacheA, cacheB},
+	})
+	items := []Item{
+		{ID: cacheA, Target: cacheA, Metadata: map[string]string{"cache": "true"}},
+		{ID: cacheB, Target: cacheB, Metadata: map[string]string{"cache": "true"}},
+	}
+
+	res, err := set.appBundle.Execute(&vanishContext{Context: context.Background(), path: cacheA}, entry, items, ExecuteOptions{})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if res == nil {
+		t.Fatal("completed results were discarded on cancellation")
+	}
+	if len(res.Results) != 1 || res.Results[0].Item.ID != cacheA || res.Results[0].Status != StatusOK {
+		t.Fatalf("partial results = %+v, want the completed first cache", res.Results)
+	}
+	if pathExists(cacheA) || !pathExists(cacheB) {
+		t.Error("unexpected cache state after cancellation")
 	}
 }
 
@@ -358,7 +507,6 @@ func TestParsePlistXMLTypes(t *testing.T) {
 }
 
 func TestAppBundleCachesDelegationDryRunAndMaxAge(t *testing.T) {
-	t.Setenv("HOMEBREW_PREFIX", "")
 	set, home, trashDir := newTestSet(t)
 	appsDir := filepath.Join(home, "Applications")
 	writeTestBundle(t, appsDir, "Cached.app", infoPlistXML("com.example.cached", "Cached", "Cached", "1.0.0", "100", ""))

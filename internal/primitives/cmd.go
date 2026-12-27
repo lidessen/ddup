@@ -912,7 +912,9 @@ func (p *cmdPrimitive) Execute(ctx context.Context, entry registry.Entry, items 
 func (p *cmdPrimitive) executePerItem(ctx context.Context, plan cmdRunPlan, items []Item, opts ExecuteOptions, res *ExecuteResult, addDiag func(Diagnostic)) (*ExecuteResult, error) {
 	for _, it := range items {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			// Completed runs are never discarded: return them with the
+			// cancellation so callers can still audit what already happened.
+			return res, err
 		}
 		if !isSelected(it, opts) {
 			res.Results = append(res.Results, skippedResult(it, ActionRun))

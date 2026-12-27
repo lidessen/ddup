@@ -614,6 +614,7 @@ entries:
       app_bundle:
         bundle_ids: [com.example.app]
         scan_paths: [/Applications, ~/Applications]
+        caskroom_paths: [/opt/homebrew/Caskroom, /usr/local/Caskroom]
         caches: [~/Library/Caches/com.example.app]
         max_age_days: 7
         check_sparkle: true
@@ -705,6 +706,9 @@ entries:
 	}
 	if !reflect.DeepEqual(ab.ScanPaths, []string{"/Applications", "~/Applications"}) {
 		t.Errorf("app_bundle.ScanPaths = %v", ab.ScanPaths)
+	}
+	if !reflect.DeepEqual(ab.CaskroomPaths, []string{"/opt/homebrew/Caskroom", "/usr/local/Caskroom"}) {
+		t.Errorf("app_bundle.CaskroomPaths = %v", ab.CaskroomPaths)
 	}
 	if !ab.CheckSparkle || !ab.CheckMAS || !ab.CheckBrewCask {
 		t.Errorf("app_bundle check flags = %+v", ab)
@@ -947,6 +951,7 @@ func TestResolveDeepCopiesExtendedSpecs(t *testing.T) {
 	bundleEntry.Primitive = PrimitiveSpec{Type: PrimitiveAppBundle, AppBundle: &AppBundleSpec{
 		BundleIDs:     []string{"com.example.app"},
 		ScanPaths:     []string{"/Applications", "~/Applications"},
+		CaskroomPaths: []string{"/opt/homebrew/Caskroom"},
 		Caches:        []string{"~/Library/Caches/com.example.app"},
 		MaxAgeDays:    7,
 		CheckSparkle:  true,
@@ -1034,9 +1039,11 @@ func TestResolveDeepCopiesExtendedSpecs(t *testing.T) {
 	rb := byID["bundle-entry"]
 	rb.Primitive.AppBundle.BundleIDs[0] = "mutated"
 	rb.Primitive.AppBundle.ScanPaths[0] = "mutated"
+	rb.Primitive.AppBundle.CaskroomPaths[0] = "mutated"
 	rb.Primitive.AppBundle.Caches[0] = "mutated"
 	if bundleEntry.Primitive.AppBundle.BundleIDs[0] != "com.example.app" ||
 		bundleEntry.Primitive.AppBundle.ScanPaths[0] != "/Applications" ||
+		bundleEntry.Primitive.AppBundle.CaskroomPaths[0] != "/opt/homebrew/Caskroom" ||
 		bundleEntry.Primitive.AppBundle.Caches[0] != "~/Library/Caches/com.example.app" {
 		t.Errorf("app_bundle slices shared with builtin: %+v", bundleEntry.Primitive.AppBundle)
 	}
@@ -1054,6 +1061,30 @@ func TestResolveDeepCopiesExtendedSpecs(t *testing.T) {
 	}
 	if !reflect.DeepEqual(httpEntry.Primitive.HTTPRelease.Headers, map[string]string{"Accept": "application/json"}) {
 		t.Errorf("http_release headers map shared with builtin: %+v", httpEntry.Primitive.HTTPRelease.Headers)
+	}
+}
+
+func TestAppBundleCaskroomPathsValidation(t *testing.T) {
+	doc := func(caskroom string) []byte {
+		return []byte("version: 1\nentries:\n  - id: apps\n    name: Apps\n    kind: upgrade\n    category: app-updates\n    risk: safe\n    primitive:\n      type: app.bundle\n      app_bundle:\n        scan_paths: [/Applications]\n        caskroom_paths: [\"" + caskroom + "\"]\n")
+	}
+	if _, err := ParseYAML(doc("/opt/homebrew/Caskroom")); err != nil {
+		t.Fatalf("ParseYAML with caskroom_paths: %v", err)
+	}
+	for name, value := range map[string]string{
+		"relative": "Caskroom",
+		"empty":    "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := ParseYAML(doc(value))
+			if !errors.Is(err, ErrUnsafeTarget) {
+				t.Fatalf("ParseYAML(%q) = %v, want ErrUnsafeTarget", value, err)
+			}
+		})
+	}
+	unknown := []byte("version: 1\nentries:\n  - id: apps\n    name: Apps\n    kind: upgrade\n    category: app-updates\n    risk: safe\n    primitive:\n      type: app.bundle\n      app_bundle:\n        scan_paths: [/Applications]\n        cask_paths: [/opt/homebrew/Caskroom]\n")
+	if _, err := ParseYAML(unknown); !errors.Is(err, ErrUnknownField) {
+		t.Fatalf("ParseYAML with unknown field = %v, want ErrUnknownField", err)
 	}
 }
 

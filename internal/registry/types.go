@@ -206,6 +206,10 @@ type AppBundleSpec struct {
 	// ScanPaths are read-only discovery directories (e.g. /Applications,
 	// ~/Applications). They are scanned but never mutated.
 	ScanPaths []string `yaml:"scan_paths,omitempty" toml:"scan_paths,omitempty"`
+	// CaskroomPaths are optional read-only Homebrew Caskroom directories used
+	// to associate installed bundles with a Cask token. They are scanned but
+	// never mutated, and no location is ever guessed by code.
+	CaskroomPaths []string `yaml:"caskroom_paths,omitempty" toml:"caskroom_paths,omitempty"`
 	// Caches are optional cache paths associated with the bundle.
 	Caches     []string `yaml:"caches" toml:"caches"`
 	MaxAgeDays int      `yaml:"max_age_days" toml:"max_age_days"`

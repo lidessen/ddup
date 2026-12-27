@@ -163,6 +163,7 @@ func cloneEntry(e Entry) Entry {
 		s := *src
 		s.BundleIDs = append([]string(nil), src.BundleIDs...)
 		s.ScanPaths = append([]string(nil), src.ScanPaths...)
+		s.CaskroomPaths = append([]string(nil), src.CaskroomPaths...)
 		s.Caches = append([]string(nil), src.Caches...)
 		out.Primitive.AppBundle = &s
 	}

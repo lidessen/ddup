@@ -3,9 +3,12 @@ package primitives
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -382,4 +385,369 @@ func mustRead(t *testing.T, path string) string {
 		t.Fatalf("ReadFile(%q): %v", path, err)
 	}
 	return string(data)
+}
+
+func TestFSExecuteRejectsTargetsOutsideDescriptorScope(t *testing.T) {
+	set, home, _ := newTestSet(t)
+	data := filepath.Join(home, "data")
+	logs := filepath.Join(home, "logs")
+	outsider := filepath.Join(home, "elsewhere", "secret.txt")
+	writeTestFile(t, filepath.Join(data, "a.txt"), "a")
+	writeTestFile(t, filepath.Join(data, "keep.txt"), "keep")
+	writeTestFile(t, filepath.Join(logs, "a.log"), "log")
+	writeTestFile(t, filepath.Join(logs, "sub", "deep.log"), "deep")
+	writeTestFile(t, filepath.Join(logs, "note.txt"), "note")
+	writeTestFile(t, outsider, "secret")
+	ctx := context.Background()
+
+	t.Run("plain root", func(t *testing.T) {
+		entry := fsEntry("data", "Data", &registry.FSSpec{Paths: []string{"~/data"}, Action: "trash"})
+		res, err := set.fs.Execute(ctx, entry, []Item{{ID: outsider, Target: outsider}}, ExecuteOptions{DeletionMode: safety.DeletionTrash})
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if res.Results[0].Status != StatusBlocked || !hasDiagnostic(res.Diagnostics, CodeOutOfScope) {
+			t.Fatalf("result = %+v diagnostics = %+v, want blocked out_of_scope", res.Results[0], res.Diagnostics)
+		}
+		if !pathExists(outsider) {
+			t.Fatal("out-of-scope target was removed")
+		}
+	})
+
+	t.Run("dry run also blocks", func(t *testing.T) {
+		entry := fsEntry("data", "Data", &registry.FSSpec{Paths: []string{"~/data"}, Action: "trash"})
+		res, err := set.fs.Execute(ctx, entry, []Item{{ID: outsider, Target: outsider}}, ExecuteOptions{DryRun: true})
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if res.Results[0].Status != StatusBlocked {
+			t.Fatalf("dry-run result = %+v, want blocked", res.Results[0])
+		}
+	})
+
+	t.Run("glob root", func(t *testing.T) {
+		entry := fsEntry("logs", "Logs", &registry.FSSpec{Paths: []string{"~/logs/*.log"}, Action: "trash"})
+		items := []Item{
+			{ID: filepath.Join(logs, "sub", "deep.log"), Target: filepath.Join(logs, "sub", "deep.log")},
+			{ID: filepath.Join(logs, "note.txt"), Target: filepath.Join(logs, "note.txt")},
+			{ID: filepath.Join(logs, "a.log"), Target: filepath.Join(logs, "a.log")},
+		}
+		res, err := set.fs.Execute(ctx, entry, items, ExecuteOptions{DeletionMode: safety.DeletionTrash})
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		for _, id := range []string{items[0].ID, items[1].ID} {
+			r, _ := resultByID(res.Results, id)
+			if r.Status != StatusBlocked {
+				t.Errorf("item %s status = %q, want blocked", id, r.Status)
+			}
+			if !pathExists(id) {
+				t.Errorf("out-of-scope item %s was removed", id)
+			}
+		}
+		if r, _ := resultByID(res.Results, items[2].ID); r.Status != StatusOK {
+			t.Errorf("in-scope item result = %+v", r)
+		}
+	})
+
+	t.Run("selectors and exclude", func(t *testing.T) {
+		entry := fsEntry("data", "Data", &registry.FSSpec{
+			Paths:    []string{"~/data"},
+			Patterns: []string{"*.txt"},
+			Exclude:  []string{"keep.txt"},
+			Action:   "trash",
+		})
+		items := []Item{
+			{ID: filepath.Join(data, "keep.txt"), Target: filepath.Join(data, "keep.txt")},
+			{ID: data, Target: data},
+			{ID: filepath.Join(data, "a.txt"), Target: filepath.Join(data, "a.txt")},
+		}
+		res, err := set.fs.Execute(ctx, entry, items, ExecuteOptions{DeletionMode: safety.DeletionTrash})
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		for _, id := range []string{items[0].ID, items[1].ID} {
+			r, _ := resultByID(res.Results, id)
+			if r.Status != StatusBlocked || !pathExists(id) {
+				t.Errorf("item %s = %+v, want blocked and intact", id, r)
+			}
+		}
+		if r, _ := resultByID(res.Results, items[2].ID); r.Status != StatusOK {
+			t.Errorf("in-scope item result = %+v", r)
+		}
+	})
+
+	t.Run("symlinked root and target", func(t *testing.T) {
+		link := filepath.Join(home, "link-data")
+		if err := os.Symlink(data, link); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+		target := filepath.Join(data, "keep.txt")
+		viaLink := filepath.Join(link, "keep.txt")
+		entry := fsEntry("data", "Data", &registry.FSSpec{Paths: []string{"~/link-data"}, Action: "trash"})
+		res, err := set.fs.Execute(ctx, entry, []Item{{ID: target, Target: target}}, ExecuteOptions{DryRun: true})
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if res.Results[0].Status != StatusDryRun {
+			t.Errorf("resolved target through symlinked root = %+v, want dry_run", res.Results[0])
+		}
+		realEntry := fsEntry("data", "Data", &registry.FSSpec{Paths: []string{data}, Action: "trash"})
+		res, err = set.fs.Execute(ctx, realEntry, []Item{{ID: viaLink, Target: viaLink}}, ExecuteOptions{DryRun: true})
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if res.Results[0].Status != StatusDryRun {
+			t.Errorf("target through symlink = %+v, want dry_run", res.Results[0])
+		}
+	})
+}
+
+func TestFSWholeDirectoryRespectsProtectedDescendant(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission tests are unreliable as root")
+	}
+	ctx := context.Background()
+
+	t.Run("scan refuses the parent and execute re-checks", func(t *testing.T) {
+		home := t.TempDir()
+		parent := filepath.Join(home, "cache")
+		keep := filepath.Join(parent, "keep")
+		nested := filepath.Join(parent, "sub", "keep")
+		writeTestFile(t, filepath.Join(parent, "other.bin"), "other")
+		writeTestFile(t, filepath.Join(keep, "secret.txt"), "secret")
+		writeTestFile(t, filepath.Join(nested, "secret.txt"), "secret")
+		set := newTestSetAt(t, home, withGuard(t, keep, nested))
+
+		whole := fsEntry("cache", "Cache", &registry.FSSpec{Paths: []string{parent}, Action: "trash"})
+		scan, err := set.fs.Scan(ctx, whole)
+		if err != nil {
+			t.Fatalf("Scan: %v", err)
+		}
+		if len(scan.Items) != 0 {
+			t.Fatalf("items = %+v, want none: the parent contains protected paths", scan.Items)
+		}
+		diag, ok := diagnosticByCode(scan.Diagnostics, CodePathProtected)
+		if !ok || diag.Target != parent || !strings.Contains(diag.Message, keep) {
+			t.Fatalf("diagnostics = %+v, want path_protected for %s naming %s", scan.Diagnostics, parent, keep)
+		}
+
+		// Selectors that would record directories must refuse the directory
+		// that contains a protected root.
+		selective := fsEntry("cache", "Cache", &registry.FSSpec{
+			Paths:       []string{parent},
+			Patterns:    []string{"*"},
+			IncludeDirs: true,
+			Action:      "trash",
+		})
+		scan, err = set.fs.Scan(ctx, selective)
+		if err != nil {
+			t.Fatalf("Scan selective: %v", err)
+		}
+		for _, it := range scan.Items {
+			if it.Target == filepath.Join(parent, "sub") || it.Target == keep {
+				t.Errorf("directory %s containing a protected root was recorded", it.Target)
+			}
+		}
+
+		for _, opts := range []ExecuteOptions{{DeletionMode: safety.DeletionTrash}, {DeletionMode: safety.DeletionPermanent}, {DryRun: true}} {
+			res, err := set.fs.Execute(ctx, whole, []Item{{ID: parent, Target: parent}}, opts)
+			if err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+			if res.Results[0].Status != StatusBlocked || !hasDiagnostic(res.Diagnostics, CodePathProtected) {
+				t.Fatalf("execute (%+v) = %+v diagnostics=%+v, want blocked path_protected", opts, res.Results[0], res.Diagnostics)
+			}
+		}
+		for _, p := range []string{filepath.Join(keep, "secret.txt"), filepath.Join(nested, "secret.txt"), filepath.Join(parent, "other.bin")} {
+			if !pathExists(p) {
+				t.Errorf("%s was removed", p)
+			}
+		}
+	})
+
+	t.Run("case-insensitive like PathGuard", func(t *testing.T) {
+		home := t.TempDir()
+		parent := filepath.Join(home, "cache")
+		writeTestFile(t, filepath.Join(parent, "keep", "secret.txt"), "secret")
+		set := newTestSetAt(t, home, withGuard(t, filepath.Join(parent, "KEEP")))
+		whole := fsEntry("cache", "Cache", &registry.FSSpec{Paths: []string{parent}, Action: "trash"})
+		scan, err := set.fs.Scan(ctx, whole)
+		if err != nil {
+			t.Fatalf("Scan: %v", err)
+		}
+		if len(scan.Items) != 0 || !hasDiagnostic(scan.Diagnostics, CodePathProtected) {
+			t.Fatalf("scan = %+v, want no items and path_protected", scan)
+		}
+	})
+}
+
+func TestFSGlobPermissionDegradedDiagnostics(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission tests are unreliable as root")
+	}
+	for _, requiresFDA := range []bool{false, true} {
+		name := "permission_denied"
+		wantCode := CodePermissionDenied
+		if requiresFDA {
+			name = "fda_required"
+			wantCode = CodeFDARequired
+		}
+		t.Run(name, func(t *testing.T) {
+			set, home, _ := newTestSet(t)
+			locked := filepath.Join(home, "locked")
+			writeTestFile(t, filepath.Join(locked, "file.log"), "data")
+			if err := os.Chmod(locked, 0o000); err != nil {
+				t.Fatalf("Chmod: %v", err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
+
+			entry := fsEntry("glob", "Glob", &registry.FSSpec{Paths: []string{"~/locked/*.log"}, Action: "trash"})
+			entry.RequiresFDA = requiresFDA
+			res, err := set.fs.Scan(context.Background(), entry)
+			if err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			if len(res.Items) != 0 {
+				t.Fatalf("items = %+v, want none", res.Items)
+			}
+			diag, ok := diagnosticByCode(res.Diagnostics, wantCode)
+			if !ok || diag.Level != LevelDegraded || diag.Target != locked {
+				t.Fatalf("diagnostics = %+v, want degraded %s for %s", res.Diagnostics, wantCode, locked)
+			}
+
+			// The same problem inside a globbed intermediate directory.
+			nested := fsEntry("nested", "Nested", &registry.FSSpec{Paths: []string{"~/locked/*/deep.log"}, Action: "trash"})
+			nested.RequiresFDA = requiresFDA
+			res, err = set.fs.Scan(context.Background(), nested)
+			if err != nil {
+				t.Fatalf("Scan nested: %v", err)
+			}
+			if _, ok := diagnosticByCode(res.Diagnostics, wantCode); !ok {
+				t.Fatalf("nested diagnostics = %+v, want %s", res.Diagnostics, wantCode)
+			}
+		})
+	}
+}
+
+func TestTrashConcurrentSameBasenameKeepsEveryFile(t *testing.T) {
+	set, home, trashDir := newTestSet(t)
+	entry := fsEntry("reports", "Reports", &registry.FSSpec{
+		Paths:    []string{"~/reports"},
+		Patterns: []string{"report.txt", "bundle"},
+		Action:   "trash",
+	})
+
+	const n = 24
+	want := map[string]bool{"pre-existing": false}
+	var items []Item
+	for i := 0; i < n; i++ {
+		file := filepath.Join(home, "reports", fmt.Sprintf("dir-%02d", i), "report.txt")
+		content := fmt.Sprintf("file-content-%02d", i)
+		writeTestFile(t, file, content)
+		want[content] = false
+		items = append(items, Item{ID: file, Target: file})
+
+		bundle := filepath.Join(home, "reports", fmt.Sprintf("dir-%02d", i), "bundle")
+		inner := fmt.Sprintf("bundle-content-%02d", i)
+		writeTestFile(t, filepath.Join(bundle, "inner.txt"), inner)
+		want[inner] = false
+		items = append(items, Item{ID: bundle, Target: bundle})
+	}
+	// An earlier trashed file with the same basename must survive too.
+	writeTestFile(t, filepath.Join(trashDir, "report.txt"), "pre-existing")
+
+	var wg sync.WaitGroup
+	errs := make(chan error, len(items))
+	for _, it := range items {
+		wg.Add(1)
+		go func(it Item) {
+			defer wg.Done()
+			res, err := set.fs.Execute(context.Background(), entry, []Item{it}, ExecuteOptions{DeletionMode: safety.DeletionTrash})
+			if err != nil {
+				errs <- err
+				return
+			}
+			if len(res.Results) != 1 || res.Results[0].Status != StatusOK {
+				errs <- fmt.Errorf("result for %s = %+v", it.Target, res.Results)
+				return
+			}
+			if pathExists(it.Target) {
+				errs <- fmt.Errorf("source %s still exists", it.Target)
+			}
+		}(it)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+
+	walkErr := filepath.WalkDir(trashDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		data, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return readErr
+		}
+		if _, tracked := want[string(data)]; tracked {
+			want[string(data)] = true
+		}
+		return nil
+	})
+	if walkErr != nil {
+		t.Fatalf("WalkDir: %v", walkErr)
+	}
+	for content, found := range want {
+		if !found {
+			t.Errorf("trashed content %q was lost", content)
+		}
+	}
+}
+
+// vanishContext reports cancellation as soon as path no longer exists, which
+// makes "cancel after the first item mutated disk" deterministic.
+type vanishContext struct {
+	context.Context
+	path string
+}
+
+func (c *vanishContext) Err() error {
+	if _, err := os.Lstat(c.path); errors.Is(err, os.ErrNotExist) {
+		return context.Canceled
+	}
+	return nil
+}
+
+func TestFSExecuteCancellationReturnsCompletedResults(t *testing.T) {
+	set, home, _ := newTestSet(t)
+	dir := filepath.Join(home, "data")
+	first := filepath.Join(dir, "first.txt")
+	second := filepath.Join(dir, "second.txt")
+	writeTestFile(t, first, "1")
+	writeTestFile(t, second, "2")
+	entry := fsEntry("data", "Data", &registry.FSSpec{
+		Paths:    []string{"~/data"},
+		Patterns: []string{"*.txt"},
+		Action:   "trash",
+	})
+	items := []Item{{ID: first, Target: first}, {ID: second, Target: second}}
+
+	res, err := set.fs.Execute(&vanishContext{Context: context.Background(), path: first}, entry, items, ExecuteOptions{DeletionMode: safety.DeletionTrash})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if res == nil {
+		t.Fatal("completed results were discarded on cancellation")
+	}
+	if len(res.Results) != 1 || res.Results[0].Item.ID != first || res.Results[0].Status != StatusOK {
+		t.Fatalf("partial results = %+v, want the completed first item", res.Results)
+	}
+	if res.BytesReclaimed != 1 {
+		t.Errorf("BytesReclaimed = %d, want 1", res.BytesReclaimed)
+	}
+	if pathExists(first) || !pathExists(second) {
+		t.Error("unexpected filesystem state after cancellation")
+	}
 }

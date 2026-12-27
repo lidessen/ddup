@@ -40,6 +40,7 @@ const (
 // Diagnostic codes. Codes are stable, machine-readable identifiers.
 const (
 	CodePathProtected    = "path_protected"
+	CodeOutOfScope       = "out_of_scope"
 	CodeFDARequired      = "fda_required"
 	CodePermissionDenied = "permission_denied"
 	CodeInvalidPath      = "invalid_path"

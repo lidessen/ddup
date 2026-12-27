@@ -317,6 +317,11 @@ func validatePrimitive(guard *safety.PathGuard, e Entry) error {
 				return fmt.Errorf("entry %q: %w", e.ID, err)
 			}
 		}
+		for _, path := range s.CaskroomPaths {
+			if err := validateScanPath(guard, "app_bundle.caskroom_paths", path); err != nil {
+				return fmt.Errorf("entry %q: %w", e.ID, err)
+			}
+		}
 		for _, path := range s.Caches {
 			if err := validateTargetPath(guard, "app_bundle.caches", path); err != nil {
 				return fmt.Errorf("entry %q: %w", e.ID, err)

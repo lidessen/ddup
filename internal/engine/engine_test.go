@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2124,5 +2125,293 @@ func TestIntendedActionLabels(t *testing.T) {
 				t.Errorf("intendedAction = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestExecuteBlocksTamperedTargetsOutsideScope(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	clock := newTestClock()
+	st := openStore(t, home, clock)
+
+	alpha := filepath.Join(home, "cache", "alpha")
+	writeFile(t, filepath.Join(alpha, "a.bin"), 10)
+	outsider := filepath.Join(home, "elsewhere", "secret.txt")
+	writeFile(t, outsider, 10)
+	appCache := filepath.Join(home, "cache", "app")
+	writeFile(t, filepath.Join(appCache, "c.bin"), 10)
+	appOutsider := filepath.Join(home, "elsewhere", "other.txt")
+	writeFile(t, appOutsider, 10)
+	gitOutsider := filepath.Join(home, "elsewhere", "wt")
+	writeFile(t, filepath.Join(gitOutsider, "keep.txt"), 10)
+	gitRepo := filepath.Join(home, "elsewhere", "repo")
+	writeFile(t, filepath.Join(gitRepo, "keep.txt"), 10)
+
+	entries := []registry.Entry{
+		fsEntry("alpha", registry.RiskSafe, "trash", alpha),
+		{
+			ID: "bundle", Name: "Bundle", Kind: registry.KindUpgrade, Category: "test",
+			Risk: registry.RiskSafe, EnabledByDefault: true,
+			Primitive: registry.PrimitiveSpec{Type: registry.PrimitiveAppBundle, AppBundle: &registry.AppBundleSpec{
+				BundleIDs: []string{"com.example.app"},
+				ScanPaths: []string{filepath.Join(home, "Applications")},
+				Caches:    []string{appCache},
+			}},
+		},
+		{
+			ID: "worktrees", Name: "Worktrees", Kind: registry.KindCleanup, Category: "test",
+			Risk: registry.RiskSafe, EnabledByDefault: true,
+			Primitive: registry.PrimitiveSpec{Type: registry.PrimitiveGitWorktree, GitWorktree: &registry.GitWorktreeSpec{
+				Paths:   []string{filepath.Join(home, "workspaces")},
+				Command: "remove-and-prune",
+			}},
+		},
+	}
+	eng := newTestEngine(t, Options{Entries: entries, Store: st, HomeDir: home, Now: clock.Now})
+
+	scan := mustScan(t, eng, ScanRequest{EntryIDs: []string{"alpha", "bundle"}})
+	gitItem := primitives.Item{
+		ID: gitOutsider, Title: "wt", Target: gitOutsider, Kind: registry.KindCleanup,
+		Metadata: map[string]string{"repo": gitRepo, "head": "deadbeef"},
+	}
+	scan.Entries = append(scan.Entries, EntryScan{
+		Entry:  entries[2],
+		Status: ScanStatusScanned,
+		Result: &primitives.ScanResult{EntryID: "worktrees", Items: []primitives.Item{gitItem}},
+	})
+	plan := mustPlan(t, eng, scan, PlanRequest{})
+
+	// Swap every planned target for an unrelated, unprotected path outside the
+	// descriptor's configured scope.
+	swapped := map[string]string{"alpha": outsider, "bundle": appOutsider}
+	for i := range plan.Entries {
+		pe := &plan.Entries[i]
+		if target, ok := swapped[pe.Entry.ID]; ok {
+			pe.Items[0].Item.Target = target
+			pe.Items[0].Item.ID = target
+		}
+	}
+
+	report := mustExecute(t, eng, plan, ExecuteRequest{})
+	if len(report.Entries) != 3 {
+		t.Fatalf("report entries = %d, want 3", len(report.Entries))
+	}
+	for _, ex := range report.Entries {
+		if len(ex.Results) != 1 {
+			t.Fatalf("entry %s results = %+v", ex.EntryID, ex.Results)
+		}
+		r := ex.Results[0]
+		if r.Status != primitives.StatusBlocked || !strings.Contains(r.Error, "outside the scope") {
+			t.Errorf("entry %s result = %+v, want blocked as out of scope", ex.EntryID, r)
+		}
+	}
+	for _, p := range []string{
+		filepath.Join(alpha, "a.bin"), outsider,
+		filepath.Join(appCache, "c.bin"), appOutsider,
+		filepath.Join(gitOutsider, "keep.txt"), filepath.Join(gitRepo, "keep.txt"),
+	} {
+		if !pathExists(t, p) {
+			t.Errorf("%s was mutated by a tampered plan", p)
+		}
+	}
+	audit := auditByEntry(t, st)
+	for _, id := range []string{"alpha", "bundle", "worktrees"} {
+		if len(audit[id]) != 1 || audit[id][0].Status != primitives.StatusBlocked {
+			t.Errorf("entry %s audit = %+v, want one blocked record", id, audit[id])
+		}
+	}
+	if _, err := st.GetScanCache(ctx, eng.scanCacheKey(entries[0], scan.OS)); err != nil && !errors.Is(err, store.ErrCacheMiss) {
+		t.Errorf("unexpected cache state: %v", err)
+	}
+}
+
+func TestExecuteBlocksWholeDirectoryWithProtectedDescendant(t *testing.T) {
+	home := t.TempDir()
+	parent := filepath.Join(home, "cache")
+	keep := filepath.Join(parent, "keep")
+	writeFile(t, filepath.Join(parent, "other.bin"), 10)
+	writeFile(t, filepath.Join(keep, "secret.txt"), 10)
+
+	cfg := config.DefaultConfig()
+	cfg.Safety.ExtraProtectedPaths = []string{keep}
+	entry := fsEntry("cache", registry.RiskSafe, "trash", parent)
+	eng := newTestEngine(t, Options{Config: cfg, Entries: []registry.Entry{entry}, HomeDir: home})
+
+	scan := mustScan(t, eng, ScanRequest{})
+	es := scan.Entries[0]
+	if es.Status != ScanStatusScanned || len(es.Items()) != 0 {
+		t.Fatalf("scan = %+v, want no items for a directory containing a protected path", es)
+	}
+	found := false
+	for _, d := range es.Result.Diagnostics {
+		if d.Code == primitives.CodePathProtected {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("diagnostics = %+v, want path_protected", es.Result.Diagnostics)
+	}
+
+	// A hand-crafted plan that includes the parent directory must be blocked.
+	plan := &Plan{OS: scan.OS, Entries: []PlannedEntry{{
+		Entry:        entry,
+		Allowed:      true,
+		DeletionMode: safety.DeletionTrash,
+		Items: []PlannedItem{{
+			Item:     primitives.Item{ID: parent, Title: "cache", Target: parent, Kind: registry.KindCleanup},
+			Selected: true,
+		}},
+	}}}
+	report := mustExecute(t, eng, plan, ExecuteRequest{})
+	results := report.Entries[0].Results
+	if len(results) != 1 || results[0].Status != primitives.StatusBlocked {
+		t.Fatalf("results = %+v, want blocked", results)
+	}
+	if !pathExists(t, filepath.Join(keep, "secret.txt")) || !pathExists(t, filepath.Join(parent, "other.bin")) {
+		t.Error("whole-directory cleanup bypassed a protected descendant")
+	}
+}
+
+func TestScanDoesNotRepopulateCacheAfterConcurrentExecute(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	clock := newTestClock()
+	st := openStore(t, home, clock)
+
+	entry := registry.Entry{
+		ID: "gated", Name: "Gated", Kind: registry.KindUpgrade, Category: "test",
+		Risk: registry.RiskSafe, EnabledByDefault: true,
+		Primitive: registry.PrimitiveSpec{Type: registry.PrimitiveCmd, Cmd: &registry.CmdSpec{
+			Probe: &registry.CmdProbeSpec{Command: "probe", Parser: "lines"},
+			Run:   &registry.CmdRunSpec{Command: "run"},
+		}},
+	}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	runner := &probeRunner{run: func(ctx context.Context, cmd primitives.Command) (primitives.ExecOutput, error) {
+		if cmd.Name == "probe" {
+			once.Do(func() { close(entered) })
+			<-release
+			return primitives.ExecOutput{Stdout: []byte("item\n")}, nil
+		}
+		return primitives.ExecOutput{Stdout: []byte("done\n")}, nil
+	}}
+	set, err := primitives.NewSet(primitives.Dependencies{HomeDir: home, ExecRunner: runner, Store: st})
+	if err != nil {
+		t.Fatalf("NewSet: %v", err)
+	}
+	eng := newTestEngine(t, Options{Entries: []registry.Entry{entry}, Primitives: set, Store: st, HomeDir: home, Now: clock.Now})
+
+	type scanOutcome struct {
+		report *ScanReport
+		err    error
+	}
+	done := make(chan scanOutcome, 1)
+	go func() {
+		report, scanErr := eng.Scan(ctx, ScanRequest{UseCache: true})
+		done <- scanOutcome{report: report, err: scanErr}
+	}()
+	<-entered // the scan has snapshotted its generation and is inside the primitive
+
+	item := primitives.Item{ID: "item", Title: "item", Target: "item", Kind: registry.KindUpgrade}
+	scan := &ScanReport{OS: "darwin", Entries: []EntryScan{{
+		Entry:  entry,
+		Status: ScanStatusScanned,
+		Result: &primitives.ScanResult{EntryID: entry.ID, Items: []primitives.Item{item}},
+	}}}
+	plan := mustPlan(t, eng, scan, PlanRequest{})
+	mustExecute(t, eng, plan, ExecuteRequest{}) // mutating: bumps the generation and invalidates
+
+	close(release)
+	outcome := <-done
+	if outcome.err != nil {
+		t.Fatalf("Scan: %v", outcome.err)
+	}
+	if outcome.report.Entries[0].Cached {
+		t.Error("scan must not report cached state")
+	}
+	key := eng.scanCacheKey(entry, "darwin")
+	if _, err := st.GetScanCache(ctx, key); !errors.Is(err, store.ErrCacheMiss) {
+		t.Fatalf("in-flight scan repopulated the cache after Execute invalidated it: err = %v, want ErrCacheMiss", err)
+	}
+	fresh := mustScan(t, eng, ScanRequest{UseCache: true})
+	if fresh.Entries[0].Cached {
+		t.Error("a later scan must be fresh")
+	}
+}
+
+func TestExecuteCancellationPersistsCompletedWork(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	home := t.TempDir()
+	clock := newTestClock()
+	st := openStore(t, home, clock)
+
+	victim := filepath.Join(home, "cache", "victim.txt")
+	writeFile(t, victim, 10)
+	entry := registry.Entry{
+		ID: "per-item", Name: "Per Item", Kind: registry.KindCleanup, Category: "test",
+		Risk: registry.RiskSafe, EnabledByDefault: true,
+		Primitive: registry.PrimitiveSpec{Type: registry.PrimitiveCmd, Cmd: &registry.CmdSpec{
+			Probe: &registry.CmdProbeSpec{Command: "probe", Parser: "lines"},
+			Run:   &registry.CmdRunSpec{Command: "run", PerItem: true},
+		}},
+	}
+	var runs int32
+	runner := &probeRunner{run: func(ctx context.Context, cmd primitives.Command) (primitives.ExecOutput, error) {
+		if cmd.Name == "probe" {
+			return primitives.ExecOutput{Stdout: []byte("one\ntwo\n")}, nil
+		}
+		if atomic.AddInt32(&runs, 1) == 1 {
+			// The first item mutates disk, then the run is cancelled.
+			if err := os.Remove(victim); err != nil {
+				return primitives.ExecOutput{}, err
+			}
+			cancel()
+			return primitives.ExecOutput{Stdout: []byte("done\n")}, nil
+		}
+		return primitives.ExecOutput{}, ctx.Err()
+	}}
+	set, err := primitives.NewSet(primitives.Dependencies{HomeDir: home, ExecRunner: runner, Store: st})
+	if err != nil {
+		t.Fatalf("NewSet: %v", err)
+	}
+	eng := newTestEngine(t, Options{Entries: []registry.Entry{entry}, Primitives: set, Store: st, HomeDir: home, Now: clock.Now})
+
+	scan := mustScan(t, eng, ScanRequest{UseCache: true})
+	key := eng.scanCacheKey(entry, scan.OS)
+	if _, err := st.GetScanCache(context.Background(), key); err != nil {
+		t.Fatalf("scan cache not populated: %v", err)
+	}
+	plan := mustPlan(t, eng, scan, PlanRequest{})
+	if len(plan.Entries) != 1 || len(plan.Entries[0].Items) != 2 {
+		t.Fatalf("plan = %+v, want two items", plan.Entries)
+	}
+
+	report, err := eng.Execute(ctx, plan, ExecuteRequest{})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if report == nil {
+		t.Fatal("partial report was discarded on cancellation")
+	}
+	ex := report.Entries[0]
+	if len(ex.Results) != 1 || ex.Results[0].Item.ID != "one" || ex.Results[0].Status != primitives.StatusOK {
+		t.Fatalf("results = %+v, want the completed first item", ex.Results)
+	}
+	if pathExists(t, victim) {
+		t.Error("first item did not mutate disk")
+	}
+	audit := auditByEntry(t, st)
+	if len(audit["per-item"]) != 1 {
+		t.Fatalf("audit = %+v, want the completed item to be persisted", audit)
+	}
+	rec := audit["per-item"][0]
+	if rec.Target != "one" || rec.Status != primitives.StatusOK || rec.DryRun || rec.Action != primitives.ActionRun {
+		t.Errorf("audit record = %+v", rec)
+	}
+	if _, err := st.GetScanCache(context.Background(), key); !errors.Is(err, store.ErrCacheMiss) {
+		t.Errorf("scan cache was not invalidated after cancellation: err = %v, want ErrCacheMiss", err)
 	}
 }
