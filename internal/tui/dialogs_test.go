@@ -7,6 +7,11 @@ import (
 	tea "charm.land/bubbletea/v2"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
+
+	"github.com/lidessen/ddup/internal/engine"
+	"github.com/lidessen/ddup/internal/primitives"
+	"github.com/lidessen/ddup/internal/registry"
+	"github.com/lidessen/ddup/internal/safety"
 )
 
 func testScreen(width, height int) uv.ScreenBuffer {
@@ -71,7 +76,8 @@ func TestConfirmDialogUpdate(t *testing.T) {
 func TestConfirmDialogDraw(t *testing.T) {
 	d := &confirmDialog{
 		title:        "Execute cleanup plan?",
-		lines:        []string{"Dry run: no · 1 entry executable", "[safe] cache — User Caches"},
+		summary:      []string{"Dry run: no · 1 entry executable"},
+		lines:        []string{"[safe] cache — User Caches"},
 		confirmLabel: "y/enter execute · n/esc cancel",
 		danger:       true,
 	}
@@ -85,54 +91,91 @@ func TestConfirmDialogDraw(t *testing.T) {
 	}
 	assertScreenFits(t, scr)
 
-	// Too many lines to fit are never silently clipped: the dialog shows a
-	// resize-needed message and refuses confirmation.
-	many := &confirmDialog{title: "Big plan"}
+	// A long body scrolls inside the modal with a visible scroll indicator
+	// instead of hiding the pinned summary or blocking approval.
+	action := func() tea.Msg { return "big-confirm" }
+	many := &confirmDialog{
+		title:        "Big plan",
+		summary:      []string{"Big plan summary"},
+		confirmLabel: "y confirm",
+		action:       action,
+	}
 	for i := 0; i < 40; i++ {
 		many.lines = append(many.lines, "plan line "+itoa(i))
 	}
 	small := testScreen(40, 12)
 	many.Draw(small, small.Bounds())
 	text = small.String()
-	if !strings.Contains(text, "Resize needed") || !strings.Contains(text, "too small") {
-		t.Fatalf("clipped confirm dialog missing resize-needed message:\n%s", text)
+	if strings.Contains(text, "Resize needed") {
+		t.Fatalf("scrollable confirm dialog unexpectedly blocked:\n%s", text)
 	}
-	if strings.Contains(text, "more line(s) hidden") {
-		t.Fatalf("confirm dialog must not rely on hidden-lines clipping:\n%s", text)
+	for _, want := range []string{"Big plan summary", "plan line 0", "lines 1-", "of 40", "y confirm"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("scrollable confirm dialog missing %q:\n%s", want, text)
+		}
 	}
-	if closed, cmd := many.Update(keyPress("y")); closed || cmd != nil {
-		t.Fatalf("y on clipped dialog: closed=%v cmd=%v", closed, cmd)
-	}
-	if many.notice == "" || !strings.Contains(many.notice, "Resize") {
-		t.Fatalf("rejected confirmation did not record resize notice: %q", many.notice)
+	if strings.Contains(text, "plan line 39") {
+		t.Fatalf("scrollable confirm dialog showed off-screen line:\n%s", text)
 	}
 	assertScreenFits(t, small)
+	if closed, cmd := many.Update(keyPress("y")); !closed || cmd == nil || cmd() != "big-confirm" {
+		t.Fatalf("y on scrollable dialog: closed=%v cmd=%v", closed, cmd)
+	}
 
-	// Tiny bounds are a no-op rather than a panic.
-	tiny := testScreen(20, 5)
-	many.Draw(tiny, tiny.Bounds())
-	assertScreenFits(t, tiny)
+	// A terminal too small to show the pinned summary, destructive warning,
+	// and controls refuses confirmation instead of clipping them.
+	tiny := &confirmDialog{
+		title: "Tiny",
+		summary: []string{
+			"Dry run: no · 1 entry executable · 22 items selected · estimated 6.0 KB reclaimable",
+			"Deletion mode: Trash-first (trash) — deletions move to Trash",
+		},
+		warning: []string{"!! DESTRUCTIVE WARNING: 1 destructive entry included — data may be permanently lost !!"},
+		lines:   []string{"[destructive] big — Dangerous Cleanup · 22 items selected · 6.0 KB"},
+		danger:  true,
+	}
+	tight := testScreen(40, 6)
+	tiny.Draw(tight, tight.Bounds())
+	text = tight.String()
+	if !strings.Contains(text, "Resize needed") || !strings.Contains(text, "too small") {
+		t.Fatalf("too-small confirm dialog missing resize-needed message:\n%s", text)
+	}
+	if closed, cmd := tiny.Update(keyPress("y")); closed || cmd != nil {
+		t.Fatalf("y on too-small dialog: closed=%v cmd=%v", closed, cmd)
+	}
+	if tiny.notice == "" || !strings.Contains(tiny.notice, "Resize") {
+		t.Fatalf("rejected confirmation did not record resize notice: %q", tiny.notice)
+	}
+	assertScreenFits(t, tight)
+
+	// Degenerate bounds are a no-op rather than a panic.
+	degenerate := testScreen(20, 5)
+	many.Draw(degenerate, degenerate.Bounds())
+	assertScreenFits(t, degenerate)
 }
 
 func TestConfirmDialogRejectsUntilFullBodyAndWarningVisible(t *testing.T) {
 	action := func() tea.Msg { return "execute-destructive" }
-	lines := []string{
-		"Dry run: no · 1 entry executable · 2 items selected · estimated 6.0 KB reclaimable",
-		"Deletion mode: Trash-first (trash) — deletions move to Trash",
-		"!! DESTRUCTIVE WARNING: 1 destructive entry included — data may be permanently lost !!",
-		"[destructive] big — Dangerous Cleanup · 2 items selected · 6.0 KB · allowed · deletion: trash",
-		"  - /tmp/a (2.0 KB)",
-		"  - /tmp/b (4.0 KB)",
-	}
 	d := &confirmDialog{
-		title:        "Execute cleanup plan?",
-		lines:        lines,
+		title: "Execute cleanup plan?",
+		summary: []string{
+			"Dry run: no · 1 entry executable · 2 items selected · estimated 6.0 KB reclaimable",
+			"Deletion mode: Trash-first (trash) — deletions move to Trash",
+		},
+		warning: []string{
+			"!! DESTRUCTIVE WARNING: 1 destructive entry included — data may be permanently lost !!",
+		},
+		lines: []string{
+			"[destructive] big — Dangerous Cleanup · 2 items selected · 6.0 KB · allowed · deletion: trash",
+			"  - /tmp/a (2.0 KB)",
+			"  - /tmp/b (4.0 KB)",
+		},
 		confirmLabel: "y/enter execute · n/esc cancel",
 		danger:       true,
 		action:       action,
 	}
 
-	// Too narrow to show the plan summary and destructive warning in full.
+	// Too narrow to show the pinned summary, warning, and controls.
 	narrow := testScreen(34, 20)
 	d.Draw(narrow, narrow.Bounds())
 	if text := narrow.String(); !strings.Contains(text, "Resize needed") || !strings.Contains(text, "too small") {
@@ -145,8 +188,9 @@ func TestConfirmDialogRejectsUntilFullBodyAndWarningVisible(t *testing.T) {
 		t.Fatalf("enter on narrow dialog: closed=%v cmd=%v", closed, cmd)
 	}
 
-	// Wide enough but too short to show the warning and items.
-	short := testScreen(120, 8)
+	// Wide enough but too short for the pinned header, warning, controls, and
+	// one scrollable body row.
+	short := testScreen(120, 7)
 	d.Draw(short, short.Bounds())
 	if text := short.String(); !strings.Contains(text, "Resize needed") {
 		t.Fatalf("short dialog missing resize message:\n%s", text)
@@ -155,11 +199,30 @@ func TestConfirmDialogRejectsUntilFullBodyAndWarningVisible(t *testing.T) {
 		t.Fatalf("enter on short dialog: closed=%v cmd=%v", closed, cmd)
 	}
 
+	// One row taller shows the complete pinned header/warning/controls and a
+	// scrollable body, so confirmation is allowed.
+	compact := testScreen(120, 8)
+	d.Draw(compact, compact.Bounds())
+	text := compact.String()
+	for _, want := range []string{
+		"Dry run: no",
+		"estimated 6.0 KB",
+		"Deletion mode: Trash-first",
+		"!! DESTRUCTIVE WARNING",
+		"lines 1-1 of 3",
+		"y/enter execute",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("compact confirm dialog missing %q:\n%s", want, text)
+		}
+	}
+	assertScreenFits(t, compact)
+
 	// Once everything is visible, the warning and every required detail are
 	// shown and confirmation is accepted.
 	big := testScreen(120, 40)
 	d.Draw(big, big.Bounds())
-	text := big.String()
+	text = big.String()
 	for _, want := range []string{
 		"Execute cleanup plan?",
 		"Dry run: no",
@@ -181,6 +244,162 @@ func TestConfirmDialogRejectsUntilFullBodyAndWarningVisible(t *testing.T) {
 		t.Fatalf("confirm after resize: closed=%v cmd=%v", closed, cmd)
 	}
 	assertScreenFits(t, big)
+}
+
+func TestConfirmDialogScrollsLongTargetListOn80x24(t *testing.T) {
+	plan := &engine.Plan{OS: "darwin"}
+	entry := registry.Entry{
+		ID:   "big",
+		Name: "Big Cleanup",
+		Risk: registry.RiskDestructive,
+	}
+	const targets = 22
+	pe := engine.PlannedEntry{
+		Entry:          entry,
+		Risk:           safety.RiskDestructive,
+		Allowed:        true,
+		DeletionMode:   safety.DeletionTrash,
+		EstimatedBytes: targets * 1024,
+	}
+	for i := 0; i < targets; i++ {
+		pe.Items = append(pe.Items, engine.PlannedItem{
+			Item: primitives.Item{
+				ID:     "t" + itoa(i),
+				Target: "/tmp/target-" + itoa(i),
+				Bytes:  1024,
+			},
+			Selected: true,
+		})
+	}
+	plan.Entries = []engine.PlannedEntry{pe}
+	plan.Summary = engine.PlanSummary{
+		TotalEntries:      1,
+		ExecutableEntries: 1,
+		TotalItems:        targets,
+		ExecutableItems:   targets,
+		EstimatedBytes:    targets * 1024,
+	}
+
+	content := buildConfirmContent(plan, true)
+	newDialog := func() *confirmDialog {
+		return &confirmDialog{
+			title:        "Execute cleanup plan?",
+			summary:      content.summary,
+			warning:      content.warning,
+			lines:        content.body,
+			confirmLabel: "y/enter execute · n/esc cancel",
+			danger:       planHasDestructive(plan),
+			action:       func() tea.Msg { return "approved" },
+		}
+	}
+
+	d := newDialog()
+	scr := testScreen(80, 24)
+	d.Draw(scr, scr.Bounds())
+	text := scr.String()
+	for _, want := range []string{
+		"Execute cleanup plan?",
+		"Dry run: no",
+		"22 items selected",
+		"estimated 22.0 KB",
+		"reclaimable",
+		"Deletion mode: Trash-first",
+		"!! DESTRUCTIVE WARNING",
+		"/tmp/target-0",
+		"lines 1-",
+		"of 23",
+		"y/enter execute",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("80x24 confirm dialog missing %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "/tmp/target-21") {
+		t.Fatalf("80x24 confirm dialog showed off-screen target:\n%s", text)
+	}
+	assertScreenFits(t, scr)
+	if closed, cmd := d.Update(keyPress("y")); !closed || cmd == nil || cmd() != "approved" {
+		t.Fatalf("approval on 80x24: closed=%v cmd=%v", closed, cmd)
+	}
+
+	// j/k, arrows, pgup/pgdown, and home/end scroll the body while the pinned
+	// header stays visible and the indicator tracks the viewport.
+	d = newDialog()
+	d.Draw(scr, scr.Bounds())
+	for _, tc := range []struct {
+		key  string
+		want int
+	}{
+		{"down", 1},
+		{"j", 2},
+		{"up", 1},
+		{"k", 0},
+	} {
+		if closed, _ := d.Update(keyPress(tc.key)); closed || d.scroll != tc.want {
+			t.Fatalf("%s scroll = %d, want %d (closed=%v)", tc.key, d.scroll, tc.want, closed)
+		}
+	}
+	if closed, _ := d.Update(keyPress("pgdown")); closed || d.scroll == 0 {
+		t.Fatalf("pgdown scroll = %d (closed=%v), want > 0", d.scroll, closed)
+	}
+	d.Draw(scr, scr.Bounds())
+	text = scr.String()
+	for _, want := range []string{
+		"Dry run: no",
+		"Deletion mode: Trash-first",
+		"!! DESTRUCTIVE WARNING",
+		"/tmp/target-21",
+		"lines ",
+		"of 23",
+		"y/enter execute",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("scrolled confirm dialog missing %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "/tmp/target-0 (") {
+		t.Fatalf("pgdown did not advance past the first target:\n%s", text)
+	}
+	assertScreenFits(t, scr)
+	if closed, _ := d.Update(keyPress("pgup")); closed || d.scroll != 0 {
+		t.Fatalf("pgup scroll = %d (closed=%v), want 0", d.scroll, closed)
+	}
+	if closed, _ := d.Update(keyPress("end")); closed {
+		t.Fatal("end closed the dialog")
+	}
+	wantEnd := len(content.body) - d.visible
+	if d.scroll != wantEnd {
+		t.Fatalf("end scroll = %d, want %d", d.scroll, wantEnd)
+	}
+	if closed, _ := d.Update(keyPress("home")); closed || d.scroll != 0 {
+		t.Fatalf("home scroll = %d (closed=%v), want 0", d.scroll, closed)
+	}
+
+	// A terminal too small to show the pinned summary, destructive warning,
+	// and controls still refuses approval.
+	small := newDialog()
+	smallScr := testScreen(80, 8)
+	small.Draw(smallScr, smallScr.Bounds())
+	if text := smallScr.String(); !strings.Contains(text, "Resize needed") || !strings.Contains(text, "too small") {
+		t.Fatalf("too-small confirm dialog missing resize message:\n%s", text)
+	}
+	for _, key := range []string{"y", "enter"} {
+		if closed, cmd := small.Update(keyPress(key)); closed || cmd != nil {
+			t.Fatalf("%s on too-small dialog: closed=%v cmd=%v", key, closed, cmd)
+		}
+		if small.notice == "" || !strings.Contains(small.notice, "Resize") {
+			t.Fatalf("rejected %s notice = %q", key, small.notice)
+		}
+	}
+	narrow := newDialog()
+	narrowScr := testScreen(30, 24)
+	narrow.Draw(narrowScr, narrowScr.Bounds())
+	if text := narrowScr.String(); !strings.Contains(text, "Resize needed") {
+		t.Fatalf("narrow confirm dialog missing resize message:\n%s", text)
+	}
+	if closed, cmd := narrow.Update(keyPress("enter")); closed || cmd != nil {
+		t.Fatalf("enter on narrow dialog: closed=%v cmd=%v", closed, cmd)
+	}
 }
 
 func TestDetailDialogScrollingAndDraw(t *testing.T) {

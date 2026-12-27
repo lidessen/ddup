@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -130,6 +131,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case confirmRequestMsg:
 		m.dialog = &confirmDialog{
 			title:        msg.title,
+			summary:      msg.summary,
+			warning:      msg.warning,
 			lines:        msg.lines,
 			confirmLabel: msg.confirmLabel,
 			danger:       msg.danger,
@@ -309,14 +312,16 @@ func (m *Model) releaseAwake() error {
 }
 
 // Shutdown waits for in-flight executions to finish their audit write and
-// lock cleanup, then releases Keep Awake. It is idempotent; Run defers it so
-// it executes on normal quit, Ctrl+C, and program errors alike.
+// lock cleanup, then releases Keep Awake. Any audit, lock release, or other
+// execution failure recorded during shutdown is joined with any Keep Awake
+// error so a failed write never returns nil. It is idempotent; Run defers it
+// so it executes on normal quit, Ctrl+C, and program errors alike.
 func (m *Model) Shutdown() error {
 	m.quitting = true
 	m.overviewTickScheduled = false
 	m.overviewTickGen++
-	m.exec.shutdown()
-	return m.releaseAwake()
+	execErr := m.exec.shutdown()
+	return errors.Join(execErr, m.releaseAwake())
 }
 
 // View implements tea.Model. It redraws the single uv.ScreenBuffer and hands

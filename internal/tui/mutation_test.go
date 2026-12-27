@@ -516,9 +516,10 @@ func TestCleanupConfirmRejectedUntilVisibleAfterResize(t *testing.T) {
 		t.Fatalf("dialog = %T, want *confirmDialog", m.dialog)
 	}
 
-	// Shrinking the terminal hides the plan/destructive warning: Enter and y
-	// must be refused and the dialog must explain that a resize is needed.
-	for _, size := range []tea.WindowSizeMsg{{Width: 34, Height: 24}, {Width: 120, Height: 8}} {
+	// Shrinking the terminal below the pinned summary/destructive warning and
+	// controls: Enter and y must be refused and the dialog must explain that a
+	// resize is needed.
+	for _, size := range []tea.WindowSizeMsg{{Width: 34, Height: 24}, {Width: 120, Height: 7}} {
 		send(m, size)
 		view := plainView(m)
 		if !strings.Contains(view, "Resize needed") && !strings.Contains(view, "too small") {

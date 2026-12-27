@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -63,6 +65,19 @@ func TestJSONArgHelpersFallbackToOSArgs(t *testing.T) {
 		{[]string{"--json=false"}, false},
 		{[]string{"scan", "--json", "--json=false"}, false},
 		{[]string{"scan", "--", "--json"}, false},
+		{[]string{"scan", "--bogus", "--json=1"}, true},
+		{[]string{"tui", "--bogus", "--json=TRUE"}, true},
+		{[]string{"scan", "--json=0"}, false},
+		{[]string{"scan", "--json=F"}, false},
+		{[]string{"scan", "--json=t"}, true},
+		{[]string{"scan", "--json=T"}, true},
+		{[]string{"scan", "--json=True"}, true},
+		{[]string{"scan", "--json=False"}, false},
+		{[]string{"--json=0", "--json=1"}, true},
+		{[]string{"--json=1", "--json=false"}, false},
+		{[]string{"scan", "--json=notabool"}, false},
+		{[]string{"scan", "--json=1", "--json=notabool"}, true},
+		{[]string{"scan", "--json=1", "--", "--json=0"}, true},
 	} {
 		if got := argsRequestJSON(tc.args); got != tc.want {
 			t.Errorf("argsRequestJSON(%v) = %v, want %v", tc.args, got, tc.want)
@@ -256,6 +271,135 @@ func TestWriteConfigTargetAtomicFailurePreservesExisting(t *testing.T) {
 	}
 	if _, err := writeConfigTarget(fresh, replacement, false); !errors.Is(err, os.ErrExist) {
 		t.Fatalf("expected os.ErrExist, got %v", err)
+	}
+	assertNoConfigTempFiles(t, dir)
+}
+
+func TestJSONBooleanFlagFormsMatchPflag(t *testing.T) {
+	env := newTestEnv(t)
+
+	// pflag parses boolean values with strconv.ParseBool, so 1/t/T/TRUE must
+	// enable the JSON error envelope just like --json=true.
+	for _, args := range [][]string{
+		{"scan", "--bogus", "--json=1"},
+		{"tui", "--bogus", "--json=TRUE"},
+		{"scan", "--bogus", "--json=t"},
+	} {
+		res := runCLI(t, env.opts(args...))
+		if res.err == nil {
+			t.Fatalf("expected an error for %v", args)
+		}
+		envelope := parseJSON[map[string]string](t, res.stdout)
+		if strings.TrimSpace(envelope["error"]) == "" {
+			t.Fatalf("args %v: expected non-empty JSON error envelope, got %v", args, envelope)
+		}
+	}
+
+	// --json=false disables JSON exactly like pflag, keeping flag errors human.
+	res := runCLI(t, env.opts("scan", "--bogus", "--json=false"))
+	if res.err == nil {
+		t.Fatal("expected an error for --json=false")
+	}
+	if strings.TrimSpace(res.stdout) != "" {
+		t.Fatalf("--json=false emitted stdout: %q", res.stdout)
+	}
+	if !strings.Contains(res.stderr, "Error:") || !strings.Contains(res.stderr, "unknown flag") {
+		t.Fatalf("--json=false stderr = %q", res.stderr)
+	}
+
+	// The last --json occurrence before "--" wins, matching pflag.
+	res = runCLI(t, env.opts("--json=0", "--json=1"))
+	if res.err != nil {
+		t.Fatalf("--json=0 --json=1: %v", res.err)
+	}
+	if out := parseJSON[rootSummaryOutput](t, res.stdout); out.Name != "ddup" {
+		t.Fatalf("--json=0 --json=1 summary = %+v", out)
+	}
+	res = runCLI(t, env.opts("--json=1", "--json=false"))
+	if res.err != nil {
+		t.Fatalf("--json=1 --json=false: %v", res.err)
+	}
+	if strings.Contains(res.stdout, `"name"`) || !strings.Contains(res.stdout, "commands:") {
+		t.Fatalf("--json=1 --json=false output = %q", res.stdout)
+	}
+}
+
+func TestWriteConfigTargetRejectsDanglingSymlinkWithoutForce(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "config.yaml")
+	missing := filepath.Join(dir, "missing.yaml")
+	if err := os.Symlink(missing, target); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	data := []byte("version: 1\n# new config\n")
+	if _, err := writeConfigTarget(target, data, false); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("dangling symlink write error = %v, want os.ErrExist", err)
+	}
+	link, err := os.Readlink(target)
+	if err != nil {
+		t.Fatalf("dangling symlink was replaced or removed: %v", err)
+	}
+	if link != missing {
+		t.Fatalf("symlink target = %q, want %q", link, missing)
+	}
+	if _, err := os.Lstat(missing); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dangling symlink target was created: %v", err)
+	}
+	assertNoConfigTempFiles(t, dir)
+}
+
+func TestWriteConfigTargetConcurrentNoForceAllowsSingleWinner(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "config.yaml")
+	const writers = 16
+	type result struct {
+		data []byte
+		err  error
+	}
+	start := make(chan struct{})
+	results := make(chan result, writers)
+	var wg sync.WaitGroup
+	for i := 0; i < writers; i++ {
+		data := []byte(fmt.Sprintf("version: 1\n# writer %02d\n", i))
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := writeConfigTarget(target, data, false)
+			results <- result{data: data, err: err}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+
+	var winner []byte
+	exists := 0
+	for r := range results {
+		switch {
+		case r.err == nil:
+			if winner != nil {
+				t.Fatalf("more than one writer succeeded: %q and %q", winner, r.data)
+			}
+			winner = r.data
+		case errors.Is(r.err, os.ErrExist):
+			exists++
+		default:
+			t.Fatalf("unexpected writer error: %v", r.err)
+		}
+	}
+	if winner == nil {
+		t.Fatal("no writer succeeded")
+	}
+	if exists != writers-1 {
+		t.Fatalf("EEXIST writers = %d, want %d", exists, writers-1)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read winner: %v", err)
+	}
+	if string(got) != string(winner) {
+		t.Fatalf("final content = %q, want winner %q", got, winner)
 	}
 	assertNoConfigTempFiles(t, dir)
 }

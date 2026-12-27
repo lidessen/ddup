@@ -199,11 +199,14 @@ var (
 
 // writeConfigTarget writes a config file atomically: data is written, synced,
 // and closed in a temporary file in the destination directory and then
-// renamed into place. An existing config is never truncated or removed if any
-// step fails. It refuses to overwrite unless force is set and reports whether
-// an existing file was replaced.
+// published into place. With force the temp file atomically replaces the
+// destination via rename; without force it is published with a hard link
+// (os.Link), which fails with EEXIST rather than overwriting a file that
+// appeared concurrently (including a dangling symlink). An existing config is
+// never truncated or removed if any step fails. It refuses to overwrite unless
+// force is set and reports whether an existing file was replaced.
 func writeConfigTarget(path string, data []byte, force bool) (overwritten bool, err error) {
-	info, statErr := os.Stat(path)
+	info, statErr := os.Lstat(path)
 	exists := false
 	switch {
 	case statErr == nil:
@@ -248,18 +251,27 @@ func writeConfigTarget(path string, data []byte, force bool) (overwritten bool, 
 	if err := os.Chmod(tmp, 0o600); err != nil {
 		return false, fmt.Errorf("cli: chmod config %q: %w", path, err)
 	}
-	if !exists && !force {
-		if _, statErr := os.Stat(path); statErr == nil {
-			return false, fmt.Errorf("%w: refusing to overwrite %q (pass --force to replace it)", os.ErrExist, path)
-		} else if !errors.Is(statErr, os.ErrNotExist) {
-			return false, statErr
+	if force {
+		if err := renameConfigFile(tmp, path); err != nil {
+			return false, fmt.Errorf("cli: replace config %q: %w", path, err)
 		}
+		removeTmp = false
+		return exists, nil
 	}
-	if err := renameConfigFile(tmp, path); err != nil {
-		return false, fmt.Errorf("cli: replace config %q: %w", path, err)
+	// Atomic no-replace publication: os.Link fails with EEXIST if path appeared
+	// after the Lstat check above, so concurrent writers cannot overwrite one
+	// another and a dangling symlink is never replaced.
+	if err := os.Link(tmp, path); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return false, fmt.Errorf("%w: refusing to overwrite %q (pass --force to replace it)", os.ErrExist, path)
+		}
+		return false, fmt.Errorf("cli: publish config %q: %w", path, err)
+	}
+	if err := os.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("cli: remove temp config %q: %w", tmp, err)
 	}
 	removeTmp = false
-	return exists, nil
+	return false, nil
 }
 
 func initConfigYAML() string {

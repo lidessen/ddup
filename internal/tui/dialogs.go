@@ -21,17 +21,23 @@ type dialog interface {
 }
 
 // confirmDialog asks the user to confirm a mutating action. The action command
-// is returned only when the user confirms; canceling discards it. Confirmation
-// is refused unless the complete plan body (including any destructive warning)
-// fits visibly on screen.
+// is returned only when the user confirms; canceling discards it. The pinned
+// summary (plus any destructive warning) and the confirm label always stay
+// visible above a scrollable entry/target body, so confirmation is refused
+// only when the terminal cannot show that pinned header and its controls.
 type confirmDialog struct {
 	title        string
+	summary      []string
+	warning      []string
 	lines        []string
 	confirmLabel string
 	danger       bool
 	action       tea.Cmd
 	bounds       uv.Rectangle
 	notice       string
+
+	scroll  int
+	visible int
 }
 
 const (
@@ -43,6 +49,9 @@ type confirmLayout struct {
 	width      int
 	height     int
 	innerWidth int
+	bodyRows   int
+	pinnedRows int
+	scrollable bool
 	needW      int
 	needH      int
 	fits       bool
@@ -51,7 +60,7 @@ type confirmLayout struct {
 var _ dialog = (*confirmDialog)(nil)
 
 func (d *confirmDialog) Hints() string {
-	return "y/enter confirm · n/esc cancel"
+	return "↑↓ scroll · y/enter confirm · n/esc cancel"
 }
 
 func (d *confirmDialog) label() string {
@@ -61,32 +70,170 @@ func (d *confirmDialog) label() string {
 	return "y/enter confirm · n/esc cancel"
 }
 
-// layout computes the box geometry needed to show every plan line and the
-// confirm label without truncation. fits is true only when the whole dialog
-// fits inside bounds, so Enter/y can never authorize a partially hidden plan.
-func (d *confirmDialog) layout(bounds uv.Rectangle) confirmLayout {
-	maxW := ansi.StringWidth(d.label())
-	for _, line := range d.lines {
-		if w := ansi.StringWidth(line); w > maxW {
-			maxW = w
+func (d *confirmDialog) pinnedLines() []string {
+	lines := make([]string, 0, len(d.summary)+len(d.warning))
+	lines = append(lines, d.summary...)
+	lines = append(lines, d.warning...)
+	return lines
+}
+
+// wrapLine word-wraps a plain modal line into display rows no wider than
+// width, hard-splitting tokens that are themselves wider than a row.
+func wrapLine(line string, width int) []string {
+	if width <= 0 || ansi.StringWidth(line) <= width {
+		return []string{line}
+	}
+	words := strings.Fields(line)
+	if len(words) == 0 {
+		return []string{""}
+	}
+	var rows []string
+	cur := ""
+	curW := 0
+	flush := func() {
+		if cur != "" {
+			rows = append(rows, cur)
+			cur = ""
+			curW = 0
 		}
 	}
-	needW := maxW + 4
-	if needW < confirmMinWidth {
-		needW = confirmMinWidth
+	for _, word := range words {
+		if cur != "" {
+			ww := ansi.StringWidth(word)
+			if curW+1+ww <= width {
+				cur += " " + word
+				curW += 1 + ww
+				continue
+			}
+			flush()
+		}
+		for ansi.StringWidth(word) > width {
+			part, rest := splitByWidth(word, width)
+			if part == "" {
+				break
+			}
+			rows = append(rows, part)
+			word = rest
+		}
+		cur = word
+		curW = ansi.StringWidth(word)
 	}
-	needH := len(d.lines) + 4 // body + blank + label + border rows
-	if needH < confirmMinHeight {
-		needH = confirmMinHeight
+	flush()
+	if len(rows) == 0 {
+		rows = []string{""}
 	}
-	layout := confirmLayout{needW: needW, needH: needH}
-	if bounds.Dx() < confirmMinWidth || bounds.Dy() < needH || bounds.Dx() < needW {
+	return rows
+}
+
+func splitByWidth(s string, width int) (prefix, rest string) {
+	if width <= 0 {
+		return "", s
+	}
+	var b strings.Builder
+	w := 0
+	for i, r := range s {
+		rw := ansi.StringWidth(string(r))
+		if w+rw > width {
+			return b.String(), s[i:]
+		}
+		b.WriteRune(r)
+		w += rw
+	}
+	return b.String(), ""
+}
+
+func wrapLines(lines []string, width int) []string {
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		out = append(out, wrapLine(line, width)...)
+	}
+	return out
+}
+
+// confirmNeedHeight returns the smallest modal height that renders the pinned
+// summary/warning, the confirm controls, and (when present) at least one body
+// row with a scroll indicator if the body is clipped.
+func confirmNeedHeight(pinnedRows, bodyRows int) int {
+	h := 2 + pinnedRows + 1 // border + pinned rows + confirm label
+	switch {
+	case bodyRows == 1:
+		h++ // one body row fits without a scroll indicator
+	case bodyRows > 1:
+		h += 2 // one body row plus the scroll indicator row
+	}
+	if h < confirmMinHeight {
+		h = confirmMinHeight
+	}
+	return h
+}
+
+// layout computes the modal geometry. The pinned summary/warning wraps to the
+// modal width, while the body scrolls inside whatever height remains. fits is
+// true only when the pinned summary, destructive warning, confirm controls,
+// and (when the plan has details) at least one body row fit inside bounds.
+func (d *confirmDialog) layout(bounds uv.Rectangle) confirmLayout {
+	labelW := ansi.StringWidth(d.label())
+	minW := confirmMinWidth
+	if labelW+4 > minW {
+		minW = labelW + 4
+	}
+	pinnedRaw := d.pinnedLines()
+	widest := 0
+	for _, line := range pinnedRaw {
+		if w := ansi.StringWidth(line); w > widest {
+			widest = w
+		}
+	}
+	preferredW := minW
+	if widest+4 > preferredW {
+		preferredW = widest + 4
+	}
+
+	modalW := preferredW
+	if modalW > bounds.Dx() {
+		modalW = bounds.Dx()
+	}
+	if modalW < minW {
+		modalW = minW
+	}
+	innerW := modalW - 2
+	if innerW < 1 {
+		innerW = 1
+	}
+	pinnedRows := len(wrapLines(pinnedRaw, innerW))
+	bodyRows := len(d.lines)
+
+	needH := confirmNeedHeight(pinnedRows, bodyRows)
+	layout := confirmLayout{
+		width:      modalW,
+		innerWidth: innerW,
+		pinnedRows: pinnedRows,
+		needW:      minW,
+		needH:      needH,
+	}
+	if bounds.Dx() < minW || bounds.Dy() < needH {
 		return layout
 	}
-	layout.width = needW
-	layout.height = needH
-	layout.innerWidth = needW - 2
-	layout.fits = true
+
+	if bodyRows == 0 {
+		layout.height = 2 + pinnedRows + 1
+		if layout.height < confirmMinHeight {
+			layout.height = confirmMinHeight
+		}
+		layout.fits = true
+		return layout
+	}
+	fullH := 2 + pinnedRows + bodyRows + 1
+	if bounds.Dy() >= fullH {
+		layout.height = fullH
+		layout.bodyRows = bodyRows
+		layout.fits = true
+		return layout
+	}
+	layout.scrollable = true
+	layout.height = bounds.Dy()
+	layout.bodyRows = bounds.Dy() - 2 - pinnedRows - 1 - 1
+	layout.fits = layout.bodyRows >= 1
 	return layout
 }
 
@@ -96,6 +243,36 @@ func (d *confirmDialog) layoutNotice(layout confirmLayout) string {
 
 func (d *confirmDialog) canConfirm() bool {
 	return d.layout(d.bounds).fits
+}
+
+func (d *confirmDialog) page() int {
+	if d.visible > 1 {
+		return d.visible
+	}
+	if l := d.layout(d.bounds); l.bodyRows > 1 {
+		return l.bodyRows
+	}
+	return 10
+}
+
+func (d *confirmDialog) clampScroll() {
+	if d.scroll < 0 {
+		d.scroll = 0
+	}
+	visible := d.visible
+	if visible < 1 {
+		visible = d.layout(d.bounds).bodyRows
+	}
+	if visible < 1 {
+		visible = 1
+	}
+	maxScroll := len(d.lines) - visible
+	if maxScroll < 0 {
+		maxScroll = 0
+	}
+	if d.scroll > maxScroll {
+		d.scroll = maxScroll
+	}
 }
 
 func (d *confirmDialog) Update(msg tea.Msg) (bool, tea.Cmd) {
@@ -114,7 +291,20 @@ func (d *confirmDialog) Update(msg tea.Msg) (bool, tea.Cmd) {
 		return true, d.action
 	case "n", "N", "esc", "q":
 		return true, nil
+	case "up", "k":
+		d.scroll--
+	case "down", "j":
+		d.scroll++
+	case "pgup", "ctrl+u":
+		d.scroll -= d.page()
+	case "pgdown", "ctrl+d", "space":
+		d.scroll += d.page()
+	case "home", "g":
+		d.scroll = 0
+	case "end", "G":
+		d.scroll = len(d.lines)
 	}
+	d.clampScroll()
 	return false, nil
 }
 
@@ -125,6 +315,7 @@ func (d *confirmDialog) Draw(scr uv.ScreenBuffer, bounds uv.Rectangle) {
 	}
 	layout := d.layout(bounds)
 	if !layout.fits {
+		d.visible = 0
 		msg := d.layoutNotice(layout)
 		boxW := ansi.StringWidth(msg) + 4
 		if boxW < 20 {
@@ -142,6 +333,8 @@ func (d *confirmDialog) Draw(scr uv.ScreenBuffer, bounds uv.Rectangle) {
 			styles.modalDanger, styles.danger, styles.danger)
 		return
 	}
+	d.visible = layout.bodyRows
+	d.clampScroll()
 
 	border := styles.modalBorder
 	titleStyle := styles.title
@@ -152,19 +345,35 @@ func (d *confirmDialog) Draw(scr uv.ScreenBuffer, bounds uv.Rectangle) {
 		confirmStyle = styles.danger
 	}
 
-	lines := make([]textLine, 0, len(d.lines)+2)
-	for _, l := range d.lines {
-		style := styles.body
-		if strings.HasPrefix(l, "!! DESTRUCTIVE") {
-			style = styles.danger
-		}
-		lines = append(lines, textLine{text: l, style: style})
+	innerW := layout.innerWidth
+	rows := make([]textLine, 0, layout.height-2)
+	for _, l := range wrapLines(d.summary, innerW) {
+		rows = append(rows, textLine{text: l, style: styles.body})
 	}
-	lines = append(lines, textLine{text: "", style: styles.body})
-	lines = append(lines, textLine{text: d.label(), style: confirmStyle})
+	for _, l := range wrapLines(d.warning, innerW) {
+		rows = append(rows, textLine{text: l, style: styles.danger})
+	}
+	if len(d.lines) > 0 {
+		start := d.scroll
+		if start > len(d.lines) {
+			start = len(d.lines)
+		}
+		end := start + layout.bodyRows
+		if end > len(d.lines) {
+			end = len(d.lines)
+		}
+		for _, l := range d.lines[start:end] {
+			rows = append(rows, textLine{text: l, style: styles.body})
+		}
+		if layout.scrollable {
+			indicator := fmt.Sprintf("lines %d-%d of %d · ↑↓ scroll", start+1, end, len(d.lines))
+			rows = append(rows, textLine{text: indicator, style: styles.muted})
+		}
+	}
+	rows = append(rows, textLine{text: d.label(), style: confirmStyle})
 
 	outer := centerRect(bounds, layout.width, layout.height)
-	drawBox(scr, outer, d.title, lines, border, titleStyle, styles.body)
+	drawBox(scr, outer, d.title, rows, border, titleStyle, styles.body)
 }
 
 // detailDialog shows a scrollable read-only detail view.

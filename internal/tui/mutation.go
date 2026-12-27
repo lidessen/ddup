@@ -475,10 +475,13 @@ func (t *mutationTab) Update(msg tea.Msg) tea.Cmd {
 		}
 		plan := msg.plan
 		kind := t.kind
+		content := buildConfirmContent(plan, t.trashFirst())
 		action := func() tea.Msg { return executeRequestMsg{kind: kind, plan: plan} }
 		return requestConfirm(confirmRequestMsg{
 			title:        "Execute " + strings.ToLower(kindTitle(t.kind)) + " plan?",
-			lines:        formatConfirmLines(plan, t.trashFirst()),
+			summary:      content.summary,
+			warning:      content.warning,
+			lines:        content.body,
 			confirmLabel: "y/enter execute · n/esc cancel",
 			danger:       planHasDestructive(plan),
 			action:       action,
@@ -551,27 +554,38 @@ func planDeletionMode(plan *engine.Plan, trashFirst bool) safety.DeletionMode {
 	return safety.ResolveDeletionMode(trashFirst)
 }
 
-// formatConfirmLines renders the confirmation modal body: summary, deletion
-// mode, an explicit destructive warning when needed, and every selected entry
-// with its risk badge, size, and selected items.
-func formatConfirmLines(plan *engine.Plan, trashFirst bool) []string {
+// confirmContent splits a confirmation modal into the pinned header (plan
+// summary, deletion mode, destructive warning) and the scrollable entry/target
+// detail body.
+type confirmContent struct {
+	summary []string
+	warning []string
+	body    []string
+}
+
+// buildConfirmContent renders the confirmation modal content: the pinned
+// summary and deletion mode, an explicit destructive warning when needed, and
+// every selected entry with its risk badge, size, and selected items.
+func buildConfirmContent(plan *engine.Plan, trashFirst bool) confirmContent {
 	if plan == nil {
-		return []string{"(no plan)"}
+		return confirmContent{body: []string{"(no plan)"}}
 	}
-	lines := []string{
-		fmt.Sprintf("Dry run: no · %s executable · %s selected · estimated %s reclaimable",
-			plural(plan.Summary.ExecutableEntries, "entry", "entries"),
-			plural(plan.Summary.ExecutableItems, "item", "items"),
-			formatBytes(plan.Summary.EstimatedBytes)),
+	content := confirmContent{
+		summary: []string{
+			fmt.Sprintf("Dry run: no · %s executable · %s selected · estimated %s reclaimable",
+				plural(plan.Summary.ExecutableEntries, "entry", "entries"),
+				plural(plan.Summary.ExecutableItems, "item", "items"),
+				formatBytes(plan.Summary.EstimatedBytes)),
+		},
 	}
 	mode := planDeletionMode(plan, trashFirst)
 	if mode == safety.DeletionPermanent {
-		lines = append(lines, "Deletion mode: Permanent (permanent) — irreversible removal")
+		content.summary = append(content.summary, "Deletion mode: Permanent (permanent) — irreversible removal")
 	} else {
-		lines = append(lines, "Deletion mode: Trash-first (trash) — deletions move to Trash")
+		content.summary = append(content.summary, "Deletion mode: Trash-first (trash) — deletions move to Trash")
 	}
 	if destructive := destructiveEntries(plan); len(destructive) > 0 {
-		lines = append(lines, fmt.Sprintf("!! DESTRUCTIVE WARNING: %s included — data may be permanently lost !!",
+		content.warning = append(content.warning, fmt.Sprintf("!! DESTRUCTIVE WARNING: %s included — data may be permanently lost !!",
 			plural(len(destructive), "destructive entry", "destructive entries")))
 	}
 	for _, pe := range plan.Entries {
@@ -592,7 +606,7 @@ func formatConfirmLines(plan *engine.Plan, trashFirst bool) []string {
 		if !pe.Allowed {
 			line += " · blocked: " + pe.BlockedReason
 		}
-		lines = append(lines, line)
+		content.body = append(content.body, line)
 		for _, pi := range pe.Items {
 			if !pi.Selected {
 				continue
@@ -615,12 +629,23 @@ func formatConfirmLines(plan *engine.Plan, trashFirst bool) []string {
 			if pi.Blocked {
 				itemLine += " [blocked: " + nonEmpty(pi.BlockReason, "blocked") + "]"
 			}
-			lines = append(lines, itemLine)
+			content.body = append(content.body, itemLine)
 		}
 	}
 	if len(plan.Entries) == 0 {
-		lines = append(lines, "  (no entries in plan)")
+		content.body = append(content.body, "  (no entries in plan)")
 	}
+	return content
+}
+
+// formatConfirmLines flattens the pinned header and scrollable body into the
+// full confirmation text in display order.
+func formatConfirmLines(plan *engine.Plan, trashFirst bool) []string {
+	content := buildConfirmContent(plan, trashFirst)
+	lines := make([]string, 0, len(content.summary)+len(content.warning)+len(content.body))
+	lines = append(lines, content.summary...)
+	lines = append(lines, content.warning...)
+	lines = append(lines, content.body...)
 	return lines
 }
 
@@ -921,6 +946,10 @@ func (t *mutationTab) startExecute(plan *engine.Plan) tea.Cmd {
 				send(progressMsg{kind: kind, event: ev})
 			},
 		})
+		// Persist non-cancellation failures (for example an audit write or
+		// flock release error) before done() unblocks Shutdown, in addition to
+		// delivering the result to the UI.
+		t.exec.recordError(executionShutdownError(err))
 		send(executeDoneMsg{kind: kind, report: report, err: err})
 	}()
 	return waitMsg(ch)

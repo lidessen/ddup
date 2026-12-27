@@ -7,6 +7,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 
 	"charm.land/fang/v2"
@@ -81,17 +83,24 @@ func resolveArgs(args []string) []string {
 	return os.Args[1:]
 }
 
+// argsRequestJSON mirrors pflag's boolean parsing for the persistent --json
+// flag before Cobra binds it: a bare --json means true, a value after "=" is
+// parsed with strconv.ParseBool (pflag's exact parser), and the last
+// occurrence before "--" wins.
 func argsRequestJSON(args []string) bool {
 	enabled := false
 	for _, arg := range args {
 		if arg == "--" {
 			break
 		}
-		switch arg {
-		case "--json", "--json=true":
+		if arg == "--json" {
 			enabled = true
-		case "--json=false":
-			enabled = false
+			continue
+		}
+		if val, ok := strings.CutPrefix(arg, "--json="); ok {
+			if parsed, err := strconv.ParseBool(val); err == nil {
+				enabled = parsed
+			}
 		}
 	}
 	return enabled

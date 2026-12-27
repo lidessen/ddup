@@ -105,6 +105,7 @@ type executionScope struct {
 	mu      sync.Mutex
 	wg      sync.WaitGroup
 	closing bool
+	err     error
 }
 
 func newExecutionScope(parent context.Context) *executionScope {
@@ -141,17 +142,69 @@ func (s *executionScope) cancelNow() {
 	s.cancel()
 }
 
-// shutdown cancels in-flight executions and waits for them to finish their
-// audit write and lock cleanup.
-func (s *executionScope) shutdown() {
-	if s == nil {
+// recordError persists a non-cancellation execution failure (for example an
+// audit write or flock release error) before the execution goroutine signals
+// completion, so shutdown can surface it after waiting.
+func (s *executionScope) recordError(err error) {
+	if s == nil || err == nil {
 		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.err = errors.Join(s.err, err)
+}
+
+// shutdown cancels in-flight executions and waits for them to finish their
+// audit write and lock cleanup. Any non-cancellation execution failure
+// recorded while waiting is returned alongside the scope's lifecycle.
+func (s *executionScope) shutdown() error {
+	if s == nil {
+		return nil
 	}
 	s.mu.Lock()
 	s.closing = true
 	s.mu.Unlock()
 	s.cancel()
 	s.wg.Wait()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.err
+}
+
+// executionShutdownError filters out the benign context cancellation the
+// engine returns when shutdown interrupts an execution that still audited its
+// partial results and released its lock cleanly. Any audit, lock release, or
+// other failure joined with (or independent of) that cancellation survives so
+// quitting never hides a persistence failure.
+func executionShutdownError(err error) error {
+	if err == nil || !hasNonCancellationError(err) {
+		return nil
+	}
+	return err
+}
+
+func hasNonCancellationError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if err == context.Canceled || err == context.DeadlineExceeded {
+		return false
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, inner := range joined.Unwrap() {
+			if hasNonCancellationError(inner) {
+				return true
+			}
+		}
+		return false
+	}
+	if inner := errors.Unwrap(err); inner != nil {
+		return hasNonCancellationError(inner)
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	return true
 }
 
 // Run launches the interactive TUI until the user quits or ctx is canceled.

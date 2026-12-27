@@ -23,9 +23,12 @@ type detailRequestMsg struct {
 }
 
 // confirmRequestMsg asks the root model to open a modal confirmation dialog.
-// The action command runs only after the user confirms.
+// summary and warning are pinned above the scrollable detail lines. The action
+// command runs only after the user confirms.
 type confirmRequestMsg struct {
 	title        string
+	summary      []string
+	warning      []string
 	lines        []string
 	confirmLabel string
 	danger       bool
