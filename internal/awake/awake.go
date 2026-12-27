@@ -165,6 +165,15 @@ type session struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	ended     chan struct{}
+
+	// expirySuppressed is set once a non-expiry teardown (explicit Stop,
+	// Toggle-off, Start replacement, or context cancellation) initiates
+	// teardown. It prevents a queued timer callback from later declaring a
+	// natural expiry for the same session.
+	expirySuppressed bool
+	// stopFailed records that an earlier stop attempt failed while the
+	// assertion was tracked, so a later retire preserves that diagnostic.
+	stopFailed bool
 }
 
 // Start launches a keep-awake assertion. If an assertion is already active it
@@ -308,19 +317,28 @@ func (m *Manager) stopCurrentLocked() error {
 	if sess == nil {
 		return nil
 	}
-	return m.attemptStopLocked(sess, "assertion teardown failed")
+	return m.attemptStopLocked(sess, "assertion teardown failed", true)
 }
 
-// attemptStopLocked tries to stop sess and requires lifeMu to be held. On
-// success it retires the session and clears the diagnostic. If the backend
-// reports an error and the assertion has not exited, the session remains
-// current with an explicit degraded diagnostic, its expiry timer is stopped,
-// and its Done watcher stays alive to clean up when the assertion exits.
-func (m *Manager) attemptStopLocked(sess *session, failContext string) error {
+// attemptStopLocked tries to stop sess and requires lifeMu to be held.
+// suppressExpiry marks the session so a queued expiry callback cannot later
+// fire OnExpire after this non-expiry teardown.
+//
+// If the backend reports an error and the assertion has not exited, the
+// session remains current with an explicit degraded diagnostic, its expiry
+// timer is stopped, and its Done watcher stays alive to clean up when the
+// assertion exits. If the assertion has exited despite the error, the session
+// is retired (Active=false) but the failure diagnostic is recorded or an
+// earlier failure diagnostic is preserved. A clean teardown clears the
+// diagnostic unless an earlier stop failure was recorded for this session.
+func (m *Manager) attemptStopLocked(sess *session, failContext string, suppressExpiry bool) error {
 	m.mu.Lock()
 	if m.sess != sess {
 		m.mu.Unlock()
 		return nil
+	}
+	if suppressExpiry {
+		sess.expirySuppressed = true
 	}
 	if sess.timer != nil {
 		sess.timer.Stop()
@@ -336,12 +354,23 @@ func (m *Manager) attemptStopLocked(sess *session, failContext string) error {
 		m.mu.Unlock()
 		return nil
 	}
-	if err != nil && !exited {
-		m.diagnostic = fmt.Sprintf("awake: %s: %v; assertion is still active", failContext, err)
+	if err != nil {
+		sess.stopFailed = true
+		if !exited {
+			m.diagnostic = fmt.Sprintf("awake: %s: %v; assertion is still active", failContext, err)
+			m.mu.Unlock()
+			return err
+		}
+		if m.diagnostic == "" {
+			m.diagnostic = fmt.Sprintf("awake: %s: %v; assertion already exited", failContext, err)
+		}
+		m.removeSessionLocked(sess)
 		m.mu.Unlock()
 		return err
 	}
-	m.diagnostic = ""
+	if !sess.stopFailed {
+		m.diagnostic = ""
+	}
 	m.removeSessionLocked(sess)
 	m.mu.Unlock()
 	return nil
@@ -436,6 +465,10 @@ func (m *Manager) expireLocked(sess *session) (func(Status), Status) {
 		m.mu.Unlock()
 		return nil, Status{}
 	}
+	if sess.expirySuppressed || sess.timer == nil {
+		m.mu.Unlock()
+		return nil, Status{}
+	}
 	m.mu.Unlock()
 
 	// Non-blocking check: the backend assertion already exited.
@@ -448,12 +481,12 @@ func (m *Manager) expireLocked(sess *session) (func(Status), Status) {
 
 	// Non-blocking check: the lifetime context was already canceled.
 	if sess.ctx.Err() != nil {
-		_ = m.attemptStopLocked(sess, "assertion cleanup after context cancellation failed")
+		_ = m.attemptStopLocked(sess, "assertion cleanup after context cancellation failed", true)
 		return nil, Status{}
 	}
 
 	cb := sess.opts.OnExpire
-	if err := m.attemptStopLocked(sess, "assertion cleanup after natural expiry failed"); err != nil {
+	if err := m.attemptStopLocked(sess, "assertion cleanup after natural expiry failed", false); err != nil {
 		return nil, Status{}
 	}
 	return cb, m.Status()
@@ -475,7 +508,7 @@ func (m *Manager) interruptLocked(sess *session) {
 	if !current {
 		return
 	}
-	_ = m.attemptStopLocked(sess, "assertion cleanup after context cancellation failed")
+	_ = m.attemptStopLocked(sess, "assertion cleanup after context cancellation failed", true)
 }
 
 // watchContext binds a session's lifetime to its context.

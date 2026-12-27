@@ -87,12 +87,13 @@ func (b *fakeBackend) assertions() []*fakeAssertion {
 }
 
 type fakeAssertion struct {
-	mu        sync.Mutex
-	done      chan struct{}
-	err       error
-	exited    bool
-	stopCalls int
-	stopErr   error
+	mu           sync.Mutex
+	done         chan struct{}
+	err          error
+	exited       bool
+	stopCalls    int
+	stopErr      error
+	stopErrExits bool
 }
 
 func (a *fakeAssertion) Done() <-chan struct{} { return a.done }
@@ -108,7 +109,13 @@ func (a *fakeAssertion) Stop() error {
 	defer a.mu.Unlock()
 	a.stopCalls++
 	if a.stopErr != nil {
-		// A failing stop leaves the assertion alive (Done stays open).
+		if a.stopErrExits && !a.exited {
+			a.exited = true
+			a.err = a.stopErr
+			close(a.done)
+		}
+		// Unless stopErrExits is set, a failing stop leaves the assertion
+		// alive (Done stays open).
 		return a.stopErr
 	}
 	if !a.exited {
@@ -141,6 +148,15 @@ func (a *fakeAssertion) setStopErr(err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.stopErr = err
+}
+
+// setStopErrAndExit makes Stop return err while also closing Done, modeling
+// a process that disappears around a failing stop.
+func (a *fakeAssertion) setStopErrAndExit(err error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.stopErr = err
+	a.stopErrExits = true
 }
 
 // fakeClock implements clock with manually advanced time and timers.
@@ -954,6 +970,235 @@ func TestExpiryDoesNotFireOnExpireWhenBackendAlreadyExited(t *testing.T) {
 	if st := m.Status(); !strings.Contains(st.Diagnostic, "exited unexpectedly") {
 		t.Fatalf("Diagnostic lost after Done watcher ran: %+v", st)
 	}
+}
+
+func TestQueuedExpirySuppressedAfterFailedExplicitStop(t *testing.T) {
+	fb := newFakeBackend()
+	clk := newFakeClock(time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC))
+	m := New(WithBackend(fb), withClock(clk))
+
+	var fired atomic.Int32
+	if _, err := m.Start(context.Background(), Options{
+		Duration: 30 * time.Second,
+		OnExpire: func(Status) { fired.Add(1) },
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	_, a := fb.snapshot()
+	stopErr := errors.New("permission denied")
+	a.setStopErr(stopErr)
+
+	if err := m.Stop(); !errors.Is(err, stopErr) {
+		t.Fatalf("Stop err = %v, want %v", err, stopErr)
+	}
+	callsAfterStop := a.calls()
+
+	// A timer callback queued before the failed Stop must not re-enter
+	// teardown or fire OnExpire once the session has suppressed expiry.
+	m.lifeMu.Lock()
+	m.mu.Lock()
+	sess := m.sess
+	m.mu.Unlock()
+	cb, _ := m.expireLocked(sess)
+	m.lifeMu.Unlock()
+
+	if cb != nil {
+		t.Fatal("expireLocked returned OnExpire callback after failed explicit Stop")
+	}
+	if got := fired.Load(); got != 0 {
+		t.Fatalf("OnExpire fired %d times after failed explicit Stop", got)
+	}
+	if a.calls() != callsAfterStop {
+		t.Fatalf("queued expiry touched teardown: stop calls %d -> %d", callsAfterStop, a.calls())
+	}
+	st := m.Status()
+	if !st.Active || !strings.Contains(st.Diagnostic, "permission denied") {
+		t.Fatalf("status lost active/degraded state: %+v", st)
+	}
+}
+
+func TestQueuedExpirySuppressedAfterFailedContextCancel(t *testing.T) {
+	fb := newFakeBackend()
+	clk := newFakeClock(time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC))
+	m := New(WithBackend(fb), withClock(clk))
+
+	var fired atomic.Int32
+	ctx, cancel := context.WithCancel(context.Background())
+	if _, err := m.Start(ctx, Options{
+		Duration: 30 * time.Second,
+		OnExpire: func(Status) { fired.Add(1) },
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	_, a := fb.snapshot()
+	stopErr := errors.New("permission denied")
+	a.setStopErr(stopErr)
+
+	cancel()
+	waitFor(t, "failed cancellation teardown diagnostic", func() bool {
+		st := m.Status()
+		return st.Active && strings.Contains(st.Diagnostic, "context cancellation")
+	})
+	callsAfterCancel := a.calls()
+
+	// Simulate a timer callback queued around the cancellation teardown.
+	m.lifeMu.Lock()
+	m.mu.Lock()
+	sess := m.sess
+	m.mu.Unlock()
+	cb, _ := m.expireLocked(sess)
+	m.lifeMu.Unlock()
+
+	if cb != nil {
+		t.Fatal("expireLocked returned OnExpire callback after failed context cancellation")
+	}
+	if got := fired.Load(); got != 0 {
+		t.Fatalf("OnExpire fired %d times after failed context cancellation", got)
+	}
+	if a.calls() != callsAfterCancel {
+		t.Fatalf("queued expiry touched teardown: stop calls %d -> %d", callsAfterCancel, a.calls())
+	}
+	st := m.Status()
+	if !st.Active || !strings.Contains(st.Diagnostic, "context cancellation") {
+		t.Fatalf("status lost active/degraded state: %+v", st)
+	}
+}
+
+func TestStopErrorWithDoneClosedRetiresWithDiagnostic(t *testing.T) {
+	fb := newFakeBackend()
+	m := New(WithBackend(fb))
+
+	var fired atomic.Int32
+	if _, err := m.Start(context.Background(), Options{
+		Duration: 30 * time.Second,
+		OnExpire: func(Status) { fired.Add(1) },
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	_, a := fb.snapshot()
+	stopErr := errors.New("permission denied")
+	a.setStopErrAndExit(stopErr)
+
+	if err := m.Stop(); !errors.Is(err, stopErr) {
+		t.Fatalf("Stop err = %v, want %v", err, stopErr)
+	}
+	st := m.Status()
+	if st.Active {
+		t.Fatalf("process exited, Status must not stay active: %+v", st)
+	}
+	if !strings.Contains(st.Diagnostic, "permission denied") || !strings.Contains(st.Diagnostic, "teardown failed") {
+		t.Fatalf("Diagnostic = %q, want recorded stop error", st.Diagnostic)
+	}
+	if got := fired.Load(); got != 0 {
+		t.Fatalf("OnExpire fired %d times on explicit Stop", got)
+	}
+	// A fresh Start clears the previous diagnostic.
+	if _, err := m.Start(context.Background(), Options{}); err != nil {
+		t.Fatalf("Start after retire: %v", err)
+	}
+	if st := m.Status(); st.Diagnostic != "" {
+		t.Fatalf("Start did not clear diagnostic: %+v", st)
+	}
+	if err := m.Stop(); err != nil {
+		t.Fatalf("final Stop: %v", err)
+	}
+}
+
+func TestExpiryStopErrorWithDoneClosedDoesNotFireOnExpire(t *testing.T) {
+	fb := newFakeBackend()
+	clk := newFakeClock(time.Date(2027, 1, 3, 12, 0, 0, 0, time.UTC))
+	m := New(WithBackend(fb), withClock(clk))
+
+	var fired atomic.Int32
+	if _, err := m.Start(context.Background(), Options{
+		Duration: 30 * time.Second,
+		OnExpire: func(Status) { fired.Add(1) },
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	_, a := fb.snapshot()
+	stopErr := errors.New("permission denied")
+	a.setStopErrAndExit(stopErr)
+
+	clk.Advance(30 * time.Second)
+
+	if got := fired.Load(); got != 0 {
+		t.Fatalf("OnExpire fired %d times despite stop error", got)
+	}
+	st := m.Status()
+	if st.Active {
+		t.Fatalf("process exited, Status must be inactive: %+v", st)
+	}
+	if !strings.Contains(st.Diagnostic, "natural expiry") || !strings.Contains(st.Diagnostic, "permission denied") {
+		t.Fatalf("Diagnostic = %q, want expiry stop error diagnostic", st.Diagnostic)
+	}
+}
+
+func TestRetryWithDoneClosedPreservesPriorStopFailureDiagnostic(t *testing.T) {
+	t.Run("retry succeeds", func(t *testing.T) {
+		fb := newFakeBackend()
+		m := New(WithBackend(fb))
+		if _, err := m.Start(context.Background(), Options{}); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		_, a := fb.snapshot()
+		firstErr := errors.New("permission denied")
+		a.setStopErr(firstErr)
+		if err := m.Stop(); !errors.Is(err, firstErr) {
+			t.Fatalf("first Stop err = %v, want %v", err, firstErr)
+		}
+		if st := m.Status(); !st.Active || !strings.Contains(st.Diagnostic, "permission denied") {
+			t.Fatalf("status after failed Stop: %+v", st)
+		}
+
+		// Retry after Done closed, with Stop itself now returning nil.
+		m.lifeMu.Lock()
+		a.setStopErr(nil)
+		a.exit(nil)
+		err := m.stopCurrentLocked()
+		m.lifeMu.Unlock()
+		if err != nil {
+			t.Fatalf("retry Stop: %v", err)
+		}
+		st := m.Status()
+		if st.Active {
+			t.Fatalf("session not retired after Done closed: %+v", st)
+		}
+		if !strings.Contains(st.Diagnostic, "permission denied") || !strings.Contains(st.Diagnostic, "still active") {
+			t.Fatalf("prior failure diagnostic erased: %q", st.Diagnostic)
+		}
+	})
+
+	t.Run("retry errors", func(t *testing.T) {
+		fb := newFakeBackend()
+		m := New(WithBackend(fb))
+		if _, err := m.Start(context.Background(), Options{}); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		_, a := fb.snapshot()
+		firstErr := errors.New("permission denied")
+		secondErr := errors.New("kill failed again")
+		a.setStopErr(firstErr)
+		if err := m.Stop(); !errors.Is(err, firstErr) {
+			t.Fatalf("first Stop err = %v, want %v", err, firstErr)
+		}
+
+		// Retry where Stop still errors but Done closes during the attempt.
+		m.lifeMu.Lock()
+		a.setStopErrAndExit(secondErr)
+		err := m.stopCurrentLocked()
+		m.lifeMu.Unlock()
+		if !errors.Is(err, secondErr) {
+			t.Fatalf("retry Stop err = %v, want %v", err, secondErr)
+		}
+		st := m.Status()
+		if st.Active {
+			t.Fatalf("session not retired after Done closed: %+v", st)
+		}
+		if !strings.Contains(st.Diagnostic, "permission denied") || !strings.Contains(st.Diagnostic, "still active") {
+			t.Fatalf("prior failure diagnostic erased: %q", st.Diagnostic)
+		}
+	})
 }
 
 func TestStartFailureReturnsErrStartFailed(t *testing.T) {
