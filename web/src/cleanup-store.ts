@@ -8,7 +8,7 @@ import {
   errorMessage,
   planNeedsRiskConfirmation,
 } from "./format";
-import { beginOperation, endOperation } from "./operations-store";
+import { activeOperation, beginOperation, endOperation } from "./operations-store";
 import { ensureRegistryLoaded } from "./registry-store";
 import { refreshTelemetry } from "./telemetry-store";
 import type { ExecuteReportDTO, PlanDTO, ScanEntryDTO, ScanReportDTO } from "./types";
@@ -118,6 +118,38 @@ export async function scanCleanup(options: { bypassCache?: boolean } = {}): Prom
     endOperation("cleanup-scan");
     cleanupScanning.value = false;
   }
+}
+
+function cleanupOperationInProgress(): boolean {
+  if (cleanupScanning.value || cleanupPlanning.value || cleanupExecuting.value) return true;
+  switch (activeOperation.value) {
+    case "cleanup-scan":
+    case "cleanup-plan":
+    case "cleanup-execute":
+    case "scan-all":
+      return true;
+    default:
+      return false;
+  }
+}
+
+/** Adopts a Scan All report for cleanup review without running a new scan.
+ * Refuses to overwrite an in-progress cleanup or scan operation. */
+export function adoptCleanupScan(report: ScanReportDTO): boolean {
+  if (cleanupOperationInProgress()) return false;
+  const entries = cleanupEntriesOf(report);
+  cleanupScan.value = { ...report, entries };
+  cleanupScanError.value = "";
+  cleanupPlan.value = null;
+  cleanupPlanError.value = "";
+  cleanupRiskConfirmed.value = false;
+  cleanupReport.value = null;
+  cleanupExecuteError.value = "";
+  cleanupCategory.value = "all";
+  cleanupQuery.value = "";
+  cleanupExpandedIds.value = new Set();
+  cleanupSelectedIds.value = new Set(cleanupSelectableEntryIds(entries));
+  return true;
 }
 
 export async function planCleanup(): Promise<PlanDTO | null> {

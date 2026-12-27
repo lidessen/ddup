@@ -23,7 +23,7 @@ import {
   statusLabel,
   type ProcessSort,
 } from "../format";
-import { runScanAll, scanAllError, scanAllReport, scanAllRunning } from "../maintenance-store";
+import { reviewScanAllInCleanup, runScanAll, scanAllError, scanAllReport, scanAllRunning } from "../maintenance-store";
 import { progress } from "../operations-store";
 import { gpuHistory, monitorError, refreshTelemetry, snapshot } from "../telemetry-store";
 import type {
@@ -568,8 +568,16 @@ function MaintenanceCard({ snapshot: snap }: { snapshot: Snapshot }) {
         report ? (
           <p class="scan-result" role="status">
             Scanned {report.entries.length} {report.entries.length === 1 ? "entry" : "entries"} · {report.totalItems} items ·{" "}
-            <span class="mono">{formatBytes(report.totalBytes)}</span> reclaimable ·{" "}
-            <a href="#cleanup">Review in Cleanup</a>
+            <span class="mono">{formatBytes(report.totalBytes)}</span> found ·{" "}
+            <a
+              href="#cleanup"
+              onClick={(event?: Event) => {
+                event?.preventDefault?.();
+                reviewScanAllInCleanup();
+              }}
+            >
+              Review in Cleanup
+            </a>
           </p>
         ) : null,
       )}

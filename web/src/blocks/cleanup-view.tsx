@@ -256,7 +256,7 @@ function EntryList({ scan }: { scan: NonNullable<typeof cleanupScan.value> }) {
           {mapSignal(cleanupSelectedIds, ids => (
             <>
               {cleanupSelectableIds.value.filter(id => ids.has(id)).length} of {cleanupSelectableIds.value.length} selected ·{" "}
-              <span class="mono">{formatBytes(cleanupSelectionBytes(entries, ids))}</span> reclaimable
+              <span class="mono">{formatBytes(cleanupSelectionBytes(entries, ids))}</span> selected size
             </>
           ))}
         </div>
