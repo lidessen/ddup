@@ -822,7 +822,9 @@ func TestAppBundleCaskroomSymlinkToOutsideIsNotCask(t *testing.T) {
 		CheckBrewCask: true,
 	})
 	noDiag := func(Diagnostic) {}
-	token, err := set.appBundle.detectBrewCask(ctx, entry, link, "", []string{caskroom}, noDiag)
+	// Pass the real CFBundleIdentifier: both the direct path lookup and the
+	// bundle-ID fallback over the Caskroom must refuse the escaping symlink.
+	token, err := set.appBundle.detectBrewCask(ctx, entry, link, "com.example.real", []string{caskroom}, noDiag)
 	if err != nil {
 		t.Fatalf("detectBrewCask: %v", err)
 	}
@@ -831,14 +833,25 @@ func TestAppBundleCaskroomSymlinkToOutsideIsNotCask(t *testing.T) {
 	}
 
 	// Once the bundle really lives inside the declared Caskroom (no symlink)
-	// the same classification works.
+	// the same classification works, and the bundle-ID fallback finds it for
+	// a bundle discovered elsewhere on disk.
 	inside := writeTestBundle(t, filepath.Join(caskroom, "real", "2.0"), "Real.app",
 		infoPlistXML("com.example.real2", "Real", "Real", "2.0.0", "200", ""))
-	token, err = set.appBundle.detectBrewCask(ctx, entry, inside, "", []string{caskroom}, noDiag)
+	token, err = set.appBundle.detectBrewCask(ctx, entry, inside, "com.example.real2", []string{caskroom}, noDiag)
 	if err != nil {
 		t.Fatalf("detectBrewCask inside: %v", err)
 	}
 	if token != "real" {
 		t.Fatalf("detectBrewCask inside = %q, want real", token)
+	}
+	appsDir := filepath.Join(home, "Applications")
+	installed := writeTestBundle(t, appsDir, "Real.app",
+		infoPlistXML("com.example.real2", "Real", "Real", "2.0.0", "200", ""))
+	token, err = set.appBundle.detectBrewCask(ctx, entry, installed, "com.example.real2", []string{caskroom}, noDiag)
+	if err != nil {
+		t.Fatalf("detectBrewCask by bundle id: %v", err)
+	}
+	if token != "real" {
+		t.Fatalf("detectBrewCask by bundle id = %q, want real", token)
 	}
 }

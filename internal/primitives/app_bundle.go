@@ -280,6 +280,15 @@ func (p *appBundlePrimitive) caskFromCaskroomPaths(ctx context.Context, entry re
 			addDiag(Diagnostic{Level: LevelError, Code: CodeInvalidPath, Message: err.Error(), Target: raw})
 			continue
 		}
+		resolvedRoot, rerr := filepath.EvalSymlinks(caskroom)
+		if rerr != nil {
+			if isPermissionErr(rerr) {
+				addDiag(permissionDiagnostic(entry, caskroom, rerr))
+			} else if !isMissingErr(rerr) {
+				addDiag(Diagnostic{Level: LevelWarn, Code: CodeInvalidPath, Message: rerr.Error(), Target: caskroom})
+			}
+			continue
+		}
 		tokens, err := os.ReadDir(caskroom)
 		if err != nil {
 			readDiagnostic(entry, caskroom, err, addDiag)
@@ -309,7 +318,20 @@ func (p *appBundlePrimitive) caskFromCaskroomPaths(ctx context.Context, entry re
 					if !strings.EqualFold(filepath.Ext(app.Name()), ".app") {
 						continue
 					}
-					plistPath := filepath.Join(verDir, app.Name(), "Contents", "Info.plist")
+					bundlePath := filepath.Join(verDir, app.Name())
+					// A symlink inside the Caskroom that points outside the
+					// declared root must never be indexed under this token.
+					resolvedBundle, serr := filepath.EvalSymlinks(bundlePath)
+					if serr != nil {
+						if isPermissionErr(serr) {
+							addDiag(permissionDiagnostic(entry, bundlePath, serr))
+						}
+						continue
+					}
+					if strings.EqualFold(resolvedRoot, resolvedBundle) || !underPathFold(resolvedRoot, resolvedBundle) {
+						continue
+					}
+					plistPath := filepath.Join(bundlePath, "Contents", "Info.plist")
 					m, rerr := p.readPlist(ctx, plistPath)
 					if rerr != nil {
 						if ctx.Err() != nil {

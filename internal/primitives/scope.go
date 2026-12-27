@@ -82,17 +82,21 @@ func newScopeRoots(guard *safety.PathGuard, paths []string) []scopeRoot {
 				continue
 			}
 			root.resolved = filepath.Join(assessment.Resolved, rest)
+		} else if info, lerr := os.Lstat(expanded); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			// Scan records a configured symlink root as the symlink itself
+			// and never walks through it, so the root is an exact-only match
+			// on the link's identity; its referent is NOT a valid target.
+			parent, perr := guard.Assess(filepath.Dir(expanded))
+			if perr != nil {
+				continue
+			}
+			root.link = filepath.Join(parent.Resolved, filepath.Base(expanded))
 		} else {
 			assessment, assessErr := guard.Assess(expanded)
 			if assessErr != nil {
 				continue
 			}
 			root.resolved = assessment.Resolved
-			if info, lerr := os.Lstat(expanded); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
-				if parent, perr := guard.Assess(filepath.Dir(expanded)); perr == nil {
-					root.link = filepath.Join(parent.Resolved, filepath.Base(expanded))
-				}
-			}
 		}
 		roots = append(roots, root)
 	}
@@ -114,7 +118,7 @@ func (s pathScope) contains(target string) bool {
 		if root.link != "" && strings.EqualFold(root.link, resolved) {
 			return true
 		}
-		if !root.matches(root.resolved, resolved) {
+		if root.resolved == "" || !root.matches(root.resolved, resolved) {
 			continue
 		}
 		if s.accepts(root, resolved, lexical, isDir) {

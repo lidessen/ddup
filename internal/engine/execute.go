@@ -411,12 +411,13 @@ func (r *executeRun) entry(ctx context.Context, pe PlannedEntry, entry registry.
 	}
 	// From here on the entry may mutate state: every scan snapshot taken so
 	// far for this cache key is stale and must not be written back. The
-	// payload is dropped and an invalidation marker recorded atomically in
+	// payload is dropped and a pending mutation marker recorded atomically in
 	// the shared store, so engines that do not share this process's
-	// generation map see it as well.
+	// generation map refuse to serve or cache data until this run completes
+	// (or until its marker is superseded after a crash).
 	if !r.dryRun && e.store != nil {
 		r.persist(func(pctx context.Context) {
-			if err := e.invalidateScanCache(pctx, e.scanCacheKey(entry, r.osName)); err != nil {
+			if err := e.markScanCachePending(pctx, e.scanCacheKey(entry, r.osName)); err != nil {
 				r.problems.add(Problem{Stage: StageCacheInvalidation, EntryID: entry.ID, Err: err})
 			}
 		})

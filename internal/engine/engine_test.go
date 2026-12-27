@@ -2672,3 +2672,163 @@ func TestCacheInvalidationGetsOwnDeadlineAfterSlowAudit(t *testing.T) {
 		t.Errorf("invalidation marker missing: %v", err)
 	}
 }
+
+func TestScanDuringPendingMutationCannotCache(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	clock := newTestClock()
+	st := openStore(t, home, clock)
+
+	entry := registry.Entry{
+		ID: "gated", Name: "Gated", Kind: registry.KindUpgrade, Category: "test",
+		Risk: registry.RiskSafe, EnabledByDefault: true,
+		Primitive: registry.PrimitiveSpec{Type: registry.PrimitiveCmd, Cmd: &registry.CmdSpec{
+			Probe: &registry.CmdProbeSpec{Command: "probe", Parser: "lines"},
+			Run:   &registry.CmdRunSpec{Command: "run"},
+		}},
+	}
+	release := make(chan struct{})
+	var closeOnce sync.Once
+	finish := func() { closeOnce.Do(func() { close(release) }) }
+	defer finish()
+	runner := &probeRunner{run: func(ctx context.Context, cmd primitives.Command) (primitives.ExecOutput, error) {
+		if cmd.Name == "probe" {
+			return primitives.ExecOutput{Stdout: []byte("item\n")}, nil
+		}
+		<-release
+		return primitives.ExecOutput{Stdout: []byte("done\n")}, nil
+	}}
+	newEngine := func() *Engine {
+		set, err := primitives.NewSet(primitives.Dependencies{HomeDir: home, ExecRunner: runner, Store: st})
+		if err != nil {
+			t.Fatalf("NewSet: %v", err)
+		}
+		return newTestEngine(t, Options{Entries: []registry.Entry{entry}, Primitives: set, Store: st, HomeDir: home, Now: clock.Now})
+	}
+	engA := newEngine()
+	engB := newEngine()
+	key := engA.scanCacheKey(entry, "darwin")
+	invKey := invalidationKey(key)
+
+	item := primitives.Item{ID: "item", Title: "item", Target: "item", Kind: registry.KindUpgrade}
+	scan := &ScanReport{OS: "darwin", Entries: []EntryScan{{
+		Entry:  entry,
+		Status: ScanStatusScanned,
+		Result: &primitives.ScanResult{EntryID: entry.ID, Items: []primitives.Item{item}},
+	}}}
+	plan := mustPlan(t, engB, scan, PlanRequest{})
+
+	type execOutcome struct {
+		report *ExecuteReport
+		err    error
+	}
+	execDone := make(chan execOutcome, 1)
+	go func() {
+		report, err := engB.Execute(ctx, plan, ExecuteRequest{})
+		execDone <- execOutcome{report: report, err: err}
+	}()
+
+	// Wait for engine B's pending marker to appear while its mutation is
+	// still in progress.
+	deadline := time.Now().Add(5 * time.Second)
+	sawPending := false
+	for time.Now().Before(deadline) {
+		if marker, err := st.GetScanCache(ctx, invKey); err == nil {
+			if strings.HasPrefix(string(marker.Payload), "pending:") {
+				sawPending = true
+				break
+			}
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if !sawPending {
+		t.Fatal("engine B did not record a pending mutation marker")
+	}
+
+	// Engine A scans now: it started strictly after the pending marker but
+	// before the mutation completed, so it must neither serve nor cache stale
+	// data even though its start time is later than the marker's timestamp.
+	clock.Advance(time.Second)
+	reportA := mustScan(t, engA, ScanRequest{UseCache: true})
+	if reportA.Entries[0].Cached {
+		t.Fatal("scan during a pending mutation served cached data")
+	}
+	if _, err := st.GetScanCache(ctx, key); !errors.Is(err, store.ErrCacheMiss) {
+		t.Fatalf("scan during a pending mutation populated the cache: err = %v, want ErrCacheMiss", err)
+	}
+
+	finish()
+	outcome := <-execDone
+	if outcome.err != nil {
+		t.Fatalf("engine B Execute: %v", outcome.err)
+	}
+	if outcome.report.Entries[0].Status != ExecStatusExecuted {
+		t.Fatalf("engine B entry = %+v", outcome.report.Entries[0])
+	}
+	marker, err := st.GetScanCache(ctx, invKey)
+	if err != nil || !strings.HasPrefix(string(marker.Payload), "done:") {
+		t.Fatalf("marker after completion = %+v, %v, want a done marker", marker, err)
+	}
+
+	// Once the mutation completed, a fresh scan caches again.
+	clock.Advance(time.Second)
+	after := mustScan(t, engA, ScanRequest{UseCache: true})
+	if after.Entries[0].Cached {
+		t.Error("scan after completion must be fresh")
+	}
+	if _, err := st.GetScanCache(ctx, key); err != nil {
+		t.Errorf("scan after completion did not populate the cache: %v", err)
+	}
+}
+
+func TestScanRefusesStaleCacheUnderPendingMarkerAfterCrash(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	clock := newTestClock()
+	st := openStore(t, home, clock)
+
+	target := filepath.Join(home, "cache", "alpha")
+	writeFile(t, filepath.Join(target, "one.bin"), 10)
+	entry := fsEntry("alpha", registry.RiskSafe, "trash", target)
+	eng := newTestEngine(t, Options{Entries: []registry.Entry{entry}, Store: st, HomeDir: home, Now: clock.Now})
+	key := eng.scanCacheKey(entry, "darwin")
+	invKey := invalidationKey(key)
+
+	first := mustScan(t, eng, ScanRequest{UseCache: true})
+	if first.TotalBytes != 10 {
+		t.Fatalf("first scan bytes = %d, want 10", first.TotalBytes)
+	}
+	cached, err := st.GetScanCache(ctx, key)
+	if err != nil {
+		t.Fatalf("scan cache not populated: %v", err)
+	}
+
+	// Simulate a mutation that crashed before completing: its pending marker
+	// remains and a stale pre-cleanup payload is still present.
+	clock.Advance(time.Second)
+	if err := st.MarkScanCachePending(ctx, key, invKey, clock.Now(), time.Hour); err != nil {
+		t.Fatalf("MarkScanCachePending: %v", err)
+	}
+	// The stale row is newer than the pending marker's timestamp; only the
+	// pending state itself can reject it.
+	clock.Advance(time.Second)
+	if err := st.PutScanCache(ctx, key, cached.Payload, time.Hour); err != nil {
+		t.Fatalf("PutScanCache stale: %v", err)
+	}
+	writeFile(t, filepath.Join(target, "two.bin"), 20)
+
+	second := mustScan(t, eng, ScanRequest{UseCache: true})
+	if second.Entries[0].Cached {
+		t.Fatal("stale cache payload was served while a pending marker remained")
+	}
+	if second.TotalItems != 1 || second.TotalBytes != 30 {
+		t.Fatalf("second scan = %d items / %d bytes, want fresh 1 / 30", second.TotalItems, second.TotalBytes)
+	}
+	if _, err := st.GetScanCache(ctx, key); !errors.Is(err, store.ErrCacheMiss) {
+		t.Fatalf("scan under a pending marker repopulated the cache: err = %v, want ErrCacheMiss", err)
+	}
+	marker, err := st.GetScanCache(ctx, invKey)
+	if err != nil || !strings.HasPrefix(string(marker.Payload), "pending:") {
+		t.Fatalf("pending marker = %+v, %v, want it preserved", marker, err)
+	}
+}

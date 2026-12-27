@@ -49,6 +49,7 @@ type stateStore interface {
 	RecordAudit(ctx context.Context, rec store.AuditRecord) (int64, error)
 	GetScanCacheIfFresh(ctx context.Context, key, markerKey string) (*store.ScanCacheEntry, error)
 	PutScanCacheIfFresh(ctx context.Context, key string, payload []byte, ttl time.Duration, markerKey string, scanStartedAt time.Time) (bool, error)
+	MarkScanCachePending(ctx context.Context, key, markerKey string, markerTime time.Time, markerTTL time.Duration) error
 	InvalidateScanCacheWithMarker(ctx context.Context, key, markerKey string, markerTime time.Time, markerTTL time.Duration) error
 }
 
@@ -262,16 +263,28 @@ func (e *Engine) bumpGeneration(key string) {
 	e.gens[key]++
 }
 
-// invalidateScanCache atomically drops the stored payload and records an
-// invalidation marker in the shared store, and bumps the key's generation in
-// the same critical section. A scan that started before the invalidation can
-// therefore never repopulate the cache with its pre-cleanup snapshot, whether
-// it runs in this engine or in another engine sharing only the store.
+// invalidateScanCache atomically drops the stored payload and records a
+// completed invalidation marker in the shared store, and bumps the key's
+// generation in the same critical section. A scan that started before the
+// invalidation can therefore never repopulate the cache with its pre-cleanup
+// snapshot, whether it runs in this engine or in another engine sharing only
+// the store.
 func (e *Engine) invalidateScanCache(ctx context.Context, key string) error {
 	e.genMu.Lock()
 	defer e.genMu.Unlock()
 	e.gens[key]++
 	return e.store.InvalidateScanCacheWithMarker(ctx, key, invalidationKey(key), e.now().UTC(), invalidationMarkerTTL)
+}
+
+// markScanCachePending atomically drops the stored payload and records a
+// pending mutation marker in the shared store, and bumps the key's generation.
+// While the marker is pending (including after a crash before completion),
+// scans neither serve the cached payload nor write a new one.
+func (e *Engine) markScanCachePending(ctx context.Context, key string) error {
+	e.genMu.Lock()
+	defer e.genMu.Unlock()
+	e.gens[key]++
+	return e.store.MarkScanCachePending(ctx, key, invalidationKey(key), e.now().UTC(), invalidationMarkerTTL)
 }
 
 // Entries returns copies of the resolved Registry entries sorted by ID.

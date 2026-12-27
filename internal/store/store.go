@@ -470,9 +470,59 @@ func (s *Store) PruneExpiredCache(ctx context.Context) (int64, error) {
 	return n, nil
 }
 
-// markerTimeLayout is the payload format of an invalidation marker: an
-// RFC3339Nano timestamp in UTC.
+// markerTimeLayout is the timestamp format inside an invalidation marker.
 const markerTimeLayout = time.RFC3339Nano
+
+// Marker payload states. A mutation records "pending:<time>" when it starts
+// and "done:<time>" when it finishes. A pending marker blocks caching and
+// cache reads unconditionally (the mutation is in progress, or crashed before
+// finishing), and a done marker blocks data produced before its time. A bare
+// RFC3339Nano payload is accepted as a legacy "done" marker.
+const (
+	markerPendingPrefix = "pending:"
+	markerDonePrefix    = "done:"
+)
+
+type markerState int
+
+const (
+	// markerIrrelevant means no blocking marker is present.
+	markerIrrelevant markerState = iota
+	// markerPending blocks unconditionally: a mutation is in progress or
+	// crashed before it could record completion.
+	markerPending
+	// markerDone blocks snapshots taken at or before its timestamp.
+	markerDone
+)
+
+// parseMarkerPayload decodes a marker payload. An unparsable payload fails
+// closed and is reported as pending.
+func parseMarkerPayload(payload string) (markerState, time.Time) {
+	p := strings.TrimSpace(payload)
+	switch {
+	case strings.HasPrefix(p, markerPendingPrefix):
+		return markerPending, time.Time{}
+	case strings.HasPrefix(p, markerDonePrefix):
+		at, err := time.Parse(markerTimeLayout, strings.TrimPrefix(p, markerDonePrefix))
+		if err != nil {
+			return markerPending, time.Time{}
+		}
+		return markerDone, at
+	default:
+		at, err := time.Parse(markerTimeLayout, p)
+		if err != nil {
+			return markerPending, time.Time{}
+		}
+		return markerDone, at
+	}
+}
+
+func formatMarkerPayload(pending bool, markerTime time.Time) string {
+	if pending {
+		return markerPendingPrefix + markerTime.UTC().Format(markerTimeLayout)
+	}
+	return markerDonePrefix + markerTime.UTC().Format(markerTimeLayout)
+}
 
 // scanTx is an explicit SQLite transaction on a dedicated connection.
 type scanTx struct {
@@ -521,8 +571,9 @@ type rowQuerier interface {
 }
 
 // markerInvalidates reports whether a live invalidation marker at markerKey
-// records an invalidation at or after since. Expired markers are ignored; an
-// unparsable marker fails closed.
+// blocks a snapshot taken at since. A pending marker blocks unconditionally; a
+// done marker blocks snapshots taken at or before its timestamp. Expired
+// markers are ignored; an unparsable marker fails closed.
 func (s *Store) markerInvalidates(ctx context.Context, q rowQuerier, markerKey string, since time.Time) (bool, error) {
 	var payload, expires string
 	err := q.QueryRowContext(ctx,
@@ -541,19 +592,36 @@ func (s *Store) markerInvalidates(ctx context.Context, q rowQuerier, markerKey s
 	if !s.now().UTC().Before(expiresAt) {
 		return false, nil
 	}
-	at, err := time.Parse(markerTimeLayout, strings.TrimSpace(payload))
-	if err != nil {
+	state, at := parseMarkerPayload(payload)
+	switch state {
+	case markerPending:
 		return true, nil
+	case markerDone:
+		return !at.Before(since), nil
+	default:
+		return false, nil
 	}
-	return !at.Before(since), nil
+}
+
+// MarkScanCachePending atomically deletes the cached payload at key and
+// records a pending mutation marker at markerKey. The marker stays pending
+// until InvalidateScanCacheWithMarker records completion, so a scan that runs
+// or a process that crashes while the mutation is in progress never serves or
+// writes stale cache data.
+func (s *Store) MarkScanCachePending(ctx context.Context, key, markerKey string, markerTime time.Time, markerTTL time.Duration) error {
+	return s.writeInvalidationMarker(ctx, key, markerKey, markerTime, markerTTL, true)
 }
 
 // InvalidateScanCacheWithMarker atomically deletes the cached payload at key
-// and records an invalidation marker at markerKey carrying markerTime
-// (RFC3339Nano). If an even newer marker already exists it is kept. The delete
+// and records a completed invalidation marker at markerKey carrying
+// markerTime. If an even newer marker already exists it is kept. The delete
 // and the marker are committed together, so no reader can observe one without
 // the other.
 func (s *Store) InvalidateScanCacheWithMarker(ctx context.Context, key, markerKey string, markerTime time.Time, markerTTL time.Duration) error {
+	return s.writeInvalidationMarker(ctx, key, markerKey, markerTime, markerTTL, false)
+}
+
+func (s *Store) writeInvalidationMarker(ctx context.Context, key, markerKey string, markerTime time.Time, markerTTL time.Duration, pending bool) error {
 	if strings.TrimSpace(key) == "" || strings.TrimSpace(markerKey) == "" {
 		return fmt.Errorf("store: scan cache key and marker key are required")
 	}
@@ -567,7 +635,7 @@ func (s *Store) InvalidateScanCacheWithMarker(ctx context.Context, key, markerKe
 	defer tx.close(ctx)
 
 	now := s.now().UTC()
-	payload := markerTime.UTC().Format(markerTimeLayout)
+	payload := formatMarkerPayload(pending, markerTime)
 	created := formatTime(now)
 	expires := formatTime(now.Add(markerTTL))
 
@@ -580,9 +648,10 @@ func (s *Store) InvalidateScanCacheWithMarker(ctx context.Context, key, markerKe
 	case err != nil:
 		return fmt.Errorf("store: read invalidation marker: %w", err)
 	default:
-		if existing, parseErr := time.Parse(markerTimeLayout, strings.TrimSpace(existingPayload)); parseErr == nil && existing.After(markerTime) {
-			// A newer marker already exists: keep its timestamp and the
-			// later of the two expiries.
+		_, existingAt := parseMarkerPayload(existingPayload)
+		if !existingAt.IsZero() && existingAt.After(markerTime) {
+			// A newer marker already exists: keep it and the later of the
+			// two expiries.
 			payload = existingPayload
 			created = existingCreated
 			if existingExpires > expires {
@@ -609,10 +678,11 @@ func (s *Store) InvalidateScanCacheWithMarker(ctx context.Context, key, markerKe
 }
 
 // PutScanCacheIfFresh stores payload at key unless a live invalidation marker
-// at markerKey records an invalidation at or after scanStartedAt. The marker
-// check and the write happen in one BEGIN IMMEDIATE transaction, so a scan
-// that started before an invalidation can never repopulate the cache. It
-// reports whether the payload was stored.
+// at markerKey blocks it: a pending marker blocks unconditionally, and a done
+// marker blocks when it is at or after scanStartedAt. The marker check and the
+// write happen in one BEGIN IMMEDIATE transaction, so a scan that started
+// before an invalidation, or that runs while a mutation is in progress, can
+// never repopulate the cache. It reports whether the payload was stored.
 func (s *Store) PutScanCacheIfFresh(ctx context.Context, key string, payload []byte, ttl time.Duration, markerKey string, scanStartedAt time.Time) (bool, error) {
 	if strings.TrimSpace(key) == "" || strings.TrimSpace(markerKey) == "" {
 		return false, fmt.Errorf("store: scan cache key and marker key are required")
@@ -652,10 +722,11 @@ func (s *Store) PutScanCacheIfFresh(ctx context.Context, key string, payload []b
 }
 
 // GetScanCacheIfFresh returns the cached entry at key unless a live
-// invalidation marker at markerKey records an invalidation at or after the
-// entry's creation time, in which case the entry is treated as invalidated
-// (removed, and reported as ErrCacheMiss). Both rows are read in one
-// transaction, so a process that crashed right after writing a start marker
+// invalidation marker at markerKey blocks it: a pending marker blocks
+// unconditionally (a mutation is in progress or crashed before finishing),
+// and a done marker blocks when it is at or after the entry's creation time.
+// A blocked entry is removed and reported as ErrCacheMiss. Both rows are read
+// in one transaction, so a process that crashed after writing a start marker
 // can never leave stale cached data readable.
 func (s *Store) GetScanCacheIfFresh(ctx context.Context, key, markerKey string) (*ScanCacheEntry, error) {
 	if strings.TrimSpace(key) == "" || strings.TrimSpace(markerKey) == "" {

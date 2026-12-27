@@ -489,12 +489,21 @@ func TestFSExecuteRejectsTargetsOutsideDescriptorScope(t *testing.T) {
 			Patterns: []string{"*.txt"},
 			Action:   "trash",
 		})
+		// A configured symlink root is an exact-only match: Scan records the
+		// symlink itself, so its referent is not a valid target.
 		res, err := set.fs.Execute(ctx, entry, []Item{{ID: target, Target: target}}, ExecuteOptions{DryRun: true})
 		if err != nil {
 			t.Fatalf("Execute: %v", err)
 		}
+		if res.Results[0].Status != StatusBlocked || !hasDiagnostic(res.Diagnostics, CodeOutOfScope) {
+			t.Errorf("referent of symlinked root = %+v diagnostics=%+v, want blocked out_of_scope", res.Results[0], res.Diagnostics)
+		}
+		res, err = set.fs.Execute(ctx, entry, []Item{{ID: link, Target: link}}, ExecuteOptions{DryRun: true})
+		if err != nil {
+			t.Fatalf("Execute link: %v", err)
+		}
 		if res.Results[0].Status != StatusDryRun {
-			t.Errorf("resolved target through symlinked root = %+v, want dry_run", res.Results[0])
+			t.Errorf("symlink root itself = %+v, want dry_run", res.Results[0])
 		}
 		realEntry := fsEntry("data", "Data", &registry.FSSpec{
 			Paths:    []string{data},
@@ -506,7 +515,7 @@ func TestFSExecuteRejectsTargetsOutsideDescriptorScope(t *testing.T) {
 			t.Fatalf("Execute: %v", err)
 		}
 		if res.Results[0].Status != StatusDryRun {
-			t.Errorf("target through symlink = %+v, want dry_run", res.Results[0])
+			t.Errorf("target resolving inside the configured real root = %+v, want dry_run", res.Results[0])
 		}
 	})
 
@@ -1041,6 +1050,21 @@ func TestFSExplicitSymlinkRootScanThenExecute(t *testing.T) {
 	}
 	if len(scan.Items) != 1 || scan.Items[0].Target != link {
 		t.Fatalf("scan items = %+v, want the symlink itself as a direct item", scan.Items)
+	}
+
+	// A modified plan targeting the referent directory or a file inside it
+	// must be blocked: the symlink root never authorizes its referent.
+	for _, referent := range []string{target, filepath.Join(target, "one.bin")} {
+		blocked, err := set.fs.Execute(ctx, entry, []Item{{ID: referent, Target: referent}}, ExecuteOptions{DeletionMode: safety.DeletionTrash})
+		if err != nil {
+			t.Fatalf("Execute referent %s: %v", referent, err)
+		}
+		if blocked.Results[0].Status != StatusBlocked || !hasDiagnostic(blocked.Diagnostics, CodeOutOfScope) {
+			t.Fatalf("referent %s = %+v diagnostics=%+v, want blocked out_of_scope", referent, blocked.Results[0], blocked.Diagnostics)
+		}
+	}
+	if !pathExists(filepath.Join(target, "one.bin")) {
+		t.Fatal("referent was mutated through a hand-crafted plan")
 	}
 
 	res, err := set.fs.Execute(ctx, entry, scan.Items, ExecuteOptions{DeletionMode: safety.DeletionTrash})

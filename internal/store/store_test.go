@@ -513,8 +513,8 @@ func TestInvalidateScanCacheWithMarkerAtomic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marker missing: %v", err)
 	}
-	if string(marker.Payload) != markerAt.Format(time.RFC3339Nano) {
-		t.Errorf("marker payload = %q, want %q", marker.Payload, markerAt.Format(time.RFC3339Nano))
+	if want := "done:" + markerAt.Format(time.RFC3339Nano); string(marker.Payload) != want {
+		t.Errorf("marker payload = %q, want %q", marker.Payload, want)
 	}
 
 	// An earlier marker must never overwrite a newer one.
@@ -530,8 +530,8 @@ func TestInvalidateScanCacheWithMarkerAtomic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Get marker: %v", err)
 	}
-	if string(marker.Payload) != newer.Format(time.RFC3339Nano) {
-		t.Errorf("marker payload = %q, want the newer %q", marker.Payload, newer.Format(time.RFC3339Nano))
+	if want := "done:" + newer.Format(time.RFC3339Nano); string(marker.Payload) != want {
+		t.Errorf("marker payload = %q, want the newer %q", marker.Payload, want)
 	}
 
 	for _, tc := range []struct {
@@ -674,6 +674,73 @@ func TestPutScanCacheIfFreshConcurrentWithInvalidation(t *testing.T) {
 	}
 	if _, err := s.GetScanCache(ctx, "key"); !errors.Is(err, ErrCacheMiss) {
 		t.Fatalf("key after concurrent stale puts: err = %v, want ErrCacheMiss", err)
+	}
+}
+
+func TestPendingMarkerBlocksCachingUntilCompleted(t *testing.T) {
+	clock := newFakeClock(time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC))
+	s, _ := openTestStore(t, clock)
+	ctx := context.Background()
+
+	if err := s.PutScanCache(ctx, "key", []byte("stale"), time.Hour); err != nil {
+		t.Fatalf("PutScanCache: %v", err)
+	}
+	pendingAt := clock.Now()
+	if err := s.MarkScanCachePending(ctx, "key", "inv:key", pendingAt, time.Hour); err != nil {
+		t.Fatalf("MarkScanCachePending: %v", err)
+	}
+	if _, err := s.GetScanCache(ctx, "key"); !errors.Is(err, ErrCacheMiss) {
+		t.Fatalf("payload after pending marker: err = %v, want ErrCacheMiss", err)
+	}
+	marker, err := s.GetScanCache(ctx, "inv:key")
+	if err != nil || string(marker.Payload) != "pending:"+pendingAt.Format(time.RFC3339Nano) {
+		t.Fatalf("pending marker = %+v, %v", marker, err)
+	}
+
+	// A scan that starts AFTER the pending marker still cannot cache: the
+	// mutation is in progress.
+	clock.Advance(time.Second)
+	afterStart := clock.Now()
+	stored, err := s.PutScanCacheIfFresh(ctx, "key", []byte("mid-mutation"), time.Hour, "inv:key", afterStart)
+	if err != nil {
+		t.Fatalf("PutScanCacheIfFresh pending: %v", err)
+	}
+	if stored {
+		t.Fatal("a scan running during a pending mutation stored a snapshot")
+	}
+
+	// Simulate a crash before completion: a payload exists alongside the
+	// pending marker, and readers must refuse it.
+	if err := s.PutScanCache(ctx, "key", []byte("crashed"), time.Hour); err != nil {
+		t.Fatalf("PutScanCache crashed: %v", err)
+	}
+	if _, err := s.GetScanCacheIfFresh(ctx, "key", "inv:key"); !errors.Is(err, ErrCacheMiss) {
+		t.Fatalf("GetScanCacheIfFresh under pending marker: err = %v, want ErrCacheMiss", err)
+	}
+	if _, err := s.GetScanCache(ctx, "key"); !errors.Is(err, ErrCacheMiss) {
+		t.Fatalf("stale payload under pending marker was not removed: err = %v", err)
+	}
+
+	// Completing the mutation at the same instant as pending replaces it with
+	// done (the pending marker must not stick forever on a fixed clock).
+	doneAt := clock.Now()
+	if err := s.InvalidateScanCacheWithMarker(ctx, "key", "inv:key", doneAt, time.Hour); err != nil {
+		t.Fatalf("InvalidateScanCacheWithMarker: %v", err)
+	}
+	marker, err = s.GetScanCache(ctx, "inv:key")
+	if err != nil || string(marker.Payload) != "done:"+doneAt.Format(time.RFC3339Nano) {
+		t.Fatalf("done marker after pending = %+v, %v", marker, err)
+	}
+
+	// A scan that starts after completion caches again.
+	clock.Advance(time.Second)
+	stored, err = s.PutScanCacheIfFresh(ctx, "key", []byte("fresh"), time.Hour, "inv:key", clock.Now())
+	if err != nil || !stored {
+		t.Fatalf("PutScanCacheIfFresh after completion = (%v, %v), want (true, nil)", stored, err)
+	}
+	entry, err := s.GetScanCacheIfFresh(ctx, "key", "inv:key")
+	if err != nil || string(entry.Payload) != "fresh" {
+		t.Fatalf("GetScanCacheIfFresh after completion = %+v, %v", entry, err)
 	}
 }
 
