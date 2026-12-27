@@ -1315,18 +1315,25 @@ func parseIORegBool(val string) (bool, bool) {
 	}
 }
 
+// Stream direction values defined by IOAudioFamily.
+const (
+	audioStreamOutput = 0
+	audioStreamInput  = 1
+)
+
 // audioStream is one IOAudioStream child node under an audio engine.
 type audioStream struct {
 	direction    int
 	hasDirection bool
-	// conflict records contradictory or unreadable direction values on the
-	// same stream.
-	conflict bool
+	// unreadable records an invalid (not 0 or 1) or contradictory direction
+	// value on the stream. Anything but input or output makes the stream's
+	// direction unknown; it is never rounded to output.
+	unreadable bool
 }
 
 // readable reports whether the stream's direction is known to be exactly
 // input (1) or output (0).
-func (s audioStream) readable() bool { return s.hasDirection && !s.conflict }
+func (s audioStream) readable() bool { return s.hasDirection && !s.unreadable }
 
 // audioEngineBlock accumulates the properties of one IOAudioEngine subtree
 // (the engine node plus its IOAudioStream children).
@@ -1360,10 +1367,13 @@ func (b *audioEngineBlock) streamDirections() (input, output int, allReadable bo
 		switch {
 		case !s.readable():
 			allReadable = false
-		case s.direction == 1:
+		case s.direction == audioStreamInput:
 			input++
-		default:
+		case s.direction == audioStreamOutput:
 			output++
+		default:
+			// Defence in depth: an unknown direction value is never output.
+			allReadable = false
 		}
 	}
 	return input, output, allReadable
@@ -1420,13 +1430,13 @@ func ioregNodeClass(line string) string {
 // A running audio engine is not evidence of microphone use: the same state
 // is reported while audio is merely playing through speakers or headphones.
 // MicInUse is therefore derived only from engines whose every stream child
-// has a readable direction and which expose an input stream
-// (IOAudioStreamDirection = 1) and no output stream. Whenever the registry
-// cannot distinguish input from output — a stream without a readable
-// direction, an engine with both directions or none at all, a child node whose
-// class cannot be read — or an input engine exposes no activity evidence,
-// inUse stays nil and diag explains why instead of asserting a value that
-// playback would falsify.
+// has a readable direction (exactly 0 for output or 1 for input) and which
+// expose an input stream (IOAudioStreamDirection = 1) and no output stream.
+// Whenever the registry cannot distinguish input from output — a stream
+// without a readable direction or with a value outside {0, 1}, an engine with
+// both directions or none at all, a child node whose class cannot be read —
+// or an input engine exposes no activity evidence, inUse stays nil and diag
+// explains why instead of asserting a value that playback would falsify.
 //
 // clients lists the user clients of active input engines only.
 func parseAudioIOReg(data []byte) (inUse *bool, clients []string, diag string) {
@@ -1471,26 +1481,25 @@ func parseAudioIOReg(data []byte) (inUse *bool, clients []string, diag string) {
 			}
 		case "IOAudioStreamDirection":
 			n, err := strconv.Atoi(val)
+			valid := err == nil && (n == audioStreamInput || n == audioStreamOutput)
 			if stream != nil {
 				switch {
-				case err != nil:
-					stream.conflict = true
+				case !valid:
+					stream.unreadable = true
 				case !stream.hasDirection:
 					stream.direction, stream.hasDirection = n, true
 				case stream.direction != n:
-					stream.conflict = true
+					stream.unreadable = true
 				}
 				continue
 			}
 			switch {
-			case err != nil:
+			case !valid:
 				cur.inlineUnknown = true
-			case n == 1:
+			case n == audioStreamInput:
 				cur.inlineInput++
-			case n == 0:
-				cur.inlineOutput++
 			default:
-				cur.inlineUnknown = true
+				cur.inlineOutput++
 			}
 		case "IOUserClientCreator", "ClientName":
 			if val != "" {

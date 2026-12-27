@@ -715,6 +715,11 @@ func TestParseMediaIOReg(t *testing.T) {
 		{"partial stream direction", fixtureMediaAudioPartialStreamDirection, "without a readable IOAudioStreamDirection"},
 		{"conflicting stream direction", fixtureMediaAudioConflictingStreamDirection, "without a readable IOAudioStreamDirection"},
 		{"unknown child class", fixtureMediaAudioUnknownChildClass, "without a readable IOAudioStreamDirection"},
+		// Idle input engine plus an engine whose stream direction is outside
+		// {0, 1}: the unknown value must not read as output and yield a
+		// confident idle microphone.
+		{"invalid stream direction", fixtureMediaAudioInvalidStreamDirection, "without a readable IOAudioStreamDirection"},
+		{"negative stream direction", fixtureMediaAudioNegativeStreamDirection, "without a readable IOAudioStreamDirection"},
 		{"duplex", fixtureMediaAudioDuplex, "both input and output"},
 		{"no direction", fixtureMediaAudioNoDirection, "stream direction"},
 		{"unmeasured input", fixtureMediaAudioInputUnmeasured, "no activity state"},

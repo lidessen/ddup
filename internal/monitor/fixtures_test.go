@@ -342,6 +342,32 @@ const fixtureMediaAudioInlineDirection = `+-o AppleHDAEngineInput  <class AppleH
   | }
 `
 
+// Mixed engines: an idle input engine plus a second engine whose only stream
+// reports a direction outside {0, 1}. The unknown value must not round to
+// output and turn the idle input engine into a confident "microphone idle".
+const fixtureMediaAudioInvalidStreamDirection = fixtureMediaAudioIdle + `+-o AppleHDAEngineUnknown  <class AppleHDAEngine, id 0x1000013, registered, matched, active, busy 0, retain 6>
+  | {
+  |   "IOAudioEngineState" = 0
+  | }
+  |
+  +-o IOAudioStream  <class IOAudioStream, id 0x1000014, registered, matched, active, busy 0, retain 6>
+    | {
+    |   "IOAudioStreamDirection" = 2
+    | }
+`
+
+// The same mixed engines with a negative direction value.
+const fixtureMediaAudioNegativeStreamDirection = fixtureMediaAudioIdle + `+-o AppleHDAEngineUnknown  <class AppleHDAEngine, id 0x1000015, registered, matched, active, busy 0, retain 6>
+  | {
+  |   "IOAudioEngineState" = 0
+  | }
+  |
+  +-o IOAudioStream  <class IOAudioStream, id 0x1000016, registered, matched, active, busy 0, retain 6>
+    | {
+    |   "IOAudioStreamDirection" = -1
+    | }
+`
+
 const fixtureMediaCameraActive = `+-o AppleCameraInterface  <class AppleCameraInterface, id 0x3, registered, matched>
     {
       "CameraInUse" = Yes
