@@ -1315,6 +1315,19 @@ func parseIORegBool(val string) (bool, bool) {
 	}
 }
 
+// audioStream is one IOAudioStream child node under an audio engine.
+type audioStream struct {
+	direction    int
+	hasDirection bool
+	// conflict records contradictory or unreadable direction values on the
+	// same stream.
+	conflict bool
+}
+
+// readable reports whether the stream's direction is known to be exactly
+// input (1) or output (0).
+func (s audioStream) readable() bool { return s.hasDirection && !s.conflict }
+
 // audioEngineBlock accumulates the properties of one IOAudioEngine subtree
 // (the engine node plus its IOAudioStream children).
 type audioEngineBlock struct {
@@ -1323,13 +1336,37 @@ type audioEngineBlock struct {
 	activeUsers int
 	hasUsers    bool
 
-	inputStreams  int
-	outputStreams int
-	// unknownDirection records a stream whose direction could not be read as
-	// input (1) or output (0).
-	unknownDirection bool
+	// streams holds the engine's IOAudioStream child nodes. Direction is
+	// tracked per stream: a single stream without a readable direction makes
+	// the whole engine ambiguous, because the unseen stream could be the
+	// microphone.
+	streams []audioStream
+	// Direction evidence found in the engine's own property dictionary, for
+	// registries that inline stream data instead of nesting child nodes.
+	inlineInput, inlineOutput int
+	inlineUnknown             bool
+	// ambiguous records a child node whose class could not be read, which may
+	// hide a stream.
+	ambiguous bool
 
 	clients []string
+}
+
+// streamDirections folds the block's stream evidence into input/output counts
+// and reports whether every stream's direction was readable.
+func (b *audioEngineBlock) streamDirections() (input, output int, allReadable bool) {
+	input, output, allReadable = b.inlineInput, b.inlineOutput, !b.inlineUnknown && !b.ambiguous
+	for _, s := range b.streams {
+		switch {
+		case !s.readable():
+			allReadable = false
+		case s.direction == 1:
+			input++
+		default:
+			output++
+		}
+	}
+	return input, output, allReadable
 }
 
 // active reports whether the engine is running or has user clients attached.
@@ -1359,27 +1396,60 @@ func ioregNodeIndent(line string) (indent int, ok bool) {
 	return 0, false
 }
 
+// ioregNodeClass returns the class name from a node line such as
+// `+-o IOAudioStream  <class IOAudioStream, id 0x1000002, ...>`, or "" when
+// the line carries no readable class.
+func ioregNodeClass(line string) string {
+	const marker = "<class "
+	start := strings.Index(line, marker)
+	if start < 0 {
+		return ""
+	}
+	rest := line[start+len(marker):]
+	end := strings.IndexAny(rest, ",>")
+	if end < 0 {
+		end = len(rest)
+	}
+	return strings.TrimSpace(rest[:end])
+}
+
 // parseAudioIOReg extracts microphone in-use state from
 // `ioreg -r -d 2 -c IOAudioEngine`, which shows each engine together with its
 // IOAudioStream children.
 //
 // A running audio engine is not evidence of microphone use: the same state
 // is reported while audio is merely playing through speakers or headphones.
-// MicInUse is therefore derived only from engines that positively expose an
-// input stream (IOAudioStreamDirection = 1) and no output stream. Whenever
-// the registry cannot distinguish input from output, or an input engine
-// exposes no activity evidence, inUse stays nil and diag explains why instead
-// of asserting a value that playback would falsify.
+// MicInUse is therefore derived only from engines whose every stream child
+// has a readable direction and which expose an input stream
+// (IOAudioStreamDirection = 1) and no output stream. Whenever the registry
+// cannot distinguish input from output — a stream without a readable
+// direction, an engine with both directions or none at all, a child node whose
+// class cannot be read — or an input engine exposes no activity evidence,
+// inUse stays nil and diag explains why instead of asserting a value that
+// playback would falsify.
 //
 // clients lists the user clients of active input engines only.
 func parseAudioIOReg(data []byte) (inUse *bool, clients []string, diag string) {
 	var blocks []*audioEngineBlock
 	var cur *audioEngineBlock
+	var stream *audioStream
 	for _, raw := range strings.Split(string(data), "\n") {
 		if indent, isNode := ioregNodeIndent(raw); isNode {
+			stream = nil
 			if indent == 0 {
 				cur = &audioEngineBlock{}
 				blocks = append(blocks, cur)
+				continue
+			}
+			if cur == nil {
+				continue
+			}
+			switch class := ioregNodeClass(raw); class {
+			case "":
+				cur.ambiguous = true
+			case "IOAudioStream":
+				cur.streams = append(cur.streams, audioStream{})
+				stream = &cur.streams[len(cur.streams)-1]
 			}
 			continue
 		}
@@ -1401,15 +1471,26 @@ func parseAudioIOReg(data []byte) (inUse *bool, clients []string, diag string) {
 			}
 		case "IOAudioStreamDirection":
 			n, err := strconv.Atoi(val)
+			if stream != nil {
+				switch {
+				case err != nil:
+					stream.conflict = true
+				case !stream.hasDirection:
+					stream.direction, stream.hasDirection = n, true
+				case stream.direction != n:
+					stream.conflict = true
+				}
+				continue
+			}
 			switch {
 			case err != nil:
-				cur.unknownDirection = true
+				cur.inlineUnknown = true
 			case n == 1:
-				cur.inputStreams++
+				cur.inlineInput++
 			case n == 0:
-				cur.outputStreams++
+				cur.inlineOutput++
 			default:
-				cur.unknownDirection = true
+				cur.inlineUnknown = true
 			}
 		case "IOUserClientCreator", "ClientName":
 			if val != "" {
@@ -1423,16 +1504,17 @@ func parseAudioIOReg(data []byte) (inUse *bool, clients []string, diag string) {
 	}
 
 	var inputs []*audioEngineBlock
-	hasOutputOnly, hasDuplex, hasUndirected := false, false, false
+	hasOutputOnly, hasDuplex, hasUndirected, hasIncomplete := false, false, false, false
 	for _, b := range blocks {
+		input, output, allReadable := b.streamDirections()
 		switch {
-		case b.unknownDirection:
-			hasUndirected = true
-		case b.inputStreams > 0 && b.outputStreams == 0:
+		case !allReadable:
+			hasIncomplete = true
+		case input > 0 && output == 0:
 			inputs = append(inputs, b)
-		case b.inputStreams > 0:
+		case input > 0:
 			hasDuplex = true
-		case b.outputStreams > 0:
+		case output > 0:
 			hasOutputOnly = true
 		default:
 			hasUndirected = true
@@ -1461,6 +1543,8 @@ func parseAudioIOReg(data []byte) (inUse *bool, clients []string, diag string) {
 		return nil, nil, "input audio engine exposes no activity state; microphone state unknown"
 	}
 	switch {
+	case hasIncomplete:
+		return nil, nil, "audio engine has a stream without a readable IOAudioStreamDirection; microphone state unknown"
 	case hasDuplex:
 		return nil, nil, "audio engines expose both input and output streams; microphone state not distinguishable"
 	case hasUndirected:

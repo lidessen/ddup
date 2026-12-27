@@ -710,6 +710,11 @@ func TestParseMediaIOReg(t *testing.T) {
 		fixture string
 		want    string
 	}{
+		// Active engine, two stream children, second one without a direction:
+		// the engine is not input-only and the microphone stays unknown.
+		{"partial stream direction", fixtureMediaAudioPartialStreamDirection, "without a readable IOAudioStreamDirection"},
+		{"conflicting stream direction", fixtureMediaAudioConflictingStreamDirection, "without a readable IOAudioStreamDirection"},
+		{"unknown child class", fixtureMediaAudioUnknownChildClass, "without a readable IOAudioStreamDirection"},
 		{"duplex", fixtureMediaAudioDuplex, "both input and output"},
 		{"no direction", fixtureMediaAudioNoDirection, "stream direction"},
 		{"unmeasured input", fixtureMediaAudioInputUnmeasured, "no activity state"},
@@ -725,6 +730,19 @@ func TestParseMediaIOReg(t *testing.T) {
 		if !strings.Contains(diag, tc.want) {
 			t.Errorf("%s: diagnostic = %q, want it to mention %q", tc.name, diag, tc.want)
 		}
+	}
+
+	// Direction inlined in the engine's own dictionary (no child nodes) is
+	// still positive input evidence.
+	mic, clients, diag = parseAudioIOReg([]byte(fixtureMediaAudioInlineDirection))
+	if mic == nil || !*mic {
+		t.Errorf("inline-direction mic = %v, want in use", mic)
+	}
+	if !reflect.DeepEqual(clients, []string{"pid 1234, Zoom"}) {
+		t.Errorf("inline-direction clients = %v", clients)
+	}
+	if diag != "" {
+		t.Errorf("inline-direction diagnostic = %q, want none", diag)
 	}
 
 	camera, clients := parseCameraIOReg([]byte(fixtureMediaCameraActive))

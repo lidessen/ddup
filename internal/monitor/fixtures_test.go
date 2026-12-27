@@ -285,6 +285,63 @@ const fixtureMediaAudioInputUnmeasured = `+-o AppleHDAEngineInput  <class AppleH
 // client.
 const fixtureMediaAudioInputAndOutputActive = fixtureMediaAudioOutputActive + fixtureMediaAudioActive
 
+// An active engine with two stream children where the second exposes no
+// direction: the unseen stream could be the microphone, so the engine is not
+// input-only.
+const fixtureMediaAudioPartialStreamDirection = `+-o AppleHDAEngineInput  <class AppleHDAEngine, id 0x100000c, registered, matched, active, busy 0, retain 6>
+  | {
+  |   "IOAudioEngineState" = 2
+  |   "IOAudioEngineName" = "AppleHDAEngineInput"
+  |   "IOAudioEngineNumActiveUserClients" = 1
+  |   "IOUserClientCreator" = "pid 1234, Zoom"
+  | }
+  |
+  +-o IOAudioStream  <class IOAudioStream, id 0x100000d, registered, matched, active, busy 0, retain 6>
+    | {
+    |   "IOAudioStreamDirection" = 1
+    | }
+  +-o IOAudioStream  <class IOAudioStream, id 0x100000e, registered, matched, active, busy 0, retain 6>
+    | {
+    |   "IOAudioStreamFormat" = {"IOAudioStreamFormatBytesPerPacket"=4,"IOAudioStreamFormatChannels"=2}
+    | }
+`
+
+// A stream child whose direction contradicts itself.
+const fixtureMediaAudioConflictingStreamDirection = `+-o AppleHDAEngineInput  <class AppleHDAEngine, id 0x100000f, registered, matched, active, busy 0, retain 6>
+  | {
+  |   "IOAudioEngineState" = 2
+  |   "IOUserClientCreator" = "pid 1234, Zoom"
+  | }
+  |
+  +-o IOAudioStream  <class IOAudioStream, id 0x1000010, registered, matched, active, busy 0, retain 6>
+    | {
+    |   "IOAudioStreamDirection" = 1
+    |   "IOAudioStreamDirection" = 0
+    | }
+`
+
+// A child node whose class cannot be read may hide a stream.
+const fixtureMediaAudioUnknownChildClass = `+-o AppleHDAEngineInput  <class AppleHDAEngine, id 0x1000011, registered, matched, active, busy 0, retain 6>
+  | {
+  |   "IOAudioEngineState" = 2
+  | }
+  |
+  +-o truncated-child-node
+    | {
+    |   "IOAudioStreamDirection" = 1
+    | }
+`
+
+// Direction keys inlined in the engine's own dictionary instead of child
+// nodes.
+const fixtureMediaAudioInlineDirection = `+-o AppleHDAEngineInput  <class AppleHDAEngine, id 0x1000012, registered, matched, active, busy 0, retain 6>
+  | {
+  |   "IOAudioEngineState" = 2
+  |   "IOAudioStreamDirection" = 1
+  |   "IOUserClientCreator" = "pid 1234, Zoom"
+  | }
+`
+
 const fixtureMediaCameraActive = `+-o AppleCameraInterface  <class AppleCameraInterface, id 0x3, registered, matched>
     {
       "CameraInUse" = Yes

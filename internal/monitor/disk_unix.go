@@ -12,6 +12,9 @@ import (
 // syscall.Statfs_t uses different field names (OpenBSD) or does not exist at
 // all (NetBSD) are handled by disk_openbsd.go and disk_other.go.
 func (m *Monitor) collectDisk(ctx context.Context) DiskStats {
+	if stats, canceled := diskStatsCanceled(ctx, m.diskPath); canceled {
+		return stats
+	}
 	var st syscall.Statfs_t
 	if err := syscall.Statfs(m.diskPath, &st); err != nil {
 		return DiskStats{
@@ -20,5 +23,5 @@ func (m *Monitor) collectDisk(ctx context.Context) DiskStats {
 			Diagnostic: fmt.Sprintf("statfs %q unavailable: %v", m.diskPath, err),
 		}
 	}
-	return diskStatsFromStatfs(ctx, m.diskPath, uint64(st.Bsize), uint64(st.Blocks), uint64(st.Bfree), uint64(st.Bavail))
+	return diskStatsFromStatfs(m.diskPath, uint64(st.Bsize), uint64(st.Blocks), uint64(st.Bfree), uint64(st.Bavail))
 }

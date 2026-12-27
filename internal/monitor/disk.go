@@ -5,16 +5,27 @@ import (
 	"fmt"
 )
 
+// diskStatsCanceled returns the stats to report, and true, when ctx is
+// already done. The platform collectors call it before entering statfs so a
+// cancelled sample never blocks on a potentially unresponsive mount path.
+func diskStatsCanceled(ctx context.Context, path string) (DiskStats, bool) {
+	err := ctx.Err()
+	if err == nil {
+		return DiskStats{}, false
+	}
+	return DiskStats{
+		MountPoint: path,
+		Status:     StatusUnavailable,
+		Diagnostic: "disk statfs canceled: " + err.Error(),
+	}, true
+}
+
 // diskStatsFromStatfs converts raw statfs counters into DiskStats. The
 // per-platform collectors extract the fields (whose names differ between
 // macOS, Linux, and the BSDs) and share this arithmetic so capacity handling
 // stays identical on every platform that supports it.
-func diskStatsFromStatfs(ctx context.Context, path string, bsize, blocks, bfree, bavail uint64) DiskStats {
+func diskStatsFromStatfs(path string, bsize, blocks, bfree, bavail uint64) DiskStats {
 	stats := DiskStats{MountPoint: path, Status: StatusUnavailable}
-	if err := ctx.Err(); err != nil {
-		stats.Diagnostic = "disk statfs canceled: " + err.Error()
-		return stats
-	}
 	total := blocks * bsize
 	free := bfree * bsize
 	if bsize == 0 || total == 0 {
