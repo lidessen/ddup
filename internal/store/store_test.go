@@ -744,6 +744,60 @@ func TestPendingMarkerBlocksCachingUntilCompleted(t *testing.T) {
 	}
 }
 
+func TestOlderDoneMarkerCannotClearNewerPendingMarker(t *testing.T) {
+	clock := newFakeClock(time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC))
+	s, _ := openTestStore(t, clock)
+	ctx := context.Background()
+
+	t2 := clock.Now()
+	if err := s.MarkScanCachePending(ctx, "key", "inv:key", t2, time.Hour); err != nil {
+		t.Fatalf("MarkScanCachePending: %v", err)
+	}
+	// An earlier completion (for example a stale worker finishing first) must
+	// never clear the newer pending marker.
+	t1 := t2.Add(-time.Second)
+	clock.Advance(500 * time.Millisecond)
+	if err := s.InvalidateScanCacheWithMarker(ctx, "key", "inv:key", t1, time.Hour); err != nil {
+		t.Fatalf("InvalidateScanCacheWithMarker: %v", err)
+	}
+	marker, err := s.GetScanCache(ctx, "inv:key")
+	if err != nil {
+		t.Fatalf("GetScanCache marker: %v", err)
+	}
+	if want := "pending:" + t2.Format(time.RFC3339Nano); string(marker.Payload) != want {
+		t.Fatalf("marker payload = %q, want %q preserved", marker.Payload, want)
+	}
+
+	// The pending marker keeps blocking stale writes and stale reads.
+	stored, err := s.PutScanCacheIfFresh(ctx, "key", []byte("stale"), time.Hour, "inv:key", t2.Add(time.Second))
+	if err != nil {
+		t.Fatalf("PutScanCacheIfFresh: %v", err)
+	}
+	if stored {
+		t.Fatal("stale snapshot was stored while the newer pending marker was active")
+	}
+	if err := s.PutScanCache(ctx, "key", []byte("stale"), time.Hour); err != nil {
+		t.Fatalf("PutScanCache: %v", err)
+	}
+	if _, err := s.GetScanCacheIfFresh(ctx, "key", "inv:key"); !errors.Is(err, ErrCacheMiss) {
+		t.Fatalf("GetScanCacheIfFresh = %v, want ErrCacheMiss under the preserved pending marker", err)
+	}
+
+	// A genuinely newer completion replaces the pending marker.
+	t3 := t2.Add(2 * time.Second)
+	if err := s.InvalidateScanCacheWithMarker(ctx, "key", "inv:key", t3, time.Hour); err != nil {
+		t.Fatalf("InvalidateScanCacheWithMarker newer: %v", err)
+	}
+	marker, err = s.GetScanCache(ctx, "inv:key")
+	if err != nil || string(marker.Payload) != "done:"+t3.Format(time.RFC3339Nano) {
+		t.Fatalf("marker after newer completion = %+v, %v", marker, err)
+	}
+	stored, err = s.PutScanCacheIfFresh(ctx, "key", []byte("fresh"), time.Hour, "inv:key", t3.Add(time.Second))
+	if err != nil || !stored {
+		t.Fatalf("PutScanCacheIfFresh after newer completion = (%v, %v), want (true, nil)", stored, err)
+	}
+}
+
 func auditIDs(recs []AuditRecord) []int64 {
 	out := make([]int64, len(recs))
 	for i, r := range recs {

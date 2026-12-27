@@ -855,3 +855,54 @@ func TestAppBundleCaskroomSymlinkToOutsideIsNotCask(t *testing.T) {
 		t.Fatalf("detectBrewCask by bundle id = %q, want real", token)
 	}
 }
+
+func TestCaskTokenContainmentIsCaseExact(t *testing.T) {
+	roots := []string{"/root/Caskroom"}
+	if got := caskTokenUnderResolvedRoots(roots, "/root/Caskroom/real/1.0/Real.app"); got != "real" {
+		t.Errorf("inside the declared root = %q, want real", got)
+	}
+	if got := caskTokenUnderResolvedRoots(roots, "/root/caskroom/real/1.0/Real.app"); got != "" {
+		t.Errorf("differently cased sibling = %q, want empty", got)
+	}
+	if got := caskTokenUnderResolvedRoots(roots, "/root/Caskroom"); got != "" {
+		t.Errorf("the root itself = %q, want empty", got)
+	}
+}
+
+func TestCaskroomSymlinkToDifferentlyCasedSibling(t *testing.T) {
+	// On a case-sensitive filesystem the on-disk symlink case is exercised
+	// end to end; case-insensitive filesystems cannot hold both spellings.
+	base := t.TempDir()
+	declared := filepath.Join(base, "Caskroom")
+	if err := os.MkdirAll(declared, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	sibling := filepath.Join(base, "caskroom")
+	if err := os.Mkdir(sibling, 0o755); err != nil {
+		t.Skipf("filesystem is case-insensitive: %v", err)
+	}
+	set, _, _ := newTestSet(t)
+	real := writeTestBundle(t, sibling, "Real.app",
+		infoPlistXML("com.example.case", "Real", "Real", "1.0.0", "100", ""))
+	versionDir := filepath.Join(declared, "fake", "1.0")
+	if err := os.MkdirAll(versionDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	link := filepath.Join(versionDir, "Real.app")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	entry := appBundleEntry("cask-case", &registry.AppBundleSpec{
+		ScanPaths:     []string{versionDir},
+		CaskroomPaths: []string{declared},
+		CheckBrewCask: true,
+	})
+	noDiag := func(Diagnostic) {}
+	token, err := set.appBundle.detectBrewCask(context.Background(), entry, link, "com.example.case", []string{declared}, noDiag)
+	if err != nil {
+		t.Fatalf("detectBrewCask: %v", err)
+	}
+	if token != "" {
+		t.Fatalf("detectBrewCask = %q, want empty for a differently cased sibling root", token)
+	}
+}

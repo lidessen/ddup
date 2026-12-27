@@ -215,9 +215,18 @@ func caskTokenUnderRoot(roots []string, path string) string {
 	if err != nil {
 		return ""
 	}
+	return caskTokenUnderResolvedRoots(roots, resolved)
+}
+
+// caskTokenUnderResolvedRoots matches an already symlink-resolved path against
+// already symlink-resolved Caskroom roots. Containment is compared case-
+// exactly: EvalSymlinks yields the canonical on-disk casing, so a differently
+// cased sibling (only possible on a case-sensitive filesystem) is not inside
+// the declared root.
+func caskTokenUnderResolvedRoots(roots []string, resolved string) string {
 	clean := filepath.Clean(resolved)
 	for _, root := range roots {
-		if strings.EqualFold(root, clean) || !underPathFold(root, clean) {
+		if root == clean || !underPath(root, clean) {
 			continue
 		}
 		rel, err := filepath.Rel(root, clean)
@@ -233,8 +242,8 @@ func caskTokenUnderRoot(roots []string, path string) string {
 	return ""
 }
 
-// caskroomRoots expands and resolves the descriptor's declared Caskroom
-// directories.
+// caskroomRoots expands and symlink-resolves the descriptor's declared
+// Caskroom directories.
 func (p *appBundlePrimitive) caskroomRoots(caskroomPaths []string) []string {
 	var roots []string
 	for _, raw := range caskroomPaths {
@@ -242,11 +251,11 @@ func (p *appBundlePrimitive) caskroomRoots(caskroomPaths []string) []string {
 		if err != nil {
 			continue
 		}
-		assessment, err := p.deps.Guard.Assess(expanded)
+		resolved, err := filepath.EvalSymlinks(expanded)
 		if err != nil {
 			continue
 		}
-		roots = append(roots, assessment.Resolved)
+		roots = append(roots, filepath.Clean(resolved))
 	}
 	return roots
 }
@@ -328,7 +337,7 @@ func (p *appBundlePrimitive) caskFromCaskroomPaths(ctx context.Context, entry re
 						}
 						continue
 					}
-					if strings.EqualFold(resolvedRoot, resolvedBundle) || !underPathFold(resolvedRoot, resolvedBundle) {
+					if resolvedRoot == resolvedBundle || !underPath(resolvedRoot, resolvedBundle) {
 						continue
 					}
 					plistPath := filepath.Join(bundlePath, "Contents", "Info.plist")

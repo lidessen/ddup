@@ -978,3 +978,47 @@ func TestGitWorktreePruneRejectsOrdinarySubdirectory(t *testing.T) {
 		t.Errorf("git worktree prune ran for an ordinary directory:\n%s", list)
 	}
 }
+
+func TestGitWorktreeSymlinkedWorkspaceRootScanAndExecute(t *testing.T) {
+	set, home, _ := newTestSet(t)
+	ctx := context.Background()
+	realRoot := filepath.Join(home, "Volumes", "Data", "workspaces")
+	repo := filepath.Join(realRoot, "repo")
+	initTestRepo(t, repo)
+	wt := filepath.Join(realRoot, "wt")
+	addWorktree(t, repo, "feature/symlinked-root", wt)
+	link := filepath.Join(home, "workspaces")
+	if err := os.Symlink(realRoot, link); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	entry := gitEntry("worktrees", &registry.GitWorktreeSpec{
+		Paths:   []string{"~/workspaces"},
+		Command: "remove-and-prune",
+	})
+	scan, err := set.gitWorktree.Scan(ctx, entry)
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if len(scan.Items) != 1 {
+		t.Fatalf("items = %+v, want the worktree discovered through the symlinked root", scan.Items)
+	}
+	item := scan.Items[0]
+	if !samePathVariants(item.Target, wt) {
+		t.Fatalf("item target = %q, want %q", item.Target, wt)
+	}
+	if item.Blocked {
+		t.Fatalf("item = %+v, want a clean unblocked worktree", item)
+	}
+
+	res, err := set.gitWorktree.Execute(ctx, entry, scan.Items, ExecuteOptions{})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if len(res.Results) != 1 || res.Results[0].Status != StatusOK {
+		t.Fatalf("results = %+v diagnostics=%+v, want the worktree removed", res.Results, res.Diagnostics)
+	}
+	if pathExists(wt) {
+		t.Error("worktree still exists after removal through the symlinked root")
+	}
+}

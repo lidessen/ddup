@@ -29,6 +29,10 @@ type pathScope struct {
 	// (git.worktree). fs scopes additionally mirror Scan's item-selection
 	// rules: selectors, Exclude on every ancestor, depth, and IncludeDirs.
 	descendants bool
+	// followRootSymlinks decides whether a configured root that is itself a
+	// symlink also authorizes the resolved referent subtree (git.worktree
+	// discovery follows such roots) or only the link itself (fs).
+	followRootSymlinks bool
 }
 
 type scopeRoot struct {
@@ -44,26 +48,37 @@ type scopeRoot struct {
 	glob bool
 }
 
-// newFSScope builds the scope of an fs descriptor.
+// newFSScope builds the scope of an fs descriptor. fs scans record a
+// configured symlink root as the symlink item itself and never walk through
+// it, so an explicit symlink root is an exact-only match on the link and does
+// not authorize its referent.
 func newFSScope(guard *safety.PathGuard, spec *registry.FSSpec) pathScope {
 	return pathScope{
-		guard:       guard,
-		roots:       newScopeRoots(guard, spec.Paths),
-		patterns:    spec.Patterns,
-		excludes:    spec.Exclude,
-		maxDepth:    spec.MaxDepth,
-		selectors:   hasSelectors(spec),
-		includeDirs: spec.IncludeDirs,
+		guard:              guard,
+		roots:              newScopeRoots(guard, spec.Paths, false),
+		patterns:           spec.Patterns,
+		excludes:           spec.Exclude,
+		maxDepth:           spec.MaxDepth,
+		selectors:          hasSelectors(spec),
+		includeDirs:        spec.IncludeDirs,
+		followRootSymlinks: false,
 	}
 }
 
 // newRootScope builds a scope of plain roots: a target is in scope when its
-// resolved path is equal to or below one of the configured paths.
+// resolved path is equal to or below one of the configured paths. Git
+// discovery follows a symlinked root directory (for example a workspace root
+// mounted elsewhere), so a symlink root also authorizes the referent subtree.
 func newRootScope(guard *safety.PathGuard, paths []string) pathScope {
-	return pathScope{guard: guard, roots: newScopeRoots(guard, paths), descendants: true}
+	return pathScope{
+		guard:              guard,
+		roots:              newScopeRoots(guard, paths, true),
+		descendants:        true,
+		followRootSymlinks: true,
+	}
 }
 
-func newScopeRoots(guard *safety.PathGuard, paths []string) []scopeRoot {
+func newScopeRoots(guard *safety.PathGuard, paths []string, followRootSymlinks bool) []scopeRoot {
 	var roots []scopeRoot
 	for _, raw := range paths {
 		expanded, err := guard.Expand(raw)
@@ -91,6 +106,13 @@ func newScopeRoots(guard *safety.PathGuard, paths []string) []scopeRoot {
 				continue
 			}
 			root.link = filepath.Join(parent.Resolved, filepath.Base(expanded))
+			if followRootSymlinks {
+				assessment, assessErr := guard.Assess(expanded)
+				if assessErr != nil {
+					continue
+				}
+				root.resolved = assessment.Resolved
+			}
 		} else {
 			assessment, assessErr := guard.Assess(expanded)
 			if assessErr != nil {
@@ -319,4 +341,18 @@ func underPathFold(root, target string) bool {
 		prefix += string(filepath.Separator)
 	}
 	return len(target) > len(prefix) && strings.EqualFold(target[:len(prefix)], prefix)
+}
+
+// underPath reports whether target is root itself or lies below it, comparing
+// case-sensitively. Callers use it on canonical paths whose casing already
+// reflects the on-disk names.
+func underPath(root, target string) bool {
+	if root == target {
+		return true
+	}
+	prefix := root
+	if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+		prefix += string(filepath.Separator)
+	}
+	return len(target) > len(prefix) && target[:len(prefix)] == prefix
 }

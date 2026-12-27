@@ -495,13 +495,19 @@ const (
 	markerDone
 )
 
-// parseMarkerPayload decodes a marker payload. An unparsable payload fails
-// closed and is reported as pending.
+// parseMarkerPayload decodes a marker payload and its timestamp. Both
+// "pending:<ts>" and "done:<ts>" carry the moment of the state transition, so a
+// newer pending marker can never be cleared by an older done marker. An
+// unparsable payload fails closed and is reported as pending.
 func parseMarkerPayload(payload string) (markerState, time.Time) {
 	p := strings.TrimSpace(payload)
 	switch {
 	case strings.HasPrefix(p, markerPendingPrefix):
-		return markerPending, time.Time{}
+		at, err := time.Parse(markerTimeLayout, strings.TrimPrefix(p, markerPendingPrefix))
+		if err != nil {
+			return markerPending, time.Time{}
+		}
+		return markerPending, at
 	case strings.HasPrefix(p, markerDonePrefix):
 		at, err := time.Parse(markerTimeLayout, strings.TrimPrefix(p, markerDonePrefix))
 		if err != nil {
@@ -648,10 +654,19 @@ func (s *Store) writeInvalidationMarker(ctx context.Context, key, markerKey stri
 	case err != nil:
 		return fmt.Errorf("store: read invalidation marker: %w", err)
 	default:
-		_, existingAt := parseMarkerPayload(existingPayload)
-		if !existingAt.IsZero() && existingAt.After(markerTime) {
-			// A newer marker already exists: keep it and the later of the
-			// two expiries.
+		existingState, existingAt := parseMarkerPayload(existingPayload)
+		expiresAt, expiresErr := parseTime(existingExpires)
+		live := expiresErr == nil && now.Before(expiresAt)
+		keepExisting := live && !existingAt.IsZero() && existingAt.After(markerTime)
+		if live && !existingAt.IsZero() && existingAt.Equal(markerTime) && pending && existingState == markerPending {
+			// Same-instant pending stays pending: a new start marker must not
+			// reset an in-progress mutation's marker.
+			keepExisting = true
+		}
+		if keepExisting {
+			// A newer (or equivalent pending) marker already exists: keep it
+			// and the later of the two expiries, so an older done marker can
+			// never clear a newer pending one.
 			payload = existingPayload
 			created = existingCreated
 			if existingExpires > expires {
