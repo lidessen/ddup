@@ -1880,6 +1880,9 @@ func TestPlanBlockedItemsRequireForce(t *testing.T) {
 	target := filepath.Join(home, "cache", "alpha")
 	writeFile(t, target, 10)
 	entry := fsEntry("alpha", registry.RiskSafe, "trash", filepath.Dir(target))
+	// A file item below the root is only something Scan would produce with
+	// selectors, so the descriptor selects everything under the cache dir.
+	entry.Primitive.FS.Patterns = []string{"*"}
 	eng := newTestEngine(t, Options{Entries: []registry.Entry{entry}, HomeDir: home})
 
 	item := primitives.Item{
@@ -2008,8 +2011,17 @@ func TestExecuteAuditFailureStopsRun(t *testing.T) {
 	if !strings.Contains(err.Error(), "audit") {
 		t.Errorf("err = %v, want it to mention the audit log", err)
 	}
-	if report == nil || len(report.Problems) == 0 || report.Problems[0].Stage != StageAudit {
+	if report == nil || len(report.Problems) == 0 {
 		t.Fatalf("report problems = %+v", report)
+	}
+	sawAuditProblem := false
+	for _, p := range report.Problems {
+		if p.Stage == StageAudit {
+			sawAuditProblem = true
+		}
+	}
+	if !sawAuditProblem {
+		t.Fatalf("report problems = %+v, want an audit problem", report.Problems)
 	}
 	if report.AuditRecords != 0 {
 		t.Errorf("audit records = %d, want 0", report.AuditRecords)
@@ -2413,5 +2425,140 @@ func TestExecuteCancellationPersistsCompletedWork(t *testing.T) {
 	}
 	if _, err := st.GetScanCache(context.Background(), key); !errors.Is(err, store.ErrCacheMiss) {
 		t.Errorf("scan cache was not invalidated after cancellation: err = %v, want ErrCacheMiss", err)
+	}
+}
+
+func TestScanDoesNotRepopulateSharedStoreCacheAfterOtherEngineExecutes(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	clock := newTestClock()
+	st := openStore(t, home, clock)
+
+	entry := registry.Entry{
+		ID: "gated", Name: "Gated", Kind: registry.KindUpgrade, Category: "test",
+		Risk: registry.RiskSafe, EnabledByDefault: true,
+		Primitive: registry.PrimitiveSpec{Type: registry.PrimitiveCmd, Cmd: &registry.CmdSpec{
+			Probe: &registry.CmdProbeSpec{Command: "probe", Parser: "lines"},
+			Run:   &registry.CmdRunSpec{Command: "run"},
+		}},
+	}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	runner := &probeRunner{run: func(ctx context.Context, cmd primitives.Command) (primitives.ExecOutput, error) {
+		if cmd.Name == "probe" {
+			once.Do(func() { close(entered) })
+			<-release
+			return primitives.ExecOutput{Stdout: []byte("item\n")}, nil
+		}
+		return primitives.ExecOutput{Stdout: []byte("done\n")}, nil
+	}}
+	// Two independent engines: they share only the store, not the in-process
+	// generation map.
+	setA, err := primitives.NewSet(primitives.Dependencies{HomeDir: home, ExecRunner: runner, Store: st})
+	if err != nil {
+		t.Fatalf("NewSet A: %v", err)
+	}
+	setB, err := primitives.NewSet(primitives.Dependencies{HomeDir: home, ExecRunner: runner, Store: st})
+	if err != nil {
+		t.Fatalf("NewSet B: %v", err)
+	}
+	engA := newTestEngine(t, Options{Entries: []registry.Entry{entry}, Primitives: setA, Store: st, HomeDir: home, Now: clock.Now})
+	engB := newTestEngine(t, Options{Entries: []registry.Entry{entry}, Primitives: setB, Store: st, HomeDir: home, Now: clock.Now})
+	key := engA.scanCacheKey(entry, "darwin")
+	if other := engB.scanCacheKey(entry, "darwin"); other != key {
+		t.Fatalf("engines disagree on the cache key: %q vs %q", key, other)
+	}
+
+	type scanOutcome struct {
+		report *ScanReport
+		err    error
+	}
+	done := make(chan scanOutcome, 1)
+	go func() {
+		report, scanErr := engA.Scan(ctx, ScanRequest{UseCache: true})
+		done <- scanOutcome{report: report, err: scanErr}
+	}()
+	<-entered // engine A has snapshotted its start time and is inside the primitive
+
+	item := primitives.Item{ID: "item", Title: "item", Target: "item", Kind: registry.KindUpgrade}
+	scan := &ScanReport{OS: "darwin", Entries: []EntryScan{{
+		Entry:  entry,
+		Status: ScanStatusScanned,
+		Result: &primitives.ScanResult{EntryID: entry.ID, Items: []primitives.Item{item}},
+	}}}
+	plan := mustPlan(t, engB, scan, PlanRequest{})
+	mustExecute(t, engB, plan, ExecuteRequest{}) // mutating: bumps B's generation and marks the shared store
+
+	if _, err := st.GetScanCache(ctx, invalidationKey(key)); err != nil {
+		t.Fatalf("engine B did not record a shared invalidation marker: %v", err)
+	}
+
+	close(release)
+	outcome := <-done
+	if outcome.err != nil {
+		t.Fatalf("Scan: %v", outcome.err)
+	}
+	if outcome.report.Entries[0].Cached {
+		t.Error("scan must not report cached state")
+	}
+	if _, err := st.GetScanCache(ctx, key); !errors.Is(err, store.ErrCacheMiss) {
+		t.Fatalf("engine A repopulated the shared cache after engine B invalidated it: err = %v, want ErrCacheMiss", err)
+	}
+	fresh := mustScan(t, engA, ScanRequest{UseCache: true})
+	if fresh.Entries[0].Cached {
+		t.Error("a later scan must be fresh")
+	}
+}
+
+func TestExecutePersistsAuditAfterLongExecutionWithShortAuditTimeout(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	clock := newTestClock()
+	st := openStore(t, home, clock)
+
+	entry := registry.Entry{
+		ID: "slow", Name: "Slow", Kind: registry.KindUpgrade, Category: "test",
+		Risk: registry.RiskSafe, EnabledByDefault: true,
+		Primitive: registry.PrimitiveSpec{Type: registry.PrimitiveCmd, Cmd: &registry.CmdSpec{
+			Probe: &registry.CmdProbeSpec{Command: "probe", Parser: "lines"},
+			Run:   &registry.CmdRunSpec{Command: "run"},
+		}},
+	}
+	runner := &probeRunner{run: func(ctx context.Context, cmd primitives.Command) (primitives.ExecOutput, error) {
+		if cmd.Name == "probe" {
+			return primitives.ExecOutput{Stdout: []byte("item\n")}, nil
+		}
+		// The execution outlives the persistence deadline.
+		time.Sleep(80 * time.Millisecond)
+		return primitives.ExecOutput{Stdout: []byte("done\n")}, nil
+	}}
+	set, err := primitives.NewSet(primitives.Dependencies{HomeDir: home, ExecRunner: runner, Store: st})
+	if err != nil {
+		t.Fatalf("NewSet: %v", err)
+	}
+	eng := newTestEngine(t, Options{Entries: []registry.Entry{entry}, Primitives: set, Store: st, HomeDir: home, Now: clock.Now})
+	eng.auditTimeout = 10 * time.Millisecond
+
+	scan := mustScan(t, eng, ScanRequest{UseCache: true})
+	key := eng.scanCacheKey(entry, scan.OS)
+	if _, err := st.GetScanCache(ctx, key); err != nil {
+		t.Fatalf("scan cache not populated: %v", err)
+	}
+	plan := mustPlan(t, eng, scan, PlanRequest{})
+
+	report := mustExecute(t, eng, plan, ExecuteRequest{})
+	if len(report.Problems) != 0 {
+		t.Fatalf("persistence problems = %+v, want none", report.Problems)
+	}
+	if report.AuditRecords != 1 || report.Entries[0].Status != ExecStatusExecuted {
+		t.Fatalf("report = %+v", report)
+	}
+	audit := auditByEntry(t, st)
+	if len(audit["slow"]) != 1 || audit["slow"][0].Status != primitives.StatusOK {
+		t.Fatalf("audit = %+v, want the completed item", audit)
+	}
+	if _, err := st.GetScanCache(ctx, key); !errors.Is(err, store.ErrCacheMiss) {
+		t.Errorf("scan cache was not invalidated: err = %v, want ErrCacheMiss", err)
 	}
 }

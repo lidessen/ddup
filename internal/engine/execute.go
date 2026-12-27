@@ -139,10 +139,18 @@ type executeRun struct {
 	audit    *auditWriter
 	problems *problemCollector
 	osName   string
-	// auditCtx is a bounded context detached from the run context. Audit
-	// writes and cache invalidation for work that already mutated state must
-	// complete even when the caller cancels mid-execution.
-	auditCtx context.Context
+	// parentCtx is the caller's context. Persistence never uses it directly:
+	// each persistence step gets its own bounded, detached context created at
+	// the moment it runs, so cancellation cannot drop an audit trail and a
+	// long execution cannot eat into the persistence deadline.
+	parentCtx context.Context
+}
+
+// persist runs fn with a fresh bounded context detached from the run context.
+func (r *executeRun) persist(fn func(context.Context)) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.parentCtx), r.engine.auditTimeout)
+	defer cancel()
+	fn(ctx)
 }
 
 // Execute runs a plan.
@@ -217,9 +225,6 @@ func (e *Engine) Execute(ctx context.Context, plan *Plan, req ExecuteRequest) (r
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	auditCtx, auditCancel := context.WithTimeout(context.WithoutCancel(ctx), auditTimeout)
-	defer auditCancel()
-
 	audit := &auditWriter{store: e.store}
 	audit.onError = func(auditErr error) {
 		problems.add(Problem{Stage: StageAudit, Err: auditErr})
@@ -227,15 +232,15 @@ func (e *Engine) Execute(ctx context.Context, plan *Plan, req ExecuteRequest) (r
 	}
 
 	run := &executeRun{
-		engine:   e,
-		dryRun:   dryRun,
-		req:      req,
-		confirm:  newConfirmation(req.ConfirmDestructive, req.ConfirmCaution, req.ConfirmedEntryIDs, req.RequireCautionConfirmation),
-		emit:     newProgressEmitter(req.OnProgress, PhaseExecute, e.now, len(planned)),
-		audit:    audit,
-		problems: problems,
-		osName:   osName,
-		auditCtx: auditCtx,
+		engine:    e,
+		dryRun:    dryRun,
+		req:       req,
+		confirm:   newConfirmation(req.ConfirmDestructive, req.ConfirmCaution, req.ConfirmedEntryIDs, req.RequireCautionConfirmation),
+		emit:      newProgressEmitter(req.OnProgress, PhaseExecute, e.now, len(planned)),
+		audit:     audit,
+		problems:  problems,
+		osName:    osName,
+		parentCtx: ctx,
 	}
 	run.emit.started()
 
@@ -366,19 +371,25 @@ func (r *executeRun) entry(ctx context.Context, pe PlannedEntry, entry registry.
 	if !allowed {
 		out.Status = ExecStatusBlocked
 		out.Reason = reason
-		for _, pi := range selectedPlanned {
-			r.recordItem(entry, mode, pi.Item, "", primitives.StatusBlocked, reason, 0, "", "")
-		}
+		r.persist(func(pctx context.Context) {
+			for _, pi := range selectedPlanned {
+				r.recordItem(pctx, entry, mode, pi.Item, "", primitives.StatusBlocked, reason, 0, "", "")
+			}
+		})
 		r.emit.entrySkipped(entry, reason)
 		return out
 	}
 
-	for _, pi := range blocked {
-		reason := pi.BlockReason
-		if reason == "" {
-			reason = blockReasonFor(pi.Item)
-		}
-		r.recordItem(entry, mode, pi.Item, "", primitives.StatusBlocked, reason, 0, "", "")
+	if len(blocked) > 0 {
+		r.persist(func(pctx context.Context) {
+			for _, pi := range blocked {
+				itemReason := pi.BlockReason
+				if itemReason == "" {
+					itemReason = blockReasonFor(pi.Item)
+				}
+				r.recordItem(pctx, entry, mode, pi.Item, "", primitives.StatusBlocked, itemReason, 0, "", "")
+			}
+		})
 	}
 	if len(executable) == 0 {
 		out.Status = ExecStatusSkipped
@@ -399,44 +410,55 @@ func (r *executeRun) entry(ctx context.Context, pe PlannedEntry, entry registry.
 		SelectedItemIDs: selectedIDs,
 	}
 	// From here on the entry may mutate state: every scan snapshot taken so
-	// far for this cache key is stale and must not be written back.
+	// far for this cache key is stale and must not be written back. The
+	// shared store records the invalidation too, so engines that do not share
+	// this process's generation map see it as well.
 	if !r.dryRun && e.store != nil {
-		e.bumpGeneration(e.scanCacheKey(entry, r.osName))
+		key := e.scanCacheKey(entry, r.osName)
+		e.bumpGeneration(key)
+		r.persist(func(pctx context.Context) {
+			if err := e.markInvalidation(pctx, key); err != nil {
+				r.problems.add(Problem{Stage: StageCacheInvalidation, EntryID: entry.ID, Err: err})
+			}
+		})
 	}
 	res, execErr := prim.Execute(ctx, entry, executable, opts)
 
 	// A primitive may return a partial result together with an error (for
 	// example cancellation after the first item already mutated disk). Every
-	// completed item is audited and the cache is invalidated regardless.
-	if res != nil {
-		out.Results = res.Results
-		out.BytesReclaimed = res.BytesReclaimed
-		out.Diagnostics = res.Diagnostics
-		for _, itemResult := range res.Results {
-			r.recordResult(entry, mode, itemResult)
+	// completed item is audited and the cache is invalidated regardless, with
+	// a fresh bounded context created only now so a long execution cannot
+	// consume the persistence deadline.
+	r.persist(func(pctx context.Context) {
+		if res != nil {
+			out.Results = res.Results
+			out.BytesReclaimed = res.BytesReclaimed
+			out.Diagnostics = res.Diagnostics
+			for _, itemResult := range res.Results {
+				r.recordResult(pctx, entry, mode, itemResult)
+			}
 		}
-	}
+		switch {
+		case execErr != nil && len(out.Results) == 0:
+			r.recordItem(pctx, entry, mode, primitives.Item{ID: entry.ID, Title: entry.Name},
+				intendedAction(entry, primitives.Item{}, mode), primitives.StatusFailed, execErr.Error(), 0, "", "")
+		case execErr == nil && len(out.Results) == 0:
+			status := primitives.StatusOK
+			if r.dryRun {
+				status = primitives.StatusDryRun
+			}
+			r.recordItem(pctx, entry, mode, primitives.Item{ID: entry.ID, Title: entry.Name},
+				intendedAction(entry, primitives.Item{}, mode), status, "", 0, "", "")
+		}
+		r.invalidateCache(pctx, entry)
+	})
+
 	if execErr != nil {
 		out.Status = ExecStatusFailed
 		out.Error = execErr.Error()
-		if len(out.Results) == 0 {
-			r.recordItem(entry, mode, primitives.Item{ID: entry.ID, Title: entry.Name, Target: ""},
-				intendedAction(entry, primitives.Item{}, mode), primitives.StatusFailed, execErr.Error(), 0, "", "")
-		}
-		r.invalidateCache(entry)
 		r.emit.entryFailed(entry, out.Error)
 		return out
 	}
-	if len(out.Results) == 0 {
-		status := primitives.StatusOK
-		if r.dryRun {
-			status = primitives.StatusDryRun
-		}
-		r.recordItem(entry, mode, primitives.Item{ID: entry.ID, Title: entry.Name},
-			intendedAction(entry, primitives.Item{}, mode), status, "", 0, "", "")
-	}
-	r.invalidateCache(entry)
-
 	if r.dryRun {
 		out.Status = ExecStatusDryRun
 		r.emit.entryCompleted(entry, out.EstimatedBytes, false, "dry run")
@@ -451,27 +473,30 @@ func (r *executeRun) entry(ctx context.Context, pe PlannedEntry, entry registry.
 func (r *executeRun) failEntry(entry registry.Entry, out EntryExecution, mode safety.DeletionMode, err error) EntryExecution {
 	out.Status = ExecStatusFailed
 	out.Error = err.Error()
-	r.recordItem(entry, mode, primitives.Item{ID: entry.ID, Title: entry.Name},
-		intendedAction(entry, primitives.Item{}, mode), primitives.StatusFailed, out.Error, 0, "", "")
+	r.persist(func(pctx context.Context) {
+		r.recordItem(pctx, entry, mode, primitives.Item{ID: entry.ID, Title: entry.Name},
+			intendedAction(entry, primitives.Item{}, mode), primitives.StatusFailed, out.Error, 0, "", "")
+	})
 	r.emit.entryFailed(entry, out.Error)
 	return out
 }
 
 // invalidateCache drops the entry's scan cache after a mutating execution so
-// later scans never serve pre-cleanup state. It uses the bounded, non-canceled
-// audit context so cancellation cannot leave stale state behind.
-func (r *executeRun) invalidateCache(entry registry.Entry) {
+// later scans never serve pre-cleanup state, and records the invalidation in
+// the shared store. It runs with the caller's bounded, non-canceled context so
+// cancellation cannot leave stale state behind.
+func (r *executeRun) invalidateCache(ctx context.Context, entry registry.Entry) {
 	e := r.engine
 	if r.dryRun || e.store == nil {
 		return
 	}
 	key := e.scanCacheKey(entry, r.osName)
-	if err := e.invalidateScanCache(r.auditCtx, key); err != nil {
+	if err := e.invalidateScanCache(ctx, key); err != nil {
 		r.problems.add(Problem{Stage: StageCacheInvalidation, EntryID: entry.ID, Err: err})
 	}
 }
 
-func (r *executeRun) recordResult(entry registry.Entry, mode safety.DeletionMode, res primitives.ItemResult) {
+func (r *executeRun) recordResult(ctx context.Context, entry registry.Entry, mode safety.DeletionMode, res primitives.ItemResult) {
 	action := res.Action
 	if action == "" {
 		action = intendedAction(entry, res.Item, mode)
@@ -480,13 +505,13 @@ func (r *executeRun) recordResult(entry registry.Entry, mode safety.DeletionMode
 	if bytes < 0 {
 		bytes = 0
 	}
-	r.recordItem(entry, mode, res.Item, action, res.Status, res.Error, bytes, res.TrashPath, res.Output)
+	r.recordItem(ctx, entry, mode, res.Item, action, res.Status, res.Error, bytes, res.TrashPath, res.Output)
 }
 
-// recordItem appends one audit row. Audit writes always use the bounded,
-// non-canceled audit context: a mutation that already happened must be
-// recorded even when the run itself was cancelled.
-func (r *executeRun) recordItem(entry registry.Entry, mode safety.DeletionMode, item primitives.Item, action, status, errMsg string, bytes int64, trashPath, output string) {
+// recordItem appends one audit row with the caller's bounded, non-canceled
+// context: a mutation that already happened must be recorded even when the run
+// itself was cancelled.
+func (r *executeRun) recordItem(ctx context.Context, entry registry.Entry, mode safety.DeletionMode, item primitives.Item, action, status, errMsg string, bytes int64, trashPath, output string) {
 	target := item.Target
 	if target == "" {
 		target = item.ID
@@ -500,7 +525,7 @@ func (r *executeRun) recordItem(entry registry.Entry, mode safety.DeletionMode, 
 		r.audit.fail(err)
 		return
 	}
-	r.audit.record(r.auditCtx, store.AuditRecord{
+	r.audit.record(ctx, store.AuditRecord{
 		EntryID:        entry.ID,
 		Kind:           string(entry.Kind),
 		Action:         action,

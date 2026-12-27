@@ -204,33 +204,65 @@ func (p *appBundlePrimitive) hasMASReceipt(bundlePath string) (bool, error) {
 	return !info.IsDir(), nil
 }
 
-func caskTokenFromPath(p string) string {
-	if strings.TrimSpace(p) == "" {
-		return ""
-	}
-	parts := strings.Split(filepath.ToSlash(filepath.Clean(p)), "/")
-	for i := 0; i+1 < len(parts); i++ {
-		if parts[i] == "Caskroom" && parts[i+1] != "" {
-			return parts[i+1]
+// caskTokenUnderRoot returns the Cask token directory when path lies below one
+// of the declared Caskroom roots. Only declared roots count: a path that merely
+// contains a "Caskroom" component somewhere else is never treated as a Cask.
+func caskTokenUnderRoot(roots []string, path string) string {
+	clean := filepath.Clean(path)
+	for _, root := range roots {
+		if strings.EqualFold(root, clean) || !underPathFold(root, clean) {
+			continue
 		}
+		rel, err := filepath.Rel(root, clean)
+		if err != nil {
+			continue
+		}
+		parts := strings.Split(filepath.ToSlash(rel), "/")
+		if len(parts) == 0 || parts[0] == "" || parts[0] == "." || parts[0] == ".." {
+			continue
+		}
+		return parts[0]
 	}
 	return ""
 }
 
-// detectBrewCask finds a Homebrew Cask association from symlink targets into a
-// Caskroom/<token>/... layout, or by matching installed bundle identifiers in
-// the descriptor's read-only caskroom_paths. Search locations are declarative:
-// this package never guesses a Homebrew prefix.
+// caskroomRoots expands and resolves the descriptor's declared Caskroom
+// directories.
+func (p *appBundlePrimitive) caskroomRoots(caskroomPaths []string) []string {
+	var roots []string
+	for _, raw := range caskroomPaths {
+		expanded, err := p.deps.Guard.Expand(raw)
+		if err != nil {
+			continue
+		}
+		assessment, err := p.deps.Guard.Assess(expanded)
+		if err != nil {
+			continue
+		}
+		roots = append(roots, assessment.Resolved)
+	}
+	return roots
+}
+
+// detectBrewCask finds a Homebrew Cask association for a bundle that lives in
+// (or symlinks into) one of the descriptor's declared caskroom_paths, or by
+// matching installed bundle identifiers inside those declared roots. Search
+// locations are strictly declarative: this package never guesses a Homebrew
+// prefix and never treats an undeclared "Caskroom" directory as one.
 func (p *appBundlePrimitive) detectBrewCask(ctx context.Context, entry registry.Entry, bundlePath, bundleID string, caskroomPaths []string, addDiag func(Diagnostic)) (string, error) {
-	if token := caskTokenFromPath(bundlePath); token != "" {
+	roots := p.caskroomRoots(caskroomPaths)
+	if len(roots) == 0 {
+		return "", nil
+	}
+	if token := caskTokenUnderRoot(roots, bundlePath); token != "" {
 		return token, nil
 	}
 	if resolved, err := filepath.EvalSymlinks(bundlePath); err == nil {
-		if token := caskTokenFromPath(resolved); token != "" {
+		if token := caskTokenUnderRoot(roots, resolved); token != "" {
 			return token, nil
 		}
 	}
-	if len(caskroomPaths) == 0 || bundleID == "" {
+	if bundleID == "" {
 		return "", nil
 	}
 	return p.caskFromCaskroomPaths(ctx, entry, caskroomPaths, bundleID, addDiag)

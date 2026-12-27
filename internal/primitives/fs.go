@@ -132,7 +132,7 @@ func (p *fsPrimitive) Scan(ctx context.Context, entry registry.Entry) (*ScanResu
 			continue
 		}
 		if !hasSelectors(spec) {
-			if root, protected := p.protectedDescendant(expanded); protected {
+			if root, protected := protectedDescendant(p.deps.Guard, expanded); protected {
 				addDiag(protectedDescendantDiagnostic(entry, expanded, root))
 				continue
 			}
@@ -189,7 +189,7 @@ func (p *fsPrimitive) considerGlobMatch(ctx context.Context, entry registry.Entr
 		return
 	}
 	if isDir {
-		if root, protected := p.protectedDescendant(target); protected {
+		if root, protected := protectedDescendant(p.deps.Guard, target); protected {
 			addDiag(protectedDescendantDiagnostic(entry, target, root))
 			return
 		}
@@ -289,7 +289,7 @@ func (p *fsPrimitive) walkRoot(ctx context.Context, entry registry.Entry, spec *
 		}
 		size := info.Size()
 		if isDir {
-			if root, protected := p.protectedDescendant(current); protected {
+			if root, protected := protectedDescendant(p.deps.Guard, current); protected {
 				addDiag(protectedDescendantDiagnostic(entry, current, root))
 				return filepath.SkipDir
 			}
@@ -388,24 +388,6 @@ func (p *fsPrimitive) expandGlob(entry registry.Entry, pattern string, addDiag f
 	}
 	sort.Strings(matches)
 	return matches
-}
-
-// protectedDescendant reports the first protected root (core or user-configured
-// extra_protected_paths) that lies inside dir. Trashing or removing dir would
-// take that root with it, so whole-directory operations on dir are refused.
-func (p *fsPrimitive) protectedDescendant(dir string) (string, bool) {
-	roots := append(p.deps.Guard.ExactProtectedRoots(), p.deps.Guard.SubtreeProtectedRoots()...)
-	for _, variant := range scopeVariants(dir) {
-		for _, root := range roots {
-			if root == string(filepath.Separator) {
-				continue
-			}
-			if !strings.EqualFold(variant, root) && underPathFold(variant, root) {
-				return root, true
-			}
-		}
-	}
-	return "", false
 }
 
 func protectedDescendantDiagnostic(entry registry.Entry, dir, root string) Diagnostic {
@@ -528,7 +510,7 @@ func (p *fsPrimitive) executeItem(ctx context.Context, entry registry.Entry, it 
 		return r
 	}
 	if info, statErr := os.Lstat(target); statErr == nil && info.IsDir() {
-		if root, protected := p.protectedDescendant(target); protected {
+		if root, protected := protectedDescendant(p.deps.Guard, target); protected {
 			r.Status = StatusBlocked
 			r.Error = fmt.Sprintf("directory %q contains protected path %q", target, root)
 			addDiag(protectedDescendantDiagnostic(entry, target, root))

@@ -690,8 +690,9 @@ func TestGitReadOnlyInvocationsUseNoOptionalLocks(t *testing.T) {
 			return ExecOutput{}, exitErr(1, "", "")
 		case strings.Contains(args, "symbolic-ref --quiet --short HEAD"):
 			return ExecOutput{Stdout: []byte("main\n")}, nil
-		case strings.Contains(args, "rev-parse --abbrev-ref --symbolic-full-name @{u}"):
-			return ExecOutput{}, exitErr(128, "", "no upstream")
+		case strings.Contains(args, "rev-parse --symbolic-full-name @{u}"):
+			// A local-branch upstream must not be mistaken for a remote one.
+			return ExecOutput{Stdout: []byte("refs/heads/main\n")}, nil
 		case strings.Contains(args, "rev-parse --git-common-dir"):
 			return ExecOutput{Stdout: []byte(filepath.Join(repo, ".git") + "\n")}, nil
 		case strings.Contains(args, "rev-parse HEAD"):
@@ -776,4 +777,171 @@ func TestGitWorktreeExecuteCancellationReturnsCompletedResults(t *testing.T) {
 	if pathExists(wtOne) || !pathExists(wtTwo) {
 		t.Error("unexpected worktree state after cancellation")
 	}
+}
+
+func TestGitWorktreeProtectedDescendantBlocksScanAndExecute(t *testing.T) {
+	home := t.TempDir()
+	workspaces := filepath.Join(home, "workspaces")
+	repo := filepath.Join(workspaces, "repo")
+	initTestRepo(t, repo)
+	wt := filepath.Join(workspaces, "wt")
+	addWorktree(t, repo, "feature/keep", wt)
+	keep := filepath.Join(wt, "keep")
+	commitInWorktree(t, wt, filepath.Join("keep", "secret.txt"), "secret\n", "add keep")
+	// Fast-forward main so the worktree is clean, merged, and has nothing
+	// unpushed: the protected descendant is then the only block reason.
+	gitTest(t, repo, "merge", "--ff-only", "feature/keep")
+
+	set := newTestSetAt(t, home, withGuard(t, keep))
+	ctx := context.Background()
+	entry := gitEntry("worktrees", &registry.GitWorktreeSpec{Paths: []string{"~/workspaces"}, Command: "remove-and-prune"})
+
+	scan, err := set.gitWorktree.Scan(ctx, entry)
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	item, ok := itemByID(scan.Items, resolvedPath(t, wt))
+	if !ok || !item.Blocked || !strings.Contains(item.BlockReason, "protected path") {
+		t.Fatalf("scan item = %+v ok=%v, want blocked for a protected descendant", item, ok)
+	}
+	if !hasDiagnostic(scan.Diagnostics, CodePathProtected) {
+		t.Errorf("scan diagnostics = %+v, want %s", scan.Diagnostics, CodePathProtected)
+	}
+
+	for _, opts := range []ExecuteOptions{{}, {Force: true}} {
+		res, err := set.gitWorktree.Execute(ctx, entry, scan.Items, opts)
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		r, _ := resultByID(res.Results, item.ID)
+		if r.Status != StatusBlocked || !strings.Contains(r.Error, "protected path") {
+			t.Fatalf("execute result (%+v) = %+v, want blocked for a protected descendant", opts, r)
+		}
+		if !hasDiagnostic(res.Diagnostics, CodePathProtected) {
+			t.Errorf("execute diagnostics = %+v, want %s", res.Diagnostics, CodePathProtected)
+		}
+	}
+	if !pathExists(filepath.Join(keep, "secret.txt")) || !pathExists(wt) {
+		t.Error("worktree containing a protected path was removed")
+	}
+}
+
+func TestGitWorktreeLocalUpstreamIsNotTreatedAsPushed(t *testing.T) {
+	set, home, _ := newTestSet(t)
+	ctx := context.Background()
+	workspaces := filepath.Join(home, "workspaces")
+	repo := filepath.Join(workspaces, "repo")
+	initTestRepo(t, repo)
+
+	remote := filepath.Join(t.TempDir(), "remote.git")
+	if err := os.MkdirAll(remote, 0o755); err != nil {
+		t.Fatalf("MkdirAll(remote): %v", err)
+	}
+	gitTest(t, remote, "init", "--bare", "-b", "main")
+	gitTest(t, repo, "remote", "add", "origin", remote)
+	gitTest(t, repo, "push", "-u", "origin", "main")
+
+	wt := filepath.Join(workspaces, "wt")
+	addWorktree(t, repo, "feature/local-up", wt)
+	commitInWorktree(t, wt, "local.txt", "local\n", "local commit")
+	gitTest(t, repo, "merge", "--no-ff", "-m", "merge feature/local-up", "feature/local-up")
+	// The upstream is the LOCAL branch main, not a remote-tracking ref.
+	gitTest(t, wt, "branch", "--set-upstream-to=main")
+	if up := gitTest(t, wt, "rev-parse", "--symbolic-full-name", "@{u}"); up != "refs/heads/main" {
+		t.Fatalf("upstream = %q, want refs/heads/main", up)
+	}
+
+	wtPath := resolvedPath(t, wt)
+	dirty, unpushed, err := set.gitWorktree.verifyWorktreeState(ctx, repo, wtPath, "main")
+	if err != nil {
+		t.Fatalf("verifyWorktreeState: %v", err)
+	}
+	if dirty || !unpushed {
+		t.Fatalf("dirty=%v unpushed=%v, want a clean worktree whose commits are missing from the remote", dirty, unpushed)
+	}
+
+	entry := gitEntry("worktrees", &registry.GitWorktreeSpec{Paths: []string{"~/workspaces"}, Command: "remove-and-prune"})
+	item := Item{ID: wtPath, Target: wtPath, Metadata: map[string]string{"repo": repo}}
+	res, err := set.gitWorktree.Execute(ctx, entry, []Item{item}, ExecuteOptions{})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if res.Results[0].Status != StatusBlocked || !strings.Contains(res.Results[0].Error, "unpushed commits") {
+		t.Fatalf("result = %+v, want blocked for unpushed commits", res.Results[0])
+	}
+	if !pathExists(wt) {
+		t.Fatal("worktree with commits missing from the remote was removed")
+	}
+
+	gitTest(t, repo, "push", "origin", "feature/local-up")
+	dirty, unpushed, err = set.gitWorktree.verifyWorktreeState(ctx, repo, wtPath, "main")
+	if err != nil {
+		t.Fatalf("verifyWorktreeState after push: %v", err)
+	}
+	if dirty || unpushed {
+		t.Fatalf("after push dirty=%v unpushed=%v, want clean", dirty, unpushed)
+	}
+}
+
+func TestGitWorktreePruneRequiresOwningRepository(t *testing.T) {
+	set, home, _ := newTestSet(t)
+	ctx := context.Background()
+	workspaces := filepath.Join(home, "workspaces")
+	repoA := filepath.Join(workspaces, "repo-a")
+	initTestRepo(t, repoA)
+	repoB := filepath.Join(workspaces, "repo-b")
+	initTestRepo(t, repoB)
+
+	wtA := filepath.Join(workspaces, "wt-a")
+	addWorktree(t, repoA, "feature/a", wtA)
+	if err := os.RemoveAll(wtA); err != nil {
+		t.Fatalf("RemoveAll: %v", err)
+	}
+	entry := gitEntry("worktrees", &registry.GitWorktreeSpec{Paths: []string{"~/workspaces"}, Command: "prune"})
+	target := resolvedPath(t, wtA)
+
+	t.Run("repository that does not own the worktree", func(t *testing.T) {
+		item := Item{ID: target, Target: target, Metadata: map[string]string{"repo": repoB}}
+		res, err := set.gitWorktree.Execute(ctx, entry, []Item{item}, ExecuteOptions{})
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if res.Results[0].Status != StatusBlocked || !strings.Contains(res.Results[0].Error, "does not list") {
+			t.Fatalf("result = %+v, want blocked because repo-b does not own the worktree", res.Results[0])
+		}
+		if list := gitTest(t, repoA, "worktree", "list", "--porcelain"); !strings.Contains(list, "prunable") {
+			t.Errorf("repo-a metadata was pruned through repo-b:\n%s", list)
+		}
+	})
+
+	t.Run("existing checkout must resolve its repository live", func(t *testing.T) {
+		plain := filepath.Join(workspaces, "plain-dir")
+		writeTestFile(t, filepath.Join(plain, "file.txt"), "data")
+		item := Item{ID: plain, Target: plain, Metadata: map[string]string{"repo": repoA}}
+		res, err := set.gitWorktree.Execute(ctx, entry, []Item{item}, ExecuteOptions{})
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if res.Results[0].Status != StatusFailed {
+			t.Fatalf("result = %+v, want a failure instead of falling back to metadata", res.Results[0])
+		}
+		if !pathExists(filepath.Join(plain, "file.txt")) {
+			t.Error("plain directory was mutated")
+		}
+	})
+
+	t.Run("owning repository prunes", func(t *testing.T) {
+		item := Item{ID: target, Target: target, Metadata: map[string]string{"repo": repoA}}
+		res, err := set.gitWorktree.Execute(ctx, entry, []Item{item}, ExecuteOptions{})
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if res.Results[0].Status != StatusOK {
+			t.Fatalf("result = %+v, want pruned", res.Results[0])
+		}
+		list := gitTest(t, repoA, "worktree", "list", "--porcelain")
+		if strings.Contains(list, filepath.Base(wtA)) && strings.Contains(list, "prunable") {
+			t.Errorf("repo-a metadata still lists the prunable worktree:\n%s", list)
+		}
+	})
 }

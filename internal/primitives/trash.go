@@ -5,22 +5,26 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 )
 
 // trashMu serializes Trash destination reservation inside this process: the
 // monotonic "name", "name 2", "name 3", ... candidates are handed out one at a
-// time. Regular files and symlinks additionally claim their destination with
-// an atomic operation (hard link, O_EXCL create, or symlink), so concurrent
-// workers in this process and concurrent DDUP processes can never overwrite an
-// earlier trashed file. Directories cannot be claimed that way portably; their
-// rename refuses an occupied destination, and an existing name is detected
-// before the rename.
+// time. On macOS every file type is additionally moved with an atomic
+// RENAME_EXCL rename; elsewhere regular files are hard-linked into an
+// atomically claimed name and symlinks claim the name with an exclusive create,
+// while directories get a process-unique suffix.
 var trashMu sync.Mutex
+
+// trashSeq feeds the process-unique directory names used on platforms without
+// an exclusive rename.
+var trashSeq atomic.Uint64
 
 // moveToTrash moves target into the configured Trash directory using a
 // collision-safe Finder-like unique name. Cross-device moves fall back to a
@@ -63,12 +67,15 @@ func (p *fsPrimitive) moveToTrash(ctx context.Context, target string) (string, e
 		return "", fmt.Errorf("primitives: create trash directory %q: %w", trashDir, err)
 	}
 
+	// Without an exclusive rename a directory move cannot refuse an occupied
+	// destination portably, so directories get a process-unique name instead.
+	unique := !exclusiveRenameSupported && info.IsDir()
 	name := filepath.Base(cleanTarget)
 	for attempt := 0; attempt < maxCollisionAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		dest := filepath.Join(trashDir, trashCandidateName(name, attempt))
+		dest := filepath.Join(trashDir, trashCandidateName(name, attempt, unique))
 		err := p.trashInto(ctx, cleanTarget, dest, info)
 		if err == nil {
 			return dest, nil
@@ -81,8 +88,15 @@ func (p *fsPrimitive) moveToTrash(ctx context.Context, target string) (string, e
 	return "", fmt.Errorf("primitives: unable to find unique trash destination for %q", name)
 }
 
-// trashCandidateName returns "name.ext", "name 2.ext", "name 3.ext", ...
-func trashCandidateName(name string, attempt int) string {
+// trashCandidateName returns "name.ext", "name 2.ext", "name 3.ext", ... or,
+// when unique is set, a name suffixed with the PID, a monotonic counter, and
+// random bits so it cannot collide with another worker's candidate.
+func trashCandidateName(name string, attempt int, unique bool) string {
+	if unique {
+		ext := filepath.Ext(name)
+		stem := strings.TrimSuffix(name, ext)
+		return fmt.Sprintf("%s %d-%d-%08x%s", stem, os.Getpid(), trashSeq.Add(1), rand.Uint32(), ext)
+	}
 	if attempt == 0 {
 		return name
 	}
@@ -99,6 +113,22 @@ var errTrashNameTaken = fmt.Errorf("trash destination is already taken: %w", os.
 // the next candidate name.
 func (p *fsPrimitive) trashInto(ctx context.Context, src, dest string, info os.FileInfo) error {
 	mode := info.Mode()
+	if exclusiveRenameSupported {
+		err := renameExclusive(src, dest)
+		switch {
+		case err == nil:
+			return nil
+		case errors.Is(err, os.ErrExist):
+			return fmt.Errorf("%w: %v", errTrashNameTaken, err)
+		case errors.Is(err, syscall.EXDEV):
+			return p.copyAcrossDevices(ctx, src, dest)
+		case exclusiveRenameUnavailable(err):
+			// This filesystem does not implement RENAME_EXCL; fall through to
+			// the portable path.
+		default:
+			return fmt.Errorf("primitives: move %q to trash: %w", src, err)
+		}
+	}
 	switch {
 	case mode.IsRegular():
 		err := os.Link(src, dest)
@@ -123,11 +153,6 @@ func (p *fsPrimitive) trashInto(ctx context.Context, src, dest string, info os.F
 		}
 		return p.renameOrCopy(ctx, src, dest, true)
 	case mode.IsDir():
-		// A directory can be neither hard-linked nor renamed onto an existing
-		// name on every platform (macOS refuses with EEXIST), so the name is
-		// chosen under trashMu, an existing name is detected up front, and an
-		// occupied destination still makes the rename fail instead of
-		// overwriting a non-empty directory.
 		if _, statErr := os.Lstat(dest); statErr == nil {
 			return fmt.Errorf("%w: %s", errTrashNameTaken, dest)
 		} else if !errors.Is(statErr, os.ErrNotExist) {
@@ -142,9 +167,18 @@ func (p *fsPrimitive) trashInto(ctx context.Context, src, dest string, info os.F
 	}
 }
 
-// renameOrCopy moves src onto dest, falling back to an exclusive copy when the
-// Trash is on another device. reserved reports whether dest was claimed by
-// reserveTrashDest and may therefore be replaced or removed by this call.
+// exclusiveRenameUnavailable reports whether RENAME_EXCL is not implemented by
+// the underlying filesystem.
+func exclusiveRenameUnavailable(err error) bool {
+	return errors.Is(err, syscall.ENOTSUP) ||
+		errors.Is(err, syscall.EINVAL) ||
+		errors.Is(err, syscall.ENOSYS)
+}
+
+// renameOrCopy moves src onto dest with a plain rename, falling back to an
+// exclusive copy when the Trash is on another device. reserved reports whether
+// dest was claimed by reserveTrashDest and may therefore be replaced or
+// removed by this call.
 func (p *fsPrimitive) renameOrCopy(ctx context.Context, src, dest string, reserved bool) error {
 	if err := os.Rename(src, dest); err == nil {
 		return nil
@@ -156,19 +190,30 @@ func (p *fsPrimitive) renameOrCopy(ctx context.Context, src, dest string, reserv
 		}
 		return fmt.Errorf("primitives: move %q to trash: %w", src, err)
 	}
-	// Cross-device: release our own reservation, then copy into the claimed
-	// name. The source survives any copy failure, and a partially copied
-	// destination is cleaned up.
 	if reserved {
 		if err := os.RemoveAll(dest); err != nil {
 			return fmt.Errorf("primitives: release reserved trash destination %q: %w", dest, err)
 		}
 	}
-	if err := copyTree(ctx, src, dest); err != nil {
+	return p.copyAcrossDevices(ctx, src, dest)
+}
+
+// copyAcrossDevices copies src to dest when the Trash is on another device.
+// Only a destination this call actually claimed is ever cleaned up; a name
+// that belongs to another writer is left untouched and reported as taken.
+func (p *fsPrimitive) copyAcrossDevices(ctx context.Context, src, dest string) error {
+	claimed, err := copyTree(ctx, src, dest)
+	if err != nil {
+		if !claimed {
+			if errors.Is(err, os.ErrExist) {
+				return err
+			}
+			return fmt.Errorf("primitives: move %q to trash across devices: %w", src, err)
+		}
+		_ = os.RemoveAll(dest)
 		if errors.Is(err, os.ErrExist) {
 			return err
 		}
-		_ = os.RemoveAll(dest)
 		return fmt.Errorf("primitives: move %q to trash across devices: %w", src, err)
 	}
 	if err := os.RemoveAll(src); err != nil {
@@ -218,58 +263,62 @@ func linkUnsupported(err error) bool {
 
 // copyTree recursively copies src to dst without following symlinks. Every
 // destination is created exclusively, so an occupied name fails with
-// os.ErrExist instead of overwriting.
-func copyTree(ctx context.Context, src, dst string) error {
+// os.ErrExist instead of overwriting. claimed reports whether this call
+// created dst; callers must only clean up a destination they claimed.
+func copyTree(ctx context.Context, src, dst string) (claimed bool, err error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return false, err
 	}
 	info, err := os.Lstat(src)
 	if err != nil {
-		return err
+		return false, err
 	}
 	mode := info.Mode()
 	switch {
 	case mode&os.ModeSymlink != 0:
 		link, err := os.Readlink(src)
 		if err != nil {
-			return err
+			return false, err
 		}
-		return os.Symlink(link, dst)
+		if err := os.Symlink(link, dst); err != nil {
+			return false, err
+		}
+		return true, nil
 	case mode.IsDir():
 		if err := os.Mkdir(dst, mode.Perm()|0o700); err != nil {
-			return err
+			return false, err
 		}
 		entries, err := os.ReadDir(src)
 		if err != nil {
-			return err
+			return true, err
 		}
 		for _, entry := range entries {
-			if err := copyTree(ctx, filepath.Join(src, entry.Name()), filepath.Join(dst, entry.Name())); err != nil {
-				return err
+			if _, err := copyTree(ctx, filepath.Join(src, entry.Name()), filepath.Join(dst, entry.Name())); err != nil {
+				return true, err
 			}
 		}
 		_ = os.Chtimes(dst, info.ModTime(), info.ModTime())
-		return nil
+		return true, nil
 	case mode.IsRegular():
 		in, err := os.Open(src)
 		if err != nil {
-			return err
+			return false, err
 		}
 		defer in.Close()
 		out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode.Perm())
 		if err != nil {
-			return err
+			return false, err
 		}
 		if _, err := io.Copy(out, in); err != nil {
 			out.Close()
-			return err
+			return true, err
 		}
 		if err := out.Close(); err != nil {
-			return err
+			return true, err
 		}
 		_ = os.Chtimes(dst, info.ModTime(), info.ModTime())
-		return nil
+		return true, nil
 	default:
-		return fmt.Errorf("unsupported file type %s", mode.Type())
+		return false, fmt.Errorf("unsupported file type %s", mode.Type())
 	}
 }

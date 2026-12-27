@@ -240,7 +240,7 @@ func TestFSExecuteTrashDryRunCollisionAndPermanent(t *testing.T) {
 	writeTestFile(t, existing, "old")
 
 	entry := fsEntry("data", "Data", &registry.FSSpec{
-		Paths:  []string{"~/.Trash/nonexistent", "~/data"},
+		Paths:  []string{"~/.Trash/nonexistent", fileA},
 		Action: "trash",
 	})
 	// Scan explains the target directly.
@@ -484,7 +484,11 @@ func TestFSExecuteRejectsTargetsOutsideDescriptorScope(t *testing.T) {
 		}
 		target := filepath.Join(data, "keep.txt")
 		viaLink := filepath.Join(link, "keep.txt")
-		entry := fsEntry("data", "Data", &registry.FSSpec{Paths: []string{"~/link-data"}, Action: "trash"})
+		entry := fsEntry("data", "Data", &registry.FSSpec{
+			Paths:    []string{"~/link-data"},
+			Patterns: []string{"*.txt"},
+			Action:   "trash",
+		})
 		res, err := set.fs.Execute(ctx, entry, []Item{{ID: target, Target: target}}, ExecuteOptions{DryRun: true})
 		if err != nil {
 			t.Fatalf("Execute: %v", err)
@@ -492,13 +496,114 @@ func TestFSExecuteRejectsTargetsOutsideDescriptorScope(t *testing.T) {
 		if res.Results[0].Status != StatusDryRun {
 			t.Errorf("resolved target through symlinked root = %+v, want dry_run", res.Results[0])
 		}
-		realEntry := fsEntry("data", "Data", &registry.FSSpec{Paths: []string{data}, Action: "trash"})
+		realEntry := fsEntry("data", "Data", &registry.FSSpec{
+			Paths:    []string{data},
+			Patterns: []string{"*.txt"},
+			Action:   "trash",
+		})
 		res, err = set.fs.Execute(ctx, realEntry, []Item{{ID: viaLink, Target: viaLink}}, ExecuteOptions{DryRun: true})
 		if err != nil {
 			t.Fatalf("Execute: %v", err)
 		}
 		if res.Results[0].Status != StatusDryRun {
 			t.Errorf("target through symlink = %+v, want dry_run", res.Results[0])
+		}
+	})
+
+	t.Run("symlinked parent escaping the root", func(t *testing.T) {
+		cache := filepath.Join(home, "cache")
+		outside := filepath.Join(home, "outside")
+		writeTestFile(t, filepath.Join(outside, "secret.txt"), "secret")
+		if err := os.MkdirAll(cache, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.Symlink(outside, filepath.Join(cache, "link")); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+		writeTestFile(t, filepath.Join(cache, "plain.txt"), "plain")
+
+		entry := fsEntry("cache", "Cache", &registry.FSSpec{
+			Paths:    []string{cache},
+			Patterns: []string{"*.txt"},
+			Action:   "trash",
+		})
+		escape := filepath.Join(cache, "link", "secret.txt")
+		res, err := set.fs.Execute(ctx, entry, []Item{{ID: escape, Target: escape}}, ExecuteOptions{DeletionMode: safety.DeletionTrash})
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if res.Results[0].Status != StatusBlocked || !hasDiagnostic(res.Diagnostics, CodeOutOfScope) {
+			t.Fatalf("escape through symlinked parent = %+v diagnostics=%+v, want blocked out_of_scope", res.Results[0], res.Diagnostics)
+		}
+		if !pathExists(filepath.Join(outside, "secret.txt")) {
+			t.Fatal("file outside the root was removed through a symlinked parent")
+		}
+
+		// The symlink itself lives inside the root and stays in scope.
+		linkTarget := filepath.Join(cache, "link")
+		linkEntry := fsEntry("cache-link", "Cache Link", &registry.FSSpec{
+			Paths:    []string{cache},
+			Patterns: []string{"*"},
+			Action:   "trash",
+		})
+		res, err = set.fs.Execute(ctx, linkEntry, []Item{{ID: linkTarget, Target: linkTarget}}, ExecuteOptions{DryRun: true})
+		if err != nil {
+			t.Fatalf("Execute symlink: %v", err)
+		}
+		if res.Results[0].Status != StatusDryRun {
+			t.Errorf("symlink inside the root = %+v, want dry_run", res.Results[0])
+		}
+		if !pathExists(filepath.Join(outside, "secret.txt")) {
+			t.Error("symlink target outside the root was touched")
+		}
+	})
+
+	t.Run("excluded ancestor", func(t *testing.T) {
+		nested := filepath.Join(data, "skip", "deep.txt")
+		writeTestFile(t, nested, "deep")
+		entry := fsEntry("data", "Data", &registry.FSSpec{
+			Paths:    []string{"~/data"},
+			Patterns: []string{"*.txt"},
+			Exclude:  []string{"skip"},
+			Action:   "trash",
+		})
+		res, err := set.fs.Execute(ctx, entry, []Item{{ID: nested, Target: nested}}, ExecuteOptions{DeletionMode: safety.DeletionTrash})
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if res.Results[0].Status != StatusBlocked || !pathExists(nested) {
+			t.Fatalf("item below an excluded ancestor = %+v, want blocked and intact", res.Results[0])
+		}
+	})
+
+	t.Run("directory target without include dirs", func(t *testing.T) {
+		sub := filepath.Join(data, "sub")
+		writeTestFile(t, filepath.Join(sub, "x.txt"), "x")
+		entry := fsEntry("data", "Data", &registry.FSSpec{
+			Paths:    []string{"~/data"},
+			Patterns: []string{"*"},
+			Action:   "trash",
+		})
+		res, err := set.fs.Execute(ctx, entry, []Item{{ID: sub, Target: sub}}, ExecuteOptions{DeletionMode: safety.DeletionTrash})
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if res.Results[0].Status != StatusBlocked || !pathExists(sub) {
+			t.Fatalf("directory without include_dirs = %+v, want blocked and intact", res.Results[0])
+		}
+
+		withDirs := fsEntry("data", "Data", &registry.FSSpec{
+			Paths:       []string{"~/data"},
+			Patterns:    []string{"*"},
+			IncludeDirs: true,
+			Action:      "trash",
+		})
+		res, err = set.fs.Execute(ctx, withDirs, []Item{{ID: sub, Target: sub}}, ExecuteOptions{DryRun: true})
+		if err != nil {
+			t.Fatalf("Execute with include_dirs: %v", err)
+		}
+		if res.Results[0].Status != StatusDryRun {
+			t.Errorf("directory with include_dirs = %+v, want dry_run", res.Results[0])
 		}
 	})
 }
@@ -633,9 +738,10 @@ func TestFSGlobPermissionDegradedDiagnostics(t *testing.T) {
 func TestTrashConcurrentSameBasenameKeepsEveryFile(t *testing.T) {
 	set, home, trashDir := newTestSet(t)
 	entry := fsEntry("reports", "Reports", &registry.FSSpec{
-		Paths:    []string{"~/reports"},
-		Patterns: []string{"report.txt", "bundle"},
-		Action:   "trash",
+		Paths:       []string{"~/reports"},
+		Patterns:    []string{"report.txt", "bundle"},
+		IncludeDirs: true,
+		Action:      "trash",
 	})
 
 	const n = 24
@@ -703,6 +809,166 @@ func TestTrashConcurrentSameBasenameKeepsEveryFile(t *testing.T) {
 		if !found {
 			t.Errorf("trashed content %q was lost", content)
 		}
+	}
+}
+
+func TestTrashConcurrentDirectoriesWithIdenticalBasenames(t *testing.T) {
+	set, home, trashDir := newTestSet(t)
+	entry := fsEntry("bundles", "Bundles", &registry.FSSpec{
+		Paths:       []string{"~/bundles"},
+		Patterns:    []string{"bundle"},
+		IncludeDirs: true,
+		Action:      "trash",
+	})
+
+	const n = 16
+	want := map[string]bool{}
+	var items []Item
+	for i := 0; i < n; i++ {
+		dir := filepath.Join(home, "bundles", fmt.Sprintf("parent-%02d", i), "bundle")
+		content := fmt.Sprintf("bundle-content-%02d", i)
+		writeTestFile(t, filepath.Join(dir, "inner", "data.txt"), content)
+		want[content] = false
+		items = append(items, Item{ID: dir, Target: dir})
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, len(items))
+	dests := make(chan string, len(items))
+	for _, it := range items {
+		wg.Add(1)
+		go func(it Item) {
+			defer wg.Done()
+			res, err := set.fs.Execute(context.Background(), entry, []Item{it}, ExecuteOptions{DeletionMode: safety.DeletionTrash})
+			if err != nil {
+				errs <- err
+				return
+			}
+			if len(res.Results) != 1 || res.Results[0].Status != StatusOK {
+				errs <- fmt.Errorf("result for %s = %+v", it.Target, res.Results)
+				return
+			}
+			if pathExists(it.Target) {
+				errs <- fmt.Errorf("source %s still exists", it.Target)
+			}
+			dests <- res.Results[0].TrashPath
+		}(it)
+	}
+	wg.Wait()
+	close(errs)
+	close(dests)
+	for err := range errs {
+		t.Error(err)
+	}
+
+	seen := map[string]bool{}
+	for dest := range dests {
+		if seen[dest] {
+			t.Errorf("two directories were trashed to the same destination %q", dest)
+		}
+		seen[dest] = true
+	}
+	walkErr := filepath.WalkDir(trashDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		data, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return readErr
+		}
+		if _, tracked := want[string(data)]; tracked {
+			want[string(data)] = true
+		}
+		return nil
+	})
+	if walkErr != nil {
+		t.Fatalf("WalkDir: %v", walkErr)
+	}
+	for content, found := range want {
+		if !found {
+			t.Errorf("trashed directory content %q was lost", content)
+		}
+	}
+}
+
+func TestCopyTreeNeverDeletesAnUnclaimedDestination(t *testing.T) {
+	base := t.TempDir()
+	src := filepath.Join(base, "src")
+	writeTestFile(t, filepath.Join(src, "file.txt"), "new")
+	dest := filepath.Join(base, "dest")
+	writeTestFile(t, dest, "existing")
+
+	claimed, err := copyTree(context.Background(), src, dest)
+	if claimed || !errors.Is(err, os.ErrExist) {
+		t.Fatalf("copyTree onto an occupied name = (claimed=%v, err=%v), want (false, ErrExist)", claimed, err)
+	}
+	if got := mustRead(t, dest); got != "existing" {
+		t.Fatalf("occupied destination was modified: %q", got)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	claimed, err = copyTree(ctx, src, dest)
+	if claimed || !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled copyTree = (claimed=%v, err=%v), want (false, context.Canceled)", claimed, err)
+	}
+	if got := mustRead(t, dest); got != "existing" {
+		t.Fatalf("cancelled copy modified the destination: %q", got)
+	}
+
+	// A successful copy claims its destination.
+	fresh := filepath.Join(base, "fresh")
+	claimed, err = copyTree(context.Background(), src, fresh)
+	if !claimed || err != nil {
+		t.Fatalf("copyTree = (claimed=%v, err=%v), want (true, nil)", claimed, err)
+	}
+	if got := mustRead(t, filepath.Join(fresh, "file.txt")); got != "new" {
+		t.Errorf("copied content = %q", got)
+	}
+}
+
+func TestCopyAcrossDevicesOnlyCleansUpClaimedDestinations(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission tests are unreliable as root")
+	}
+	set, _, _ := newTestSet(t)
+	base := t.TempDir()
+
+	// An occupied destination is never touched.
+	src := filepath.Join(base, "src")
+	writeTestFile(t, filepath.Join(src, "file.txt"), "new")
+	occupied := filepath.Join(base, "occupied")
+	writeTestFile(t, occupied, "existing")
+	err := set.fs.copyAcrossDevices(context.Background(), src, occupied)
+	if !errors.Is(err, os.ErrExist) {
+		t.Fatalf("err = %v, want os.ErrExist", err)
+	}
+	if got := mustRead(t, occupied); got != "existing" {
+		t.Fatalf("occupied destination was modified: %q", got)
+	}
+	if !pathExists(filepath.Join(src, "file.txt")) {
+		t.Error("source was removed even though the destination was not claimed")
+	}
+
+	// A failure after claiming cleans up only the claimed destination.
+	srcDir := filepath.Join(base, "src-dir")
+	writeTestFile(t, filepath.Join(srcDir, "ok.txt"), "ok")
+	unreadable := filepath.Join(srcDir, "locked.txt")
+	writeTestFile(t, unreadable, "locked")
+	if err := os.Chmod(unreadable, 0o000); err != nil {
+		t.Fatalf("Chmod: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(unreadable, 0o644) })
+	destDir := filepath.Join(base, "dest-dir")
+	err = set.fs.copyAcrossDevices(context.Background(), srcDir, destDir)
+	if err == nil {
+		t.Fatal("expected the unreadable source file to fail the copy")
+	}
+	if pathExists(destDir) {
+		t.Error("partially copied destination was not cleaned up")
+	}
+	if !pathExists(filepath.Join(srcDir, "ok.txt")) || !pathExists(unreadable) {
+		t.Error("source was mutated by a failed copy")
 	}
 }
 

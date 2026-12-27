@@ -1,6 +1,7 @@
 package primitives
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -13,39 +14,47 @@ import (
 //
 // Execute re-validates every item against the scope of the descriptor it is
 // executing, so a tampered, stale, or hand-crafted plan can never widen what
-// an entry is allowed to touch. Matching mirrors Scan: roots are expanded and
-// compared in both their lexical and symlink-resolved forms, case-insensitively
-// like PathGuard, globs match whole paths without crossing separators, and the
-// descriptor's Exclude/Patterns/MaxDepth selectors are applied again.
+// an entry is allowed to touch. Matching mirrors Scan and is performed on
+// symlink-resolved paths only: a target whose parent resolves outside the
+// descriptor root is rejected even when it looks lexically inside it.
 type pathScope struct {
-	roots     []scopeRoot
-	patterns  []string
-	excludes  []string
-	maxDepth  int
-	selectors bool
+	guard       *safety.PathGuard
+	roots       []scopeRoot
+	patterns    []string
+	excludes    []string
+	maxDepth    int
+	selectors   bool
+	includeDirs bool
+	// descendants marks scopes that only bound targets by root containment
+	// (git.worktree). fs scopes additionally mirror Scan's item-selection
+	// rules: selectors, Exclude on every ancestor, depth, and IncludeDirs.
+	descendants bool
 }
 
 type scopeRoot struct {
-	// variants holds the lexical and symlink-resolved forms of the root.
-	variants []string
+	// resolved is the symlink-resolved root, or for a glob root the resolved
+	// literal prefix joined with the remaining pattern.
+	resolved string
 	glob     bool
 }
 
 // newFSScope builds the scope of an fs descriptor.
 func newFSScope(guard *safety.PathGuard, spec *registry.FSSpec) pathScope {
 	return pathScope{
-		roots:     newScopeRoots(guard, spec.Paths),
-		patterns:  spec.Patterns,
-		excludes:  spec.Exclude,
-		maxDepth:  spec.MaxDepth,
-		selectors: hasSelectors(spec),
+		guard:       guard,
+		roots:       newScopeRoots(guard, spec.Paths),
+		patterns:    spec.Patterns,
+		excludes:    spec.Exclude,
+		maxDepth:    spec.MaxDepth,
+		selectors:   hasSelectors(spec),
+		includeDirs: spec.IncludeDirs,
 	}
 }
 
-// newRootScope builds a scope of plain roots: a target is in scope when it is
-// equal to or below one of the configured paths.
+// newRootScope builds a scope of plain roots: a target is in scope when its
+// resolved path is equal to or below one of the configured paths.
 func newRootScope(guard *safety.PathGuard, paths []string) pathScope {
-	return pathScope{roots: newScopeRoots(guard, paths)}
+	return pathScope{guard: guard, roots: newScopeRoots(guard, paths), descendants: true}
 }
 
 func newScopeRoots(guard *safety.PathGuard, paths []string) []scopeRoot {
@@ -56,27 +65,68 @@ func newScopeRoots(guard *safety.PathGuard, paths []string) []scopeRoot {
 			// An unexpandable root can never contain a target.
 			continue
 		}
-		roots = append(roots, scopeRoot{variants: scopeVariants(expanded), glob: hasGlobMeta(expanded)})
+		root := scopeRoot{glob: hasGlobMeta(expanded)}
+		if root.glob {
+			prefix, rest := splitGlobPrefix(expanded)
+			if prefix == "" {
+				continue
+			}
+			assessment, assessErr := guard.Assess(prefix)
+			if assessErr != nil {
+				continue
+			}
+			root.resolved = filepath.Join(assessment.Resolved, rest)
+		} else {
+			assessment, assessErr := guard.Assess(expanded)
+			if assessErr != nil {
+				continue
+			}
+			root.resolved = assessment.Resolved
+		}
+		roots = append(roots, root)
 	}
 	return roots
 }
 
 // contains reports whether target lies within the descriptor's scope.
 func (s pathScope) contains(target string) bool {
-	targetVariants := scopeVariants(target)
+	if s.guard == nil {
+		return false
+	}
+	resolved, isDir, ok := s.resolveTarget(target)
+	if !ok {
+		return false
+	}
 	for _, root := range s.roots {
-		for _, rv := range root.variants {
-			for _, tv := range targetVariants {
-				if !root.matches(rv, tv) {
-					continue
-				}
-				if s.accepts(root, rv, tv) {
-					return true
-				}
-			}
+		if !root.matches(root.resolved, resolved) {
+			continue
+		}
+		if s.accepts(root, resolved, isDir) {
+			return true
 		}
 	}
 	return false
+}
+
+// resolveTarget returns the path used for scope comparison. A symlink is
+// compared by its resolved parent plus its own name, so deleting a symlink
+// that lives inside the root stays in scope while a file reached through a
+// symlinked directory that escapes the root does not. Everything else is
+// compared by its fully resolved path.
+func (s pathScope) resolveTarget(target string) (resolved string, isDir bool, ok bool) {
+	info, lstatErr := os.Lstat(target)
+	if lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
+		parent, err := s.guard.Assess(filepath.Dir(target))
+		if err != nil {
+			return "", false, false
+		}
+		return filepath.Join(parent.Resolved, filepath.Base(target)), false, true
+	}
+	assessment, err := s.guard.Assess(target)
+	if err != nil {
+		return "", false, false
+	}
+	return assessment.Resolved, lstatErr == nil && info.IsDir(), true
 }
 
 func (r scopeRoot) matches(root, target string) bool {
@@ -86,8 +136,12 @@ func (r scopeRoot) matches(root, target string) bool {
 	return underPathFold(root, target)
 }
 
-// accepts applies the descriptor's selectors to a target that matched a root.
-func (s pathScope) accepts(root scopeRoot, rootPath, target string) bool {
+// accepts applies the descriptor's item-selection rules to a resolved target
+// that matched a root.
+func (s pathScope) accepts(root scopeRoot, target string, isDir bool) bool {
+	if s.descendants {
+		return true
+	}
 	base := filepath.Base(target)
 	var rel string
 	depth := 0
@@ -96,7 +150,7 @@ func (s pathScope) accepts(root scopeRoot, rootPath, target string) bool {
 		rel = base
 		depth = 1
 	} else {
-		computed, err := filepath.Rel(rootPath, target)
+		computed, err := filepath.Rel(root.resolved, target)
 		if err != nil {
 			return false
 		}
@@ -110,43 +164,77 @@ func (s pathScope) accepts(root scopeRoot, rootPath, target string) bool {
 			depth = strings.Count(rel, "/") + 1
 		}
 	}
-	if len(s.excludes) > 0 && matchesAnyPattern(s.excludes, rel, base) {
+	if s.excluded(rel) {
 		return false
 	}
 	if len(s.patterns) > 0 && !matchesAnyPattern(s.patterns, rel, base) {
 		return false
 	}
-	if s.selectors {
-		// With selectors the walk root itself is never an item, and items
-		// are bounded by the traversal depth.
-		if depth == 0 {
-			return false
-		}
-		maxDepth := s.maxDepth
-		if maxDepth <= 0 {
-			maxDepth = defaultFSMaxDepth
-		}
-		if depth > maxDepth {
-			return false
-		}
+	if root.glob {
+		return !isDir || s.includeDirs
 	}
-	return true
+	if !s.selectors {
+		// Without selectors Scan records only the root itself.
+		return depth == 0
+	}
+	// With selectors the walk root itself is never an item, traversal depth
+	// bounds items, and directories are only recorded with IncludeDirs.
+	if depth == 0 || depth > s.effectiveMaxDepth() {
+		return false
+	}
+	return !isDir || s.includeDirs
 }
 
-// scopeVariants returns the lexical and symlink-resolved forms of path. For a
-// glob pattern only the literal prefix is resolved.
+func (s pathScope) effectiveMaxDepth() int {
+	if s.maxDepth <= 0 {
+		return defaultFSMaxDepth
+	}
+	return s.maxDepth
+}
+
+// excluded reports whether rel or any of its ancestor directories matches the
+// descriptor's Exclude patterns. Scan skips a matching directory together
+// with its whole subtree, so nothing below an excluded ancestor is in scope.
+func (s pathScope) excluded(rel string) bool {
+	if len(s.excludes) == 0 || rel == "." || rel == "" {
+		return false
+	}
+	parts := strings.Split(rel, "/")
+	for i := 1; i <= len(parts); i++ {
+		prefix := strings.Join(parts[:i], "/")
+		if matchesAnyPattern(s.excludes, prefix, parts[i-1]) {
+			return true
+		}
+	}
+	return false
+}
+
+// protectedDescendant reports the first protected root (core or
+// user-configured extra_protected_paths) that lies inside dir. Trashing or
+// removing dir would take that root with it, so whole-directory operations on
+// dir are refused.
+func protectedDescendant(guard *safety.PathGuard, dir string) (string, bool) {
+	roots := append(guard.ExactProtectedRoots(), guard.SubtreeProtectedRoots()...)
+	for _, variant := range scopeVariants(dir) {
+		for _, root := range roots {
+			if root == string(filepath.Separator) {
+				continue
+			}
+			if !strings.EqualFold(variant, root) && underPathFold(variant, root) {
+				return root, true
+			}
+		}
+	}
+	return "", false
+}
+
+// scopeVariants returns the lexical and symlink-resolved forms of a concrete
+// path.
 func scopeVariants(path string) []string {
 	clean := filepath.Clean(path)
 	out := []string{clean}
 	if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != clean {
 		out = append(out, resolved)
-	}
-	if prefix, rest := splitGlobPrefix(clean); rest != "" {
-		if resolved, err := filepath.EvalSymlinks(prefix); err == nil {
-			if variant := filepath.Join(resolved, rest); variant != clean {
-				out = append(out, variant)
-			}
-		}
 	}
 	return out
 }

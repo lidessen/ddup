@@ -349,8 +349,15 @@ func (p *gitWorktreePrimitive) verifyWorktreeState(ctx context.Context, repo, wt
 		return dirty, false, nil
 	}
 
-	upOut, upErr := runGitReadOnly(ctx, runner, wtPath, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
-	if upErr == nil && strings.TrimSpace(string(upOut.Stdout)) != "" {
+	// An upstream only proves the commits were pushed when it is a
+	// remote-tracking ref. An upstream that points at a local branch
+	// (refs/heads/...) says nothing about remotes, so it falls through to
+	// the remote reachability check below.
+	upOut, upErr := runGitReadOnly(ctx, runner, wtPath, "rev-parse", "--symbolic-full-name", "@{u}")
+	if upErr != nil && !isExitError(upErr) {
+		return dirty, false, fmt.Errorf("git rev-parse @{u}: %s", commandErrorDetail(upErr, upOut))
+	}
+	if upErr == nil && strings.HasPrefix(strings.TrimSpace(string(upOut.Stdout)), "refs/remotes/") {
 		countOut, countErr := runGitReadOnly(ctx, runner, wtPath, "rev-list", "--count", "@{u}..HEAD")
 		if countErr != nil {
 			return dirty, false, fmt.Errorf("git rev-list @{u}..HEAD: %s", commandErrorDetail(countErr, countOut))
@@ -360,9 +367,6 @@ func (p *gitWorktreePrimitive) verifyWorktreeState(ctx context.Context, repo, wt
 			return dirty, false, fmt.Errorf("parse rev-list count %q: %w", string(countOut.Stdout), parseErr)
 		}
 		return dirty, n > 0, nil
-	}
-	if upErr != nil && !isExitError(upErr) {
-		return dirty, false, fmt.Errorf("git rev-parse @{u}: %s", commandErrorDetail(upErr, upOut))
 	}
 
 	remotesOut, remotesErr := runGitReadOnly(ctx, runner, repo, "remote")
@@ -456,6 +460,7 @@ func (p *gitWorktreePrimitive) Scan(ctx context.Context, entry registry.Entry) (
 			prunable := wt.Prunable
 			var dirTime time.Time
 			var inspectErr error
+			protectedRoot := ""
 			if info, statErr := os.Lstat(wt.Path); statErr != nil {
 				if isMissingErr(statErr) {
 					prunable = true
@@ -467,6 +472,17 @@ func (p *gitWorktreePrimitive) Scan(ctx context.Context, entry registry.Entry) (
 				}
 			} else {
 				dirTime = info.ModTime()
+				// Removing the checkout would take everything inside it,
+				// including any core or user-configured protected path.
+				if root, protected := protectedDescendant(p.deps.Guard, wt.Path); protected {
+					protectedRoot = root
+					addDiag(Diagnostic{
+						Level:   LevelWarn,
+						Code:    CodePathProtected,
+						Message: fmt.Sprintf("worktree %q contains protected path %q", wt.Path, root),
+						Target:  wt.Path,
+					})
+				}
 			}
 
 			var commitTime time.Time
@@ -549,6 +565,10 @@ func (p *gitWorktreePrimitive) Scan(ctx context.Context, entry registry.Entry) (
 
 			blocked := false
 			var blockReasons []string
+			if protectedRoot != "" {
+				blocked = true
+				blockReasons = append(blockReasons, fmt.Sprintf("worktree contains protected path %q", protectedRoot))
+			}
 			if verifyErr != nil {
 				blocked = true
 				blockReasons = append(blockReasons, "unable to verify worktree state: "+verifyErr.Error())
@@ -622,22 +642,36 @@ func (p *gitWorktreePrimitive) resolveRepoForWorktree(ctx context.Context, wtPat
 	return filepath.Dir(filepath.Clean(common)), nil
 }
 
-// resolveRepo determines the repository that owns a worktree. The live
-// repository is derived from the worktree itself; item metadata is only a
-// fallback for worktrees whose checkout is already missing (prunable
-// metadata) and is never trusted for anything else.
-func (p *gitWorktreePrimitive) resolveRepo(ctx context.Context, target, metaRepo string) (string, error) {
-	derived, err := p.resolveRepoForWorktree(ctx, target)
-	if err == nil {
-		return derived, nil
+// repoOwnsPrunableWorktree confirms against the repository's live worktree
+// list that target is recorded there as a prunable worktree. Pruning runs in
+// the repository and affects its metadata, so a candidate repository named by
+// a stale or tampered plan must never be pruned on the target's behalf.
+func (p *gitWorktreePrimitive) repoOwnsPrunableWorktree(ctx context.Context, repo, target string) (bool, error) {
+	out, err := runGitReadOnly(ctx, p.deps.ExecRunner, repo, "worktree", "list", "--porcelain")
+	if err != nil {
+		return false, fmt.Errorf("git worktree list in %s: %s", repo, commandErrorDetail(err, out))
 	}
-	if ctx.Err() != nil {
-		return "", ctx.Err()
+	for _, wt := range parseWorktreePorcelain(out.Stdout) {
+		if wt.Prunable && samePathVariants(wt.Path, target) {
+			return true, nil
+		}
 	}
-	if metaRepo != "" {
-		return filepath.Clean(metaRepo), nil
+	return false, nil
+}
+
+// samePathVariants compares two paths lexically and, when both resolve, by
+// their symlink-resolved forms.
+func samePathVariants(a, b string) bool {
+	if sameCleanPath(a, b) {
+		return true
 	}
-	return "", fmt.Errorf("cannot determine the repository for worktree %q: %v", target, err)
+	resolve := func(p string) string {
+		if resolved, err := filepath.EvalSymlinks(p); err == nil {
+			return resolved
+		}
+		return p
+	}
+	return sameCleanPath(resolve(a), resolve(b))
 }
 
 func (p *gitWorktreePrimitive) removeCommandArgs(target string, force bool) []string {
@@ -720,14 +754,64 @@ func (p *gitWorktreePrimitive) executeItem(ctx context.Context, entry registry.E
 		return r
 	}
 
-	repo, err := p.resolveRepo(ctx, target, it.Metadata["repo"])
-	if err != nil {
-		r.Status = StatusFailed
-		r.Error = err.Error()
-		if ctx.Err() == nil {
-			addDiag(Diagnostic{Level: LevelError, Code: CodeGitError, Message: err.Error(), Target: target})
+	prunableNow := false
+	checkoutExists := false
+	if info, statErr := os.Lstat(target); statErr != nil {
+		if isMissingErr(statErr) {
+			prunableNow = true
+		} else if isPermissionErr(statErr) {
+			r.Status = StatusFailed
+			r.Error = statErr.Error()
+			addDiag(permissionDiagnostic(entry, target, statErr))
+			return r
+		} else {
+			r.Status = StatusFailed
+			r.Error = statErr.Error()
+			addDiag(Diagnostic{Level: LevelError, Code: CodeGitError, Message: statErr.Error(), Target: target})
+			return r
 		}
+	} else if !info.IsDir() {
+		r.Status = StatusBlocked
+		r.Error = "worktree path is not a directory"
+		addDiag(Diagnostic{Level: LevelWarn, Code: CodeWorktreeBlocked, Message: r.Error, Target: target})
 		return r
+	} else {
+		checkoutExists = true
+		// Removing the checkout would take everything inside it, including
+		// any core or user-configured protected path.
+		if root, protected := protectedDescendant(p.deps.Guard, target); protected {
+			r.Status = StatusBlocked
+			r.Error = fmt.Sprintf("worktree %q contains protected path %q", target, root)
+			addDiag(Diagnostic{Level: LevelWarn, Code: CodePathProtected, Message: r.Error, Target: target})
+			return r
+		}
+	}
+
+	var repo string
+	if checkoutExists {
+		// An existing checkout must resolve its own repository live; plan
+		// metadata is never a fallback for it.
+		derived, err := p.resolveRepoForWorktree(ctx, target)
+		if err != nil {
+			r.Status = StatusFailed
+			r.Error = err.Error()
+			if ctx.Err() == nil {
+				addDiag(Diagnostic{Level: LevelError, Code: CodeGitError, Message: err.Error(), Target: target})
+			}
+			return r
+		}
+		repo = derived
+	} else {
+		// The checkout is gone, so only metadata names a candidate
+		// repository. It is verified below against the live worktree list.
+		candidate := strings.TrimSpace(it.Metadata["repo"])
+		if candidate == "" {
+			r.Status = StatusBlocked
+			r.Error = fmt.Sprintf("cannot determine the repository for missing worktree %q", target)
+			addDiag(Diagnostic{Level: LevelWarn, Code: CodeWorktreeBlocked, Message: r.Error, Target: target})
+			return r
+		}
+		repo = filepath.Clean(candidate)
 	}
 	if repoKind(repo) == repoNone {
 		r.Status = StatusBlocked
@@ -735,8 +819,8 @@ func (p *gitWorktreePrimitive) executeItem(ctx context.Context, entry registry.E
 		addDiag(Diagnostic{Level: LevelWarn, Code: CodeWorktreeBlocked, Message: r.Error, Target: repo})
 		return r
 	}
-	// The repository is resolved from the worktree itself and must itself be
-	// allowed and in scope: `git worktree remove/prune` runs inside it.
+	// The repository must itself be allowed and in scope: `git worktree
+	// remove/prune` runs inside it.
 	if err := p.deps.Guard.Check(repo); err != nil {
 		switch {
 		case isProtectedErr(err):
@@ -760,27 +844,22 @@ func (p *gitWorktreePrimitive) executeItem(ctx context.Context, entry registry.E
 		addDiag(Diagnostic{Level: LevelWarn, Code: CodeOutOfScope, Message: r.Error, Target: repo})
 		return r
 	}
-
-	prunableNow := false
-	if info, statErr := os.Lstat(target); statErr != nil {
-		if isMissingErr(statErr) {
-			prunableNow = true
-		} else if isPermissionErr(statErr) {
+	if prunableNow {
+		owns, err := p.repoOwnsPrunableWorktree(ctx, repo, target)
+		if err != nil {
 			r.Status = StatusFailed
-			r.Error = statErr.Error()
-			addDiag(permissionDiagnostic(entry, target, statErr))
-			return r
-		} else {
-			r.Status = StatusFailed
-			r.Error = statErr.Error()
-			addDiag(Diagnostic{Level: LevelError, Code: CodeGitError, Message: statErr.Error(), Target: target})
+			r.Error = err.Error()
+			if ctx.Err() == nil {
+				addDiag(Diagnostic{Level: LevelError, Code: CodeGitError, Message: err.Error(), Target: repo})
+			}
 			return r
 		}
-	} else if !info.IsDir() {
-		r.Status = StatusBlocked
-		r.Error = "worktree path is not a directory"
-		addDiag(Diagnostic{Level: LevelWarn, Code: CodeWorktreeBlocked, Message: r.Error, Target: target})
-		return r
+		if !owns {
+			r.Status = StatusBlocked
+			r.Error = fmt.Sprintf("repository %q does not list worktree %q as prunable", repo, target)
+			addDiag(Diagnostic{Level: LevelWarn, Code: CodeWorktreeBlocked, Message: r.Error, Target: target})
+			return r
+		}
 	}
 
 	runRemove := false

@@ -14,6 +14,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -36,9 +37,21 @@ import (
 // set CacheTTL.
 const DefaultCacheTTL = 5 * time.Minute
 
-// auditTimeout bounds the non-canceled context used to persist audit records
-// and cache invalidation for work that already mutated user state.
-const auditTimeout = 5 * time.Second
+// defaultAuditTimeout bounds each detached context used to persist audit
+// records and cache invalidation for work that already mutated user state.
+// The context is created when the persistence step starts, not when the
+// execution starts, so a long execution cannot consume the deadline.
+const defaultAuditTimeout = 5 * time.Second
+
+// invalidationKeyPrefix namespaces the shared-store invalidation markers that
+// let engines without a shared generation map see a mutating execution.
+const invalidationKeyPrefix = "engine:inv:"
+
+// invalidationMarkerTTL keeps markers long enough to outlive any scan that
+// could still be in flight when the invalidation happened.
+const invalidationMarkerTTL = 24 * time.Hour
+
+func invalidationKey(cacheKey string) string { return invalidationKeyPrefix + cacheKey }
 
 // Options configures New. Every field is optional; New fills in safe defaults.
 type Options struct {
@@ -93,9 +106,12 @@ type Engine struct {
 
 	// genMu guards gens, the per-cache-key generation counters that stop an
 	// in-flight scan from repopulating a cache entry a mutating execution
-	// has already invalidated.
+	// has already invalidated. Engines that share only a store rely on the
+	// persisted invalidation markers instead.
 	genMu sync.Mutex
 	gens  map[string]uint64
+	// auditTimeout bounds each detached persistence context. Tests shorten it.
+	auditTimeout time.Duration
 }
 
 // New constructs an Engine with all collaborators wired up.
@@ -213,6 +229,8 @@ func New(opts Options) (*Engine, error) {
 		lookPath:   lookPath,
 		lookupEnv:  lookupEnv,
 		gens:       make(map[string]uint64),
+
+		auditTimeout: defaultAuditTimeout,
 	}, nil
 }
 
@@ -230,14 +248,44 @@ func (e *Engine) bumpGeneration(key string) {
 	e.gens[key]++
 }
 
-// invalidateScanCache drops the stored payload and bumps the key's generation
-// in one critical section, so a scan that started before the invalidation can
-// never repopulate the cache with its pre-cleanup snapshot.
+// invalidateScanCache drops the stored payload, records the invalidation in
+// the shared store, and bumps the key's generation in one critical section,
+// so a scan that started before the invalidation can never repopulate the
+// cache with its pre-cleanup snapshot.
 func (e *Engine) invalidateScanCache(ctx context.Context, key string) error {
 	e.genMu.Lock()
 	defer e.genMu.Unlock()
 	e.gens[key]++
+	if err := e.markInvalidation(ctx, key); err != nil {
+		return err
+	}
 	return e.store.InvalidateScanCache(ctx, key)
+}
+
+// markInvalidation records in the shared store that key was invalidated at
+// the engine's current time. Engines that do not share this process's
+// generation map consult the marker before caching a scan result.
+func (e *Engine) markInvalidation(ctx context.Context, key string) error {
+	at := e.now().UTC()
+	return e.store.PutScanCache(ctx, invalidationKey(key), []byte(at.Format(time.RFC3339Nano)), invalidationMarkerTTL)
+}
+
+// invalidatedSince reports whether the shared store records an invalidation
+// for key at or after since. An unreadable or unparsable marker fails closed
+// and counts as invalidated.
+func (e *Engine) invalidatedSince(ctx context.Context, key string, since time.Time) (bool, error) {
+	entry, err := e.store.GetScanCache(ctx, invalidationKey(key))
+	if err != nil {
+		if errors.Is(err, store.ErrCacheMiss) || errors.Is(err, store.ErrCacheExpired) {
+			return false, nil
+		}
+		return false, err
+	}
+	at, parseErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(entry.Payload)))
+	if parseErr != nil {
+		return true, nil
+	}
+	return !at.Before(since), nil
 }
 
 // Entries returns copies of the resolved Registry entries sorted by ID.

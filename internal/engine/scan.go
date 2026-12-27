@@ -223,10 +223,11 @@ func (e *Engine) scanEntry(ctx context.Context, entry registry.Entry, osName str
 	if err != nil {
 		return fail(err)
 	}
-	// Snapshot the cache generation before scanning: if a mutating execution
-	// touches this entry while the scan is in flight, the result is stale and
-	// must not be cached.
+	// Snapshot the cache generation and the scan start time before scanning:
+	// if a mutating execution touches this entry while the scan is in flight,
+	// the result is stale and must not be cached.
 	gen := e.generation(key)
+	scanStartedAt := e.now().UTC()
 	res, err := prim.Scan(ctx, entry)
 	if err != nil {
 		return fail(err)
@@ -247,7 +248,7 @@ func (e *Engine) scanEntry(ctx context.Context, entry registry.Entry, osName str
 	out.Status = ScanStatusScanned
 
 	if useCache {
-		if diag := e.writeScanCache(ctx, key, gen, res, req.CacheTTL); diag != nil {
+		if diag := e.writeScanCache(ctx, key, gen, scanStartedAt, res, req.CacheTTL); diag != nil {
 			out.Diagnostics = append(out.Diagnostics, *diag)
 		}
 	}
@@ -424,13 +425,14 @@ func (e *Engine) readScanCache(ctx context.Context, key, entryID string) (*primi
 	return &res, nil
 }
 
-// writeScanCache stores a fresh scan result, but only while the key's
-// generation still matches the one snapshotted before the scan started. A
-// mutating execution bumps the generation before it runs and again when it
-// invalidates the stored payload, so an in-flight scan can never repopulate
-// the cache with pre-cleanup state. Write failures are reported as engine
-// diagnostics and never fail the scan.
-func (e *Engine) writeScanCache(ctx context.Context, key string, gen uint64, res *primitives.ScanResult, ttl time.Duration) *primitives.Diagnostic {
+// writeScanCache stores a fresh scan result, but only while neither this
+// engine's generation nor the shared store's invalidation marker says the
+// snapshot is stale. A mutating execution bumps the generation and records a
+// marker before it runs and again when it invalidates the stored payload, so
+// an in-flight scan (in this engine or in another engine sharing the store)
+// can never repopulate the cache with pre-cleanup state. Write failures are
+// reported as engine diagnostics and never fail the scan.
+func (e *Engine) writeScanCache(ctx context.Context, key string, gen uint64, scanStartedAt time.Time, res *primitives.ScanResult, ttl time.Duration) *primitives.Diagnostic {
 	if ttl <= 0 {
 		ttl = DefaultCacheTTL
 	}
@@ -448,6 +450,20 @@ func (e *Engine) writeScanCache(ctx context.Context, key string, gen uint64, res
 	if e.gens[key] != gen {
 		// The snapshot is stale: a mutating execution invalidated this key
 		// while the scan was running.
+		return nil
+	}
+	invalidated, err := e.invalidatedSince(ctx, key, scanStartedAt)
+	if err != nil {
+		// Fail closed: an unreadable marker must never lead to caching a
+		// possibly stale snapshot.
+		return &primitives.Diagnostic{
+			Level:   primitives.LevelWarn,
+			Code:    CodeScanCacheWriteFailed,
+			Message: err.Error(),
+			Target:  res.EntryID,
+		}
+	}
+	if invalidated {
 		return nil
 	}
 	if err := e.store.PutScanCache(ctx, key, payload, ttl); err != nil {

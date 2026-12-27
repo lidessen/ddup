@@ -139,6 +139,7 @@ func TestAppBundleScanSparkleMASAndCask(t *testing.T) {
 
 	entry := appBundleEntry("apps", &registry.AppBundleSpec{
 		ScanPaths:     []string{appsDir},
+		CaskroomPaths: []string{filepath.Join(home, "Caskroom")},
 		CheckSparkle:  true,
 		CheckMAS:      true,
 		CheckBrewCask: true,
@@ -274,6 +275,52 @@ func TestAppBundleCaskroomPrefixMatch(t *testing.T) {
 	it := res.Items[0]
 	if it.ID != "com.example.delta" || it.Metadata["source"] != "brew_cask" || it.Metadata["brew_cask"] != "delta" {
 		t.Errorf("item = %+v metadata=%+v", it, it.Metadata)
+	}
+}
+
+func TestAppBundleUndeclaredCaskroomIsNotTreatedAsCask(t *testing.T) {
+	set, home, _ := newTestSet(t)
+	appsDir := filepath.Join(home, "Applications")
+	undeclaredRoot := filepath.Join(t.TempDir(), "foo", "Caskroom")
+	undeclared := filepath.Join(undeclaredRoot, "bar")
+	writeTestBundle(t, undeclared, "Bar.app", infoPlistXML("com.example.bar", "Bar", "Bar", "1.0.0", "100", ""))
+	real := filepath.Join(undeclared, "Bar.app")
+	relTarget, err := filepath.Rel(appsDir, real)
+	if err != nil {
+		t.Fatalf("Rel: %v", err)
+	}
+	if err := os.MkdirAll(appsDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.Symlink(relTarget, filepath.Join(appsDir, "Bar.app")); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	// The symlink target contains a "Caskroom" component, but that root is
+	// not declared, so the bundle must not be classified as a Cask.
+	guessing := appBundleEntry("bar-guess", &registry.AppBundleSpec{
+		ScanPaths:     []string{appsDir},
+		CheckBrewCask: true,
+	})
+	res, err := set.appBundle.Scan(context.Background(), guessing)
+	if err != nil {
+		t.Fatalf("Scan without caskroom_paths: %v", err)
+	}
+	if len(res.Items) != 0 {
+		t.Fatalf("items = %+v, want none for an undeclared Caskroom", res.Items)
+	}
+
+	declared := appBundleEntry("bar", &registry.AppBundleSpec{
+		ScanPaths:     []string{appsDir},
+		CaskroomPaths: []string{undeclaredRoot},
+		CheckBrewCask: true,
+	})
+	res, err = set.appBundle.Scan(context.Background(), declared)
+	if err != nil {
+		t.Fatalf("Scan with caskroom_paths: %v", err)
+	}
+	if len(res.Items) != 1 || res.Items[0].Metadata["source"] != "brew_cask" || res.Items[0].Metadata["brew_cask"] != "bar" {
+		t.Fatalf("items = %+v, want one brew_cask item for token bar", res.Items)
 	}
 }
 
