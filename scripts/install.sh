@@ -220,11 +220,51 @@ normalize_dir() {
   esac
 }
 
-# canonicalize_path resolves the deepest existing ancestor with `cd -P` (so
-# symlinks such as /tmp -> /private/tmp compare equal) and re-appends any
-# not-yet-existing path components.
+# lexical_normalize_path collapses `.` and `..` segments in an absolute path
+# without touching the filesystem, so paths such as `missing/../cmd` normalize
+# to `/.../cmd` before symlink resolution.
+lexical_normalize_path() {
+  local rest="$1"
+  local out=""
+  local comp
+  while [[ -n "$rest" ]]; do
+    if [[ "$rest" == */* ]]; then
+      comp="${rest%%/*}"
+      rest="${rest#*/}"
+    else
+      comp="$rest"
+      rest=""
+    fi
+    case "$comp" in
+      "" | ".")
+        ;;
+      "..")
+        if [[ -n "$out" ]]; then
+          out="${out%/*}"
+        fi
+        ;;
+      *)
+        out="${out}/${comp}"
+        ;;
+    esac
+  done
+  if [[ -z "$out" ]]; then
+    printf '/\n'
+  else
+    printf '%s\n' "$out"
+  fi
+}
+
+# canonicalize_path lexically normalizes `.`/`..`, resolves the deepest existing
+# ancestor with `cd -P` (so symlinks such as /tmp -> /private/tmp compare
+# equal), and re-appends any not-yet-existing path components.
 canonicalize_path() {
-  local path="$1"
+  local input="$1"
+  if [[ "$input" != /* ]]; then
+    input="$PWD/$input"
+  fi
+  local path
+  path="$(lexical_normalize_path "$input")"
   local suffix=""
   local base parent
   while [[ ! -e "$path" && ! -L "$path" ]]; do
@@ -1079,18 +1119,15 @@ main() {
   fi
 
   if [[ "$BUILD_ONLY" == "0" && "$UNINSTALL" == "0" && "$STAGING_DIR_SET" == "1" ]]; then
-    local staging_canon cli_canon
+    local staging_canon cli_canon app_canon
     staging_canon="$(canonicalize_path "$STAGING_DIR")"
     cli_canon="$(canonicalize_path "$CLI_DIR")"
     if [[ "$staging_canon" == "$cli_canon" ]]; then
       die "--staging-dir must be distinct from --app-dir and --cli-dir during installation (staging and --cli-dir both resolve to $cli_canon)"
     fi
-    if [[ "$WANT_APP" == "1" ]]; then
-      local app_canon
-      app_canon="$(canonicalize_path "$APP_DIR")"
-      if [[ "$staging_canon" == "$app_canon" ]]; then
-        die "--staging-dir must be distinct from --app-dir and --cli-dir during installation (staging and --app-dir both resolve to $app_canon)"
-      fi
+    app_canon="$(canonicalize_path "$APP_DIR")"
+    if [[ "$staging_canon" == "$app_canon" ]]; then
+      die "--staging-dir must be distinct from --app-dir and --cli-dir during installation (staging and --app-dir both resolve to $app_canon)"
     fi
   fi
 
