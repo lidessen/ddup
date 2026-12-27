@@ -137,7 +137,7 @@ func (s pathScope) contains(target string) bool {
 	for _, root := range s.roots {
 		// A configured symlink root is recorded by Scan as the symlink item
 		// itself, never as something reached through it.
-		if root.link != "" && strings.EqualFold(root.link, resolved) {
+		if root.link != "" && root.link == resolved {
 			return true
 		}
 		if root.resolved == "" || !root.matches(root.resolved, resolved) {
@@ -175,11 +175,15 @@ func (s pathScope) resolveTarget(target string) (resolved, lexical string, isDir
 	return assessment.Resolved, expanded, lstatErr == nil && info.IsDir(), true
 }
 
+// matches compares canonical, symlink-resolved paths case-exactly. The allow
+// list never folds case: on a case-sensitive filesystem a differently cased
+// sibling directory is outside the scope, and on a case-insensitive one
+// filepath canonicalization already gives the on-disk casing.
 func (r scopeRoot) matches(root, target string) bool {
 	if r.glob {
-		return matchPathFold(root, target)
+		return matchPath(root, target)
 	}
-	return underPathFold(root, target)
+	return underPath(root, target)
 }
 
 // accepts applies the descriptor's item-selection rules to a resolved target
@@ -273,7 +277,8 @@ func (s pathScope) excluded(rel string) bool {
 // protectedDescendant reports the first protected root (core or
 // user-configured extra_protected_paths) that lies inside dir. Trashing or
 // removing dir would take that root with it, so whole-directory operations on
-// dir are refused.
+// dir are refused. This is a deny list, so it matches case-insensitively like
+// PathGuard's own protection checks.
 func protectedDescendant(guard *safety.PathGuard, dir string) (string, bool) {
 	roots := append(guard.ExactProtectedRoots(), guard.SubtreeProtectedRoots()...)
 	for _, variant := range scopeVariants(dir) {
@@ -320,13 +325,10 @@ func splitGlobPrefix(pattern string) (prefix, rest string) {
 	return "", ""
 }
 
-// matchPathFold matches a glob pattern against a whole path, falling back to a
-// case-insensitive comparison like PathGuard's protection matching.
-func matchPathFold(pattern, name string) bool {
-	if ok, err := filepath.Match(pattern, name); err == nil && ok {
-		return true
-	}
-	ok, err := filepath.Match(strings.ToLower(pattern), strings.ToLower(name))
+// matchPath matches a glob pattern against a whole canonical path,
+// case-sensitively.
+func matchPath(pattern, name string) bool {
+	ok, err := filepath.Match(pattern, name)
 	return err == nil && ok
 }
 
