@@ -107,12 +107,16 @@ func (a *fakeAssertion) Stop() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.stopCalls++
+	if a.stopErr != nil {
+		// A failing stop leaves the assertion alive (Done stays open).
+		return a.stopErr
+	}
 	if !a.exited {
 		a.exited = true
 		a.err = errors.New("fake: terminated")
 		close(a.done)
 	}
-	return a.stopErr
+	return nil
 }
 
 // exit simulates the backend process exiting on its own.
@@ -683,21 +687,272 @@ func TestExplicitStopAndCloseCancelTimerWithoutOnExpire(t *testing.T) {
 	}
 }
 
-func TestStopPropagatesBackendErrorAndClearsState(t *testing.T) {
+func TestStopFailureKeepsAssertionTrackedUntilExit(t *testing.T) {
 	fb := newFakeBackend()
 	m := New(WithBackend(fb))
 	if _, err := m.Start(context.Background(), Options{}); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 	_, a := fb.snapshot()
-	wantErr := errors.New("kill failed")
-	a.setStopErr(wantErr)
+	stopErr := errors.New("operation not permitted")
+	a.setStopErr(stopErr)
 
-	if err := m.Stop(); !errors.Is(err, wantErr) {
-		t.Fatalf("Stop err = %v, want %v", err, wantErr)
+	if err := m.Stop(); !errors.Is(err, stopErr) {
+		t.Fatalf("Stop err = %v, want %v", err, stopErr)
+	}
+	st := m.Status()
+	if !st.Active {
+		t.Fatalf("assertion still alive, Status must remain active: %+v", st)
+	}
+	if !strings.Contains(st.Diagnostic, "operation not permitted") || !strings.Contains(st.Diagnostic, "still active") {
+		t.Fatalf("Diagnostic = %q, want explicit teardown failure", st.Diagnostic)
+	}
+	if a.calls() != 1 {
+		t.Fatalf("Stop calls = %d, want 1", a.calls())
+	}
+
+	// A new Start must not spawn an overlapping assertion while the old one
+	// is still alive, and must surface the stop error.
+	_, err := m.Start(context.Background(), Options{PreventDisplay: true})
+	if !errors.Is(err, stopErr) {
+		t.Fatalf("Start err = %v, want %v", err, stopErr)
+	}
+	if fb.startCount() != 1 {
+		t.Fatalf("overlapping assertion spawned: backend starts = %d, want 1", fb.startCount())
+	}
+	st = m.Status()
+	if !st.Active || !strings.Contains(st.Diagnostic, "operation not permitted") {
+		t.Fatalf("status after failed replacement: %+v", st)
+	}
+
+	// Toggle while active must behave the same and not start anything.
+	if _, err := m.Toggle(context.Background(), Options{}); !errors.Is(err, stopErr) {
+		t.Fatalf("Toggle err = %v, want %v", err, stopErr)
+	}
+	if fb.startCount() != 1 {
+		t.Fatalf("Toggle spawned overlapping assertion: starts = %d", fb.startCount())
+	}
+
+	// Once the backend assertion exits, the Done watcher retires the session
+	// and preserves the diagnostic.
+	a.exit(errors.New("exited later"))
+	waitFor(t, "tracked assertion to retire after exit", func() bool {
+		return !m.Status().Active
+	})
+	st = m.Status()
+	if st.Active || !strings.Contains(st.Diagnostic, "operation not permitted") || !strings.Contains(st.Diagnostic, "still active") {
+		t.Fatalf("status after late exit should be inactive with diagnostic preserved: %+v", st)
+	}
+
+	// With no live assertion left, a fresh Start succeeds.
+	if _, err := m.Start(context.Background(), Options{}); err != nil {
+		t.Fatalf("Start after retirement: %v", err)
+	}
+	if fb.startCount() != 2 {
+		t.Fatalf("backend starts = %d, want 2", fb.startCount())
+	}
+	if err := m.Stop(); err != nil {
+		t.Fatalf("final Stop: %v", err)
+	}
+}
+
+func TestContextCancelStopFailureKeepsActiveAndNoOnExpire(t *testing.T) {
+	fb := newFakeBackend()
+	clk := newFakeClock(time.Date(2026, 9, 10, 11, 12, 13, 0, time.UTC))
+	m := New(WithBackend(fb), withClock(clk))
+
+	var fired atomic.Int32
+	ctx, cancel := context.WithCancel(context.Background())
+	if _, err := m.Start(ctx, Options{
+		Duration: time.Hour,
+		OnExpire: func(Status) { fired.Add(1) },
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	_, a := fb.snapshot()
+	stopErr := errors.New("permission denied")
+	a.setStopErr(stopErr)
+
+	cancel()
+	waitFor(t, "cancellation teardown failure diagnostic", func() bool {
+		st := m.Status()
+		return !st.Active || (strings.Contains(st.Diagnostic, "context cancellation") && strings.Contains(st.Diagnostic, "permission denied"))
+	})
+	st := m.Status()
+	if !st.Active {
+		t.Fatalf("assertion still alive, Status must remain active: %+v", st)
+	}
+	if !strings.Contains(st.Diagnostic, "context cancellation") || !strings.Contains(st.Diagnostic, "still active") {
+		t.Fatalf("Diagnostic = %q, want explicit cancellation teardown failure", st.Diagnostic)
+	}
+	if got := fired.Load(); got != 0 {
+		t.Fatalf("OnExpire fired %d times on ctx cancellation", got)
+	}
+	if a.calls() < 1 {
+		t.Fatalf("backend assertion was never asked to stop")
+	}
+
+	// The timer was stopped; advancing past expiry must not re-fire anything.
+	clk.Advance(2 * time.Hour)
+	if got := fired.Load(); got != 0 {
+		t.Fatalf("OnExpire fired %d times after timer stopped", got)
+	}
+	if st := m.Status(); !st.Active {
+		t.Fatalf("assertion should stay active until it exits: %+v", st)
+	}
+
+	a.exit(errors.New("gone"))
+	waitFor(t, "assertion to retire", func() bool { return !m.Status().Active })
+	st = m.Status()
+	if !strings.Contains(st.Diagnostic, "permission denied") || !strings.Contains(st.Diagnostic, "still active") {
+		t.Fatalf("Diagnostic not preserved after exit: %+v", st)
+	}
+	if got := fired.Load(); got != 0 {
+		t.Fatalf("OnExpire fired %d times total", got)
+	}
+}
+
+func TestExpiryStopFailureKeepsActiveAndNoOnExpire(t *testing.T) {
+	fb := newFakeBackend()
+	clk := newFakeClock(time.Date(2026, 10, 11, 12, 13, 14, 0, time.UTC))
+	m := New(WithBackend(fb), withClock(clk))
+
+	var fired atomic.Int32
+	if _, err := m.Start(context.Background(), Options{
+		Duration: 30 * time.Second,
+		OnExpire: func(Status) { fired.Add(1) },
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	_, a := fb.snapshot()
+	stopErr := errors.New("permission denied")
+	a.setStopErr(stopErr)
+
+	clk.Advance(30 * time.Second)
+	st := m.Status()
+	if !st.Active {
+		t.Fatalf("assertion still alive, Status must remain active: %+v", st)
+	}
+	if !strings.Contains(st.Diagnostic, "natural expiry") || !strings.Contains(st.Diagnostic, "permission denied") || !strings.Contains(st.Diagnostic, "still active") {
+		t.Fatalf("Diagnostic = %q, want explicit expiry teardown failure", st.Diagnostic)
+	}
+	if got := fired.Load(); got != 0 {
+		t.Fatalf("OnExpire fired %d times when assertion could not be stopped", got)
+	}
+	if a.calls() < 1 {
+		t.Fatalf("backend assertion was never asked to stop")
+	}
+
+	// Timer is stopped, so later clock advances must not re-fire expiry.
+	callsBefore := a.calls()
+	clk.Advance(24 * time.Hour)
+	if a.calls() != callsBefore {
+		t.Fatalf("expiry re-fired after failed teardown: stop calls %d -> %d", callsBefore, a.calls())
+	}
+	if got := fired.Load(); got != 0 {
+		t.Fatalf("OnExpire fired %d times after failed expiry", got)
+	}
+
+	a.exit(errors.New("gone"))
+	waitFor(t, "assertion to retire", func() bool { return !m.Status().Active })
+	st = m.Status()
+	if !strings.Contains(st.Diagnostic, "natural expiry") || !strings.Contains(st.Diagnostic, "permission denied") {
+		t.Fatalf("Diagnostic not preserved after exit: %+v", st)
+	}
+}
+
+func TestExpiryDoesNotFireOnExpireWhenContextAlreadyCanceled(t *testing.T) {
+	fb := newFakeBackend()
+	clk := newFakeClock(time.Date(2026, 11, 12, 13, 14, 15, 0, time.UTC))
+	m := New(WithBackend(fb), withClock(clk))
+
+	var fired atomic.Int32
+	ctx, cancel := context.WithCancel(context.Background())
+	if _, err := m.Start(ctx, Options{
+		Duration: 30 * time.Second,
+		OnExpire: func(Status) { fired.Add(1) },
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	_, a := fb.snapshot()
+
+	// Hold lifeMu so the context watcher cannot retire the session first,
+	// cancel the lifetime context, then deliver the expiry while the session
+	// is still current.
+	m.lifeMu.Lock()
+	m.mu.Lock()
+	sess := m.sess
+	m.mu.Unlock()
+	cancel()
+	cb, _ := m.expireLocked(sess)
+	m.lifeMu.Unlock()
+
+	if cb != nil {
+		t.Fatal("expireLocked returned OnExpire callback for a canceled context")
+	}
+	if got := fired.Load(); got != 0 {
+		t.Fatalf("OnExpire fired %d times for a canceled context", got)
 	}
 	if st := m.Status(); st.Active {
-		t.Fatalf("manager should be inactive even if backend stop errored: %+v", st)
+		t.Fatalf("assertion should be inactive after cancellation teardown: %+v", st)
+	}
+	if a.calls() != 1 {
+		t.Fatalf("assertion stop calls = %d, want 1", a.calls())
+	}
+	// Let the context watcher observe the retired session and exit.
+	waitFor(t, "context watcher to finish", func() bool { return a.calls() == 1 })
+	clk.Advance(2 * time.Hour)
+	if got := fired.Load(); got != 0 {
+		t.Fatalf("OnExpire fired %d times later", got)
+	}
+}
+
+func TestExpiryDoesNotFireOnExpireWhenBackendAlreadyExited(t *testing.T) {
+	fb := newFakeBackend()
+	clk := newFakeClock(time.Date(2026, 12, 13, 14, 15, 16, 0, time.UTC))
+	m := New(WithBackend(fb), withClock(clk))
+
+	var fired atomic.Int32
+	if _, err := m.Start(context.Background(), Options{
+		Duration: 30 * time.Second,
+		OnExpire: func(Status) { fired.Add(1) },
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	_, a := fb.snapshot()
+
+	// Hold lifeMu so the Done watcher cannot retire the session first, close
+	// Done, then deliver expiry while the session is still current.
+	m.lifeMu.Lock()
+	m.mu.Lock()
+	sess := m.sess
+	m.mu.Unlock()
+	a.exit(errors.New("boom"))
+	cb, _ := m.expireLocked(sess)
+	m.lifeMu.Unlock()
+
+	if cb != nil {
+		t.Fatal("expireLocked returned OnExpire callback for an exited assertion")
+	}
+	if got := fired.Load(); got != 0 {
+		t.Fatalf("OnExpire fired %d times for an exited assertion", got)
+	}
+	st := m.Status()
+	if st.Active {
+		t.Fatalf("assertion should be inactive after unexpected exit: %+v", st)
+	}
+	if !strings.Contains(st.Diagnostic, "exited unexpectedly") || !strings.Contains(st.Diagnostic, "boom") {
+		t.Fatalf("Diagnostic = %q, want preserved unexpected-exit detail", st.Diagnostic)
+	}
+	clk.Advance(2 * time.Hour)
+	if got := fired.Load(); got != 0 {
+		t.Fatalf("OnExpire fired %d times later", got)
+	}
+	// The Done watcher must observe an already-retired session and leave the
+	// diagnostic untouched.
+	time.Sleep(20 * time.Millisecond)
+	if st := m.Status(); !strings.Contains(st.Diagnostic, "exited unexpectedly") {
+		t.Fatalf("Diagnostic lost after Done watcher ran: %+v", st)
 	}
 }
 

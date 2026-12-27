@@ -162,12 +162,15 @@ type session struct {
 	startedAt time.Time
 	expiresAt time.Time
 	timer     timer
+	ctx       context.Context
 	cancel    context.CancelFunc
 	ended     chan struct{}
 }
 
 // Start launches a keep-awake assertion. If an assertion is already active it
-// is cleanly stopped and replaced before the new one starts.
+// is cleanly stopped and replaced before the new one starts; if the previous
+// assertion cannot be stopped while alive, Start returns the error and leaves
+// it tracked instead of spawning an overlapping assertion.
 func (m *Manager) Start(ctx context.Context, opts Options) (Status, error) {
 	if m == nil {
 		return Status{}, ErrStartFailed
@@ -246,6 +249,7 @@ func (m *Manager) startLocked(ctx context.Context, opts Options) (Status, error)
 		opts:      opts,
 		startedAt: startedAt,
 		expiresAt: expiresAt,
+		ctx:       sessCtx,
 		cancel:    cancel,
 		ended:     make(chan struct{}),
 	}
@@ -274,7 +278,10 @@ func (m *Manager) startLocked(ctx context.Context, opts Options) (Status, error)
 }
 
 // Stop terminates the active assertion, if any, and waits for it to be
-// reaped. It is idempotent and returns nil when already inactive.
+// reaped. It is idempotent and returns nil when already inactive. If the
+// backend fails to stop an assertion that is still alive, Stop returns that
+// error and the session stays active with an explicit Diagnostic until the
+// assertion exits or a later Stop succeeds.
 func (m *Manager) Stop() error {
 	if m == nil {
 		return nil
@@ -289,23 +296,79 @@ func (m *Manager) Close() error {
 	return m.Stop()
 }
 
-// stopCurrentLocked requires lifeMu to be held.
+// stopCurrentLocked requires lifeMu to be held. It stops the active session
+// if one is running. If the backend cannot stop the assertion while it is
+// still alive, the session stays tracked (Active=true) with an explicit
+// diagnostic and the error is returned so callers never silently spawn an
+// overlapping assertion.
 func (m *Manager) stopCurrentLocked() error {
 	m.mu.Lock()
 	sess := m.sess
-	m.sess = nil
-	m.diagnostic = ""
+	m.mu.Unlock()
 	if sess == nil {
+		return nil
+	}
+	return m.attemptStopLocked(sess, "assertion teardown failed")
+}
+
+// attemptStopLocked tries to stop sess and requires lifeMu to be held. On
+// success it retires the session and clears the diagnostic. If the backend
+// reports an error and the assertion has not exited, the session remains
+// current with an explicit degraded diagnostic, its expiry timer is stopped,
+// and its Done watcher stays alive to clean up when the assertion exits.
+func (m *Manager) attemptStopLocked(sess *session, failContext string) error {
+	m.mu.Lock()
+	if m.sess != sess {
 		m.mu.Unlock()
 		return nil
 	}
 	if sess.timer != nil {
 		sess.timer.Stop()
+		sess.timer = nil
+	}
+	m.mu.Unlock()
+
+	err := sess.handle.Stop()
+	exited := assertionDone(sess.handle)
+
+	m.mu.Lock()
+	if m.sess != sess {
+		m.mu.Unlock()
+		return nil
+	}
+	if err != nil && !exited {
+		m.diagnostic = fmt.Sprintf("awake: %s: %v; assertion is still active", failContext, err)
+		m.mu.Unlock()
+		return err
+	}
+	m.diagnostic = ""
+	m.removeSessionLocked(sess)
+	m.mu.Unlock()
+	return nil
+}
+
+// removeSessionLocked retires sess and releases its watchers. It requires
+// lifeMu and mu to be held and sess to be the current session.
+func (m *Manager) removeSessionLocked(sess *session) {
+	if m.sess != sess {
+		return
+	}
+	m.sess = nil
+	if sess.timer != nil {
+		sess.timer.Stop()
+		sess.timer = nil
 	}
 	sess.cancel()
 	close(sess.ended)
-	m.mu.Unlock()
-	return sess.handle.Stop()
+}
+
+func assertionDone(a Assertion) bool {
+	select {
+	case <-a.Done():
+		return true
+	default:
+		return false
+	}
 }
 
 // Status returns a thread-safe snapshot with a freshly computed Remaining.
@@ -348,33 +411,52 @@ func (m *Manager) statusLocked() Status {
 	return st
 }
 
-// expire handles natural timed expiry for sess.
+// expire is the timer callback for sess. It acquires lifeMu and delegates to
+// expireLocked, invoking any OnExpire callback after all locks are released.
 func (m *Manager) expire(sess *session) {
 	m.lifeMu.Lock()
-	m.mu.Lock()
-	if m.sess != sess {
-		m.mu.Unlock()
-		m.lifeMu.Unlock()
-		return
-	}
-	m.sess = nil
-	m.diagnostic = ""
-	sess.cancel()
-	close(sess.ended)
-	cb := sess.opts.OnExpire
-	m.mu.Unlock()
-
-	if err := sess.handle.Stop(); err != nil {
-		m.mu.Lock()
-		m.diagnostic = fmt.Sprintf("awake: assertion cleanup after expiry failed: %v", err)
-		m.mu.Unlock()
-	}
-	status := m.Status()
+	cb, status := m.expireLocked(sess)
 	m.lifeMu.Unlock()
-
 	if cb != nil {
 		cb(status)
 	}
+}
+
+// expireLocked handles a timer firing for sess and requires lifeMu to be
+// held. It returns a non-nil callback only when natural timed expiry actually
+// stopped the assertion; the callback must be invoked after releasing all
+// locks. If the backend assertion already exited, or the lifetime context is
+// already canceled, expiry is handled by those paths and OnExpire is not
+// returned. If the assertion cannot be stopped and is still alive, the
+// session stays active with an explicit diagnostic and no callback is
+// returned.
+func (m *Manager) expireLocked(sess *session) (func(Status), Status) {
+	m.mu.Lock()
+	if m.sess != sess {
+		m.mu.Unlock()
+		return nil, Status{}
+	}
+	m.mu.Unlock()
+
+	// Non-blocking check: the backend assertion already exited.
+	select {
+	case <-sess.handle.Done():
+		m.finishExitLocked(sess, sess.handle.Err())
+		return nil, Status{}
+	default:
+	}
+
+	// Non-blocking check: the lifetime context was already canceled.
+	if sess.ctx.Err() != nil {
+		_ = m.attemptStopLocked(sess, "assertion cleanup after context cancellation failed")
+		return nil, Status{}
+	}
+
+	cb := sess.opts.OnExpire
+	if err := m.attemptStopLocked(sess, "assertion cleanup after natural expiry failed"); err != nil {
+		return nil, Status{}
+	}
+	return cb, m.Status()
 }
 
 // interrupt stops sess after its lifetime context was canceled, without
@@ -382,20 +464,18 @@ func (m *Manager) expire(sess *session) {
 func (m *Manager) interrupt(sess *session) {
 	m.lifeMu.Lock()
 	defer m.lifeMu.Unlock()
+	m.interruptLocked(sess)
+}
+
+// interruptLocked requires lifeMu to be held.
+func (m *Manager) interruptLocked(sess *session) {
 	m.mu.Lock()
-	if m.sess != sess {
-		m.mu.Unlock()
+	current := m.sess == sess
+	m.mu.Unlock()
+	if !current {
 		return
 	}
-	m.sess = nil
-	m.diagnostic = ""
-	if sess.timer != nil {
-		sess.timer.Stop()
-	}
-	sess.cancel()
-	close(sess.ended)
-	m.mu.Unlock()
-	_ = sess.handle.Stop()
+	_ = m.attemptStopLocked(sess, "assertion cleanup after context cancellation failed")
 }
 
 // watchContext binds a session's lifetime to its context.
@@ -416,30 +496,32 @@ func (m *Manager) watchExit(sess *session) {
 	}
 }
 
-// handleExit marks a session inactive after its backend assertion exited
-// unexpectedly and records an explicit diagnostic.
+// handleExit marks a session inactive after its backend assertion exited and
+// records an explicit diagnostic unless an earlier teardown-failure
+// diagnostic is already being preserved.
 func (m *Manager) handleExit(sess *session) {
 	exitErr := sess.handle.Err()
 
 	m.lifeMu.Lock()
 	defer m.lifeMu.Unlock()
+	m.finishExitLocked(sess, exitErr)
+}
+
+// finishExitLocked requires lifeMu to be held.
+func (m *Manager) finishExitLocked(sess *session, exitErr error) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.sess != sess {
-		m.mu.Unlock()
 		return
 	}
-	m.sess = nil
-	if sess.timer != nil {
-		sess.timer.Stop()
+	if m.diagnostic == "" {
+		diag := fmt.Sprintf("awake: backend %q exited unexpectedly", m.backendOrDefault().Name())
+		if exitErr != nil {
+			diag = fmt.Sprintf("%s: %v", diag, exitErr)
+		}
+		m.diagnostic = diag
 	}
-	sess.cancel()
-	close(sess.ended)
-	diag := fmt.Sprintf("awake: backend %q exited unexpectedly", m.backendOrDefault().Name())
-	if exitErr != nil {
-		diag = fmt.Sprintf("%s: %v", diag, exitErr)
-	}
-	m.diagnostic = diag
-	m.mu.Unlock()
+	m.removeSessionLocked(sess)
 }
 
 func (m *Manager) backendOrDefault() Backend {
