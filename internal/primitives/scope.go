@@ -140,10 +140,14 @@ func (s pathScope) contains(target string) bool {
 		if root.link != "" && root.link == resolved {
 			return true
 		}
-		if root.resolved == "" || !root.matches(root.resolved, resolved) {
+		if root.resolved == "" {
 			continue
 		}
-		if s.accepts(root, resolved, lexical, isDir) {
+		matched, ok := root.match(root.resolved, resolved)
+		if !ok {
+			continue
+		}
+		if s.accepts(root, matched, lexical, isDir) {
 			return true
 		}
 	}
@@ -175,15 +179,76 @@ func (s pathScope) resolveTarget(target string) (resolved, lexical string, isDir
 	return assessment.Resolved, expanded, lstatErr == nil && info.IsDir(), true
 }
 
-// matches compares canonical, symlink-resolved paths case-exactly. The allow
-// list never folds case: on a case-sensitive filesystem a differently cased
-// sibling directory is outside the scope, and on a case-insensitive one
-// filepath canonicalization already gives the on-disk casing.
-func (r scopeRoot) matches(root, target string) bool {
+// match reports whether target lies within this root and returns the target
+// re-anchored on the root's spelling for selector evaluation.
+//
+// Plain roots compare canonical paths case-exactly first. A case-only prefix
+// difference is accepted only when the target's prefix at the root's depth is
+// literally the same on-disk directory inode as the root: on case-insensitive
+// filesystems two spellings of one directory share their (dev, ino), while on
+// case-sensitive filesystems distinct siblings do not and stay rejected.
+func (r scopeRoot) match(root, target string) (string, bool) {
 	if r.glob {
-		return matchPath(root, target)
+		if matchPath(root, target) {
+			return target, true
+		}
+		return "", false
 	}
-	return underPath(root, target)
+	return samePathContained(root, target)
+}
+
+// samePathContained reports whether target is root itself or lies below it,
+// returning target re-anchored on root's spelling.
+func samePathContained(root, target string) (string, bool) {
+	if underPath(root, target) {
+		return target, true
+	}
+	if !underPathFold(root, target) {
+		return "", false
+	}
+	prefix, ok := ancestorAtRootDepth(root, target)
+	if !ok {
+		return "", false
+	}
+	rootInfo, err := os.Stat(root)
+	if err != nil {
+		return "", false
+	}
+	prefixInfo, err := os.Stat(prefix)
+	if err != nil {
+		return "", false
+	}
+	if !os.SameFile(rootInfo, prefixInfo) {
+		return "", false
+	}
+	rest := target[len(prefix):]
+	if rest == "" {
+		return root, true
+	}
+	return root + rest, true
+}
+
+// ancestorAtRootDepth returns the prefix of target with the same number of
+// path components as root, or false when target is shallower than root or
+// the volumes differ.
+func ancestorAtRootDepth(root, target string) (string, bool) {
+	rootVol, rootParts := splitPathComponents(root)
+	targetVol, targetParts := splitPathComponents(target)
+	if rootVol != targetVol || len(rootParts) == 0 || len(targetParts) < len(rootParts) {
+		return "", false
+	}
+	prefix := rootVol + string(filepath.Separator) + strings.Join(targetParts[:len(rootParts)], string(filepath.Separator))
+	return prefix, true
+}
+
+func splitPathComponents(p string) (string, []string) {
+	vol := filepath.VolumeName(p)
+	rest := strings.TrimPrefix(p[len(vol):], string(filepath.Separator))
+	rest = strings.TrimSuffix(rest, string(filepath.Separator))
+	if rest == "" {
+		return vol, nil
+	}
+	return vol, strings.Split(rest, string(filepath.Separator))
 }
 
 // accepts applies the descriptor's item-selection rules to a resolved target
