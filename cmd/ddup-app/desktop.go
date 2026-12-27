@@ -15,11 +15,14 @@ import (
 
 const (
 	appName                  = "DDUP"
-	appVersion               = "0.2.0"
 	trayID                   = "ddup.status"
 	trayToolTip              = "DDUP — System Health & Maintenance"
 	defaultTelemetryInterval = 2 * time.Second
 )
+
+// appVersion mirrors version in cmd/ddup-app/mygo.json and is overridden at
+// build time via -ldflags "-X main.appVersion=...".
+var appVersion = "0.2.0"
 
 // desktopOptions is the testable seam for the desktop host. Zero-ish values
 // default to the real MyGo application; tests inject enableTray, quitApp,

@@ -9,7 +9,8 @@ import (
 	"github.com/lidessen/ddup/internal/tui"
 )
 
-const version = "2.0.0-dev"
+// version is overridden at build time via -ldflags "-X main.version=...".
+var version = "2.0.0-dev"
 
 func main() {
 	opts := cli.Options{
