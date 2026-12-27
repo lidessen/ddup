@@ -5,6 +5,7 @@ package monitor
 import (
 	"context"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -89,12 +90,19 @@ func assertSnapshotHonest(t *testing.T, snap Snapshot) {
 	if h.Breakdown.Total > 0 && len(h.Reasons) == 0 {
 		t.Errorf("health deductions without reasons: %+v", h)
 	}
+	// CPU usage availability must agree with the health score: an unmeasured
+	// usage value is never scored as idle, and a measured one is never
+	// reported as degraded.
+	if slices.Contains(h.DegradedInputs, DegradedInputCPUUsage) == snap.CPU.UsageAvailable {
+		t.Errorf("CPU UsageAvailable=%v disagrees with health degraded inputs %v",
+			snap.CPU.UsageAvailable, h.DegradedInputs)
+	}
 }
 
 func logSubsystemStatuses(t *testing.T, snap Snapshot) {
 	t.Helper()
 	t.Logf("host: %s (%s %s, %s %s) status=%s diag=%q", snap.Host.Hostname, snap.Host.ChipModel, snap.Host.Arch, snap.Host.OSVersion, snap.Host.OSBuild, snap.Host.Status, snap.Host.Diagnostic)
-	t.Logf("cpu: status=%s usage=%.2f%% idle=%.2f%% load=%v per_core=%s split=%s temp=%s diag=%q", snap.CPU.Status, snap.CPU.UsagePercent, snap.CPU.IdlePercent, snap.CPU.LoadAvg, snap.CPU.PerCoreStatus, snap.CPU.SplitStatus, snap.CPU.TempStatus, snap.CPU.Diagnostic)
+	t.Logf("cpu: status=%s usage=%.2f%% (available=%v) idle=%.2f%% load=%v per_core=%s split=%s temp=%s diag=%q", snap.CPU.Status, snap.CPU.UsagePercent, snap.CPU.UsageAvailable, snap.CPU.IdlePercent, snap.CPU.LoadAvg, snap.CPU.PerCoreStatus, snap.CPU.SplitStatus, snap.CPU.TempStatus, snap.CPU.Diagnostic)
 	t.Logf("gpu: status=%s name=%q util=%v renderer=%v tiler=%v mem=%v power=%v temp=%v diag=%q", snap.GPU.Status, snap.GPU.Name, ptrValue(snap.GPU.UtilizationPercent), ptrValue(snap.GPU.RendererPercent), ptrValue(snap.GPU.TilerPercent), uintPtrValue(snap.GPU.InUseMemoryBytes), ptrValue(snap.GPU.PowerWatts), ptrValue(snap.GPU.TempCelsius), snap.GPU.Diagnostic)
 	t.Logf("memory: status=%s used=%d/%d (%.2f%%) pressure=%s diag=%q", snap.Memory.Status, snap.Memory.UsedBytes, snap.Memory.TotalBytes, snap.Memory.UsedPercent, snap.Memory.PressureLevel, snap.Memory.Diagnostic)
 	t.Logf("disk: status=%s path=%q used=%d/%d (%.2f%%) diag=%q", snap.Disk.Status, snap.Disk.MountPoint, snap.Disk.UsedBytes, snap.Disk.TotalBytes, snap.Disk.UsedPercent, snap.Disk.Diagnostic)
@@ -104,7 +112,7 @@ func logSubsystemStatuses(t *testing.T, snap Snapshot) {
 	t.Logf("top_processes: status=%s by_cpu=%d by_memory=%d limit=%d diag=%q", snap.TopProcesses.Status, len(snap.TopProcesses.ByCPU), len(snap.TopProcesses.ByMemory), snap.TopProcesses.Limit, snap.TopProcesses.Diagnostic)
 	t.Logf("media: status=%s camera=%v mic=%v diag=%q", snap.Media.Status, ptrValueBool(snap.Media.CameraInUse), ptrValueBool(snap.Media.MicInUse), snap.Media.Diagnostic)
 	t.Logf("maintenance: status=%s cleaned_bytes=%d upgraded=%d runs=%d diag=%q", snap.Maintenance.Status, snap.Maintenance.CleanedBytes, snap.Maintenance.UpgradedCount, snap.Maintenance.CleanedRuns, snap.Maintenance.Diagnostic)
-	t.Logf("health: score=%d tier=%s breakdown=%+v reasons=%v", snap.Health.Score, snap.Health.Tier, snap.Health.Breakdown, snap.Health.Reasons)
+	t.Logf("health: score=%d tier=%s breakdown=%+v reasons=%v degraded_inputs=%v", snap.Health.Score, snap.Health.Tier, snap.Health.Breakdown, snap.Health.Reasons, snap.Health.DegradedInputs)
 }
 
 func ptrValue(p *float64) any {

@@ -193,7 +193,75 @@ const fixtureBluetoothJSON = `{
   ]
 }`
 
-const fixtureMediaAudioActive = `+-o IOAudioEngine  <class IOAudioEngine, id 0x1, registered, matched, active, busy 0, retain 5>
+// Audio registry fixtures mirror `ioreg -r -d 2 -w 0 -c IOAudioEngine`: every
+// engine root is followed by its IOAudioStream children, whose
+// IOAudioStreamDirection (1 = input, 0 = output) is what separates microphone
+// capture from playback.
+const fixtureMediaAudioActive = `+-o AppleHDAEngineInput  <class AppleHDAEngine, id 0x1000001, registered, matched, active, busy 0, retain 6>
+  | {
+  |   "IOAudioEngineState" = 2
+  |   "IOAudioEngineName" = "AppleHDAEngineInput"
+  |   "IOAudioEngineNumActiveUserClients" = 1
+  |   "IOUserClientCreator" = "pid 1234, Zoom"
+  | }
+  |
+  +-o IOAudioStream  <class IOAudioStream, id 0x1000002, registered, matched, active, busy 0, retain 6>
+    | {
+    |   "IOAudioStreamDirection" = 1
+    |   "IOAudioStreamFormat" = {"IOAudioStreamFormatBytesPerPacket"=4,"IOAudioStreamFormatChannels"=2}
+    | }
+`
+
+const fixtureMediaAudioIdle = `+-o AppleHDAEngineInput  <class AppleHDAEngine, id 0x1000003, registered, matched, active, busy 0, retain 6>
+  | {
+  |   "IOAudioEngineState" = 0
+  |   "IOAudioEngineName" = "AppleHDAEngineInput"
+  |   "IOAudioEngineNumActiveUserClients" = 0
+  | }
+  |
+  +-o IOAudioStream  <class IOAudioStream, id 0x1000004, registered, matched, active, busy 0, retain 6>
+    | {
+    |   "IOAudioStreamDirection" = 1
+    | }
+`
+
+// Playback only: a running output engine must never read as microphone use.
+const fixtureMediaAudioOutputActive = `+-o AppleHDAEngineOutput  <class AppleHDAEngine, id 0x1000005, registered, matched, active, busy 0, retain 6>
+  | {
+  |   "IOAudioEngineState" = 2
+  |   "IOAudioEngineName" = "AppleHDAEngineOutput"
+  |   "IOAudioEngineNumActiveUserClients" = 1
+  |   "IOUserClientCreator" = "pid 4321, Music"
+  | }
+  |
+  +-o IOAudioStream  <class IOAudioStream, id 0x1000006, registered, matched, active, busy 0, retain 6>
+    | {
+    |   "IOAudioStreamDirection" = 0
+    | }
+`
+
+// A duplex headset engine: one running state covers both directions, so the
+// microphone cannot be told apart from playback.
+const fixtureMediaAudioDuplex = `+-o AppleUSBAudioEngine  <class AppleUSBAudioEngine, id 0x1000007, registered, matched, active, busy 0, retain 6>
+  | {
+  |   "IOAudioEngineState" = 2
+  |   "IOAudioEngineNumActiveUserClients" = 1
+  |   "IOUserClientCreator" = "pid 4321, Music"
+  | }
+  |
+  +-o IOAudioStream  <class IOAudioStream, id 0x1000008, registered, matched, active, busy 0, retain 6>
+    | {
+    |   "IOAudioStreamDirection" = 0
+    | }
+  +-o IOAudioStream  <class IOAudioStream, id 0x1000009, registered, matched, active, busy 0, retain 6>
+    | {
+    |   "IOAudioStreamDirection" = 1
+    | }
+`
+
+// An engine with no stream children (or a registry read without them): even a
+// microphone-sounding name is not evidence of input capability.
+const fixtureMediaAudioNoDirection = `+-o IOAudioEngine  <class IOAudioEngine, id 0x1, registered, matched, active, busy 0, retain 5>
     {
       "IOAudioEngineState" = 1
       "IOAudioEngineName" = "Built-in Microphone"
@@ -201,11 +269,21 @@ const fixtureMediaAudioActive = `+-o IOAudioEngine  <class IOAudioEngine, id 0x1
     }
 `
 
-const fixtureMediaAudioIdle = `+-o IOAudioEngine  <class IOAudioEngine, id 0x2, registered, matched, active, busy 0, retain 5>
-    {
-      "IOAudioEngineState" = 0
-    }
+// An input engine that exposes no activity evidence at all.
+const fixtureMediaAudioInputUnmeasured = `+-o AppleHDAEngineInput  <class AppleHDAEngine, id 0x100000a, registered, matched, active, busy 0, retain 6>
+  | {
+  |   "IOAudioEngineName" = "AppleHDAEngineInput"
+  | }
+  |
+  +-o IOAudioStream  <class IOAudioStream, id 0x100000b, registered, matched, active, busy 0, retain 6>
+    | {
+    |   "IOAudioStreamDirection" = 1
+    | }
 `
+
+// Playback and capture at once: only the input engine's client is a mic
+// client.
+const fixtureMediaAudioInputAndOutputActive = fixtureMediaAudioOutputActive + fixtureMediaAudioActive
 
 const fixtureMediaCameraActive = `+-o AppleCameraInterface  <class AppleCameraInterface, id 0x3, registered, matched>
     {

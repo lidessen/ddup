@@ -274,6 +274,8 @@ func (m *Monitor) collectCPU(ctx context.Context) CPUStats {
 		"CPU temperature unavailable (SMC sensors require root)",
 	)
 
+	// The two failure paths below leave UsageAvailable false: their zero
+	// UsagePercent is a placeholder, never an idle reading.
 	out, err := m.run(ctx, cmdPS, "-axo", "pid=,pcpu=,rss=,time=,comm=")
 	if err != nil {
 		diags = append(diags, "CPU usage unavailable: ps failed: "+err.Error())
@@ -334,6 +336,7 @@ func (m *Monitor) collectCPU(ctx context.Context) CPUStats {
 
 	stats.UsagePercent = clampPercent(usage)
 	stats.IdlePercent = clampPercent(100 - stats.UsagePercent)
+	stats.UsageAvailable = true
 	stats.Status = StatusDegraded
 	stats.Diagnostic = strings.Join(diags, "; ")
 	return stats
@@ -398,12 +401,13 @@ func (m *Monitor) collectMemory(ctx context.Context) MemoryStats {
 		diags = append(diags, "vm_stat missing purgeable pages")
 	}
 
-	page := vm.PageSize
-	app := saturatingSub(vm.Anonymous, vm.Purgeable) * page
-	wired := vm.Wired * page
-	compressed := vm.CompressorOccupied * page
-	cached := (vm.FileBacked + vm.Purgeable) * page
-	used := app + wired + compressed
+	pageBytes, err := vmStatByteTotals(vm)
+	if err != nil {
+		diags = append(diags, err.Error())
+		stats.Diagnostic = strings.Join(diags, "; ")
+		return stats
+	}
+	used := pageBytes.Used
 	if used > total {
 		used = total
 	}
@@ -412,10 +416,10 @@ func (m *Monitor) collectMemory(ctx context.Context) MemoryStats {
 	stats.TotalBytes = total
 	stats.UsedBytes = used
 	stats.AvailableBytes = available
-	stats.AppBytes = app
-	stats.WiredBytes = wired
-	stats.CompressedBytes = compressed
-	stats.CachedBytes = cached
+	stats.AppBytes = pageBytes.App
+	stats.WiredBytes = pageBytes.Wired
+	stats.CompressedBytes = pageBytes.Compressed
+	stats.CachedBytes = pageBytes.Cached
 	stats.UsedPercent = percentOf(used, total)
 	if pressureKnown && len(diags) == 0 {
 		stats.Status = StatusAvailable
@@ -431,6 +435,10 @@ func (m *Monitor) collectMemory(ctx context.Context) MemoryStats {
 func (m *Monitor) collectNetwork(ctx context.Context) NetworkStats {
 	stats := NetworkStats{Status: StatusUnavailable}
 	out, err := m.run(ctx, cmdNetstat, "-ibn")
+	// Timestamp the counters the moment netstat produced them. Reading the
+	// clock after the route and hardware-port lookups below would pair these
+	// counters with a later instant and inflate the next rate.
+	sampleTime := m.now()
 	if err != nil {
 		stats.Diagnostic = "netstat -ibn unavailable: " + err.Error()
 		return stats
@@ -477,32 +485,9 @@ func (m *Monitor) collectNetwork(ctx context.Context) NetworkStats {
 		diags = append(diags, "selected busiest interface because no default route matched")
 	}
 
-	now := m.now()
-	m.mu.Lock()
-	prev := m.netPrev
-	rateComputed := false
-	rateDiag := ""
-	if prev != nil && prev.iface == active {
-		elapsed := now.Sub(prev.at)
-		if elapsed > 0 {
-			rxRate, rxReset := computeByteRate(prev.rx, c.RxBytes, elapsed)
-			txRate, txReset := computeByteRate(prev.tx, c.TxBytes, elapsed)
-			stats.RxBytesPerSec = rxRate
-			stats.TxBytesPerSec = txRate
-			rateComputed = true
-			if rxReset || txReset {
-				rateDiag = "network counter reset detected; rate clamped to zero"
-			}
-		} else {
-			rateDiag = "non-monotonic sample clock; network rate unavailable"
-		}
-	} else if prev != nil {
-		rateDiag = fmt.Sprintf("network interface changed from %s to %s; rate sample primed", prev.iface, active)
-	} else {
-		rateDiag = "priming network rate sample; throughput available on next sample"
-	}
-	m.netPrev = &networkPrevSample{iface: active, at: now, rx: c.RxBytes, tx: c.TxBytes}
-	m.mu.Unlock()
+	rxRate, txRate, rateComputed, rateDiag := m.networkRates(active, c.RxBytes, c.TxBytes, sampleTime)
+	stats.RxBytesPerSec = rxRate
+	stats.TxBytesPerSec = txRate
 
 	if rateDiag != "" {
 		diags = append(diags, rateDiag)
@@ -722,14 +707,19 @@ func (m *Monitor) collectMedia(ctx context.Context) MediaStatus {
 	stats := MediaStatus{Status: StatusUnavailable}
 	var diags []string
 
-	audioOut, audioErr := m.run(ctx, cmdIOReg, "-r", "-d", "1", "-w", "0", "-c", "IOAudioEngine")
+	// Depth 2 includes each engine's IOAudioStream children, whose
+	// IOAudioStreamDirection is what separates microphone input from playback.
+	audioOut, audioErr := m.run(ctx, cmdIOReg, "-r", "-d", "2", "-w", "0", "-c", "IOAudioEngine")
 	if audioErr != nil {
 		diags = append(diags, "audio registry unavailable: "+audioErr.Error())
 	} else {
-		mic, clients := parseAudioIOReg(audioOut)
+		mic, clients, micDiag := parseAudioIOReg(audioOut)
 		stats.MicInUse = mic
 		if len(clients) > 0 {
 			stats.MicClients = clients
+		}
+		if micDiag != "" {
+			diags = append(diags, micDiag)
 		}
 	}
 	cameraOut, cameraErr := m.run(ctx, cmdIOReg, "-r", "-d", "1", "-w", "0", "-c", "AppleCameraInterface")
@@ -741,9 +731,6 @@ func (m *Monitor) collectMedia(ctx context.Context) MediaStatus {
 		if len(clients) > 0 {
 			stats.CameraClients = clients
 		}
-	}
-	if stats.MicInUse == nil {
-		diags = append(diags, "microphone in-use state not exposed zero-root by IOAudioEngine (requires TCC/root)")
 	}
 	if stats.CameraInUse == nil {
 		diags = append(diags, "camera in-use state not exposed zero-root by AppleCameraInterface (requires TCC/root)")

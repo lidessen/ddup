@@ -460,12 +460,55 @@ func computeByteRate(prev, curr uint64, elapsed time.Duration) (rate float64, re
 	return round2(float64(curr-prev) / elapsed.Seconds()), false
 }
 
+// ---- Network rate baseline ----
+
+// networkRates converts a counter sample taken at sampleTime into bytes/sec
+// against the stored baseline and replaces the baseline with the new sample.
+// Callers must pass the timestamp captured together with the counters: pairing
+// counters with a later clock reading understates elapsed time and inflates
+// the rate.
+//
+// Samples are accepted in strictly increasing timestamp order only. A delayed
+// (out-of-order) sample never replaces a newer baseline, because its older
+// counters would then be paired with a newer timestamp and produce a bogus
+// rate; it is reported as not computed with an explicit diagnostic instead.
+//
+// computed reports whether rates were derived. A non-empty diag explains every
+// case where they were not, and also a counter reset where they were clamped.
+func (m *Monitor) networkRates(iface string, rx, tx uint64, sampleTime time.Time) (rxRate, txRate float64, computed bool, diag string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	prev := m.netPrev
+	if prev != nil && !sampleTime.After(prev.at) {
+		return 0, 0, false, "out-of-order network sample; rate unavailable and newer baseline preserved"
+	}
+
+	next := &networkPrevSample{iface: iface, at: sampleTime, rx: rx, tx: tx}
+	m.netPrev = next
+	switch {
+	case prev == nil:
+		return 0, 0, false, "priming network rate sample; throughput available on next sample"
+	case prev.iface != iface:
+		return 0, 0, false, fmt.Sprintf("network interface changed from %s to %s; rate sample primed", prev.iface, iface)
+	}
+
+	elapsed := sampleTime.Sub(prev.at)
+	rxRate, rxReset := computeByteRate(prev.rx, rx, elapsed)
+	txRate, txReset := computeByteRate(prev.tx, tx, elapsed)
+	if rxReset || txReset {
+		return rxRate, txRate, true, "network counter reset detected; rate clamped to zero"
+	}
+	return rxRate, txRate, true, ""
+}
+
 // ---- Snapshot cloning ----
 
 func cloneSnapshot(s Snapshot) Snapshot {
 	s.CPU.PerCore = slices.Clone(s.CPU.PerCore)
 	s.CPU.TempCelsius = cloneFloatPtr(s.CPU.TempCelsius)
 	s.Health.Reasons = slices.Clone(s.Health.Reasons)
+	s.Health.DegradedInputs = slices.Clone(s.Health.DegradedInputs)
 	s.GPU = cloneGPUStats(s.GPU)
 	s.Network.LatencyMs = cloneFloatPtr(s.Network.LatencyMs)
 	s.Bluetooth = cloneBluetooth(s.Bluetooth)

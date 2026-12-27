@@ -67,6 +67,25 @@ func saturatingSub(a, b uint64) uint64 {
 	return a - b
 }
 
+// mulUint64 returns a*b and reports whether the product fits in uint64.
+func mulUint64(a, b uint64) (uint64, bool) {
+	if a == 0 || b == 0 {
+		return 0, true
+	}
+	if a > math.MaxUint64/b {
+		return 0, false
+	}
+	return a * b, true
+}
+
+// addUint64 returns a+b and reports whether the sum fits in uint64.
+func addUint64(a, b uint64) (uint64, bool) {
+	if a > math.MaxUint64-b {
+		return 0, false
+	}
+	return a + b, true
+}
+
 // ---- sysctl parsing ----
 
 func parseLoadAvg(raw string) ([3]float64, bool) {
@@ -250,6 +269,67 @@ func parseVMStat(data []byte) (vmStatValues, error) {
 		return vmStatValues{}, fmt.Errorf("monitor: parse vm_stat: no recognized counters")
 	}
 	return v, nil
+}
+
+// vmStatBytes holds the byte quantities derived from vm_stat page counts.
+type vmStatBytes struct {
+	App        uint64
+	Wired      uint64
+	Compressed uint64
+	Cached     uint64
+	Used       uint64
+}
+
+// vmStatByteTotals converts vm_stat page counts to bytes:
+//
+//	AppBytes        = max(Anonymous - Purgeable, 0) * pageSize
+//	WiredBytes      = Wired * pageSize
+//	CompressedBytes = CompressorOccupied * pageSize
+//	UsedBytes       = AppBytes + WiredBytes + CompressedBytes
+//	CachedBytes     = (FileBacked + Purgeable) * pageSize
+//
+// Every product and sum is range-checked. A corrupt or absurd page count
+// returns an error instead of wrapping into a small value that would read as
+// a plausible memory figure.
+func vmStatByteTotals(vm vmStatValues) (vmStatBytes, error) {
+	scaled := func(pages uint64, what string) (uint64, error) {
+		v, ok := mulUint64(pages, vm.PageSize)
+		if !ok {
+			return 0, fmt.Errorf("monitor: vm_stat: %s page count %d overflows the byte range at page size %d",
+				what, pages, vm.PageSize)
+		}
+		return v, nil
+	}
+
+	app, err := scaled(saturatingSub(vm.Anonymous, vm.Purgeable), "anonymous")
+	if err != nil {
+		return vmStatBytes{}, err
+	}
+	wired, err := scaled(vm.Wired, "wired")
+	if err != nil {
+		return vmStatBytes{}, err
+	}
+	compressed, err := scaled(vm.CompressorOccupied, "compressor")
+	if err != nil {
+		return vmStatBytes{}, err
+	}
+	cachedPages, ok := addUint64(vm.FileBacked, vm.Purgeable)
+	if !ok {
+		return vmStatBytes{}, fmt.Errorf("monitor: vm_stat: cached page count overflows uint64")
+	}
+	cached, err := scaled(cachedPages, "cached")
+	if err != nil {
+		return vmStatBytes{}, err
+	}
+	used, ok := addUint64(app, wired)
+	if !ok {
+		return vmStatBytes{}, fmt.Errorf("monitor: vm_stat: used byte total overflows uint64")
+	}
+	used, ok = addUint64(used, compressed)
+	if !ok {
+		return vmStatBytes{}, fmt.Errorf("monitor: vm_stat: used byte total overflows uint64")
+	}
+	return vmStatBytes{App: app, Wired: wired, Compressed: compressed, Cached: cached, Used: used}, nil
 }
 
 // ---- netstat parsing ----
@@ -509,6 +589,12 @@ func parsePS(data []byte) ([]psProcess, error) {
 
 // parseCPUTime parses macOS ps TIME values such as "0:00.00", "12:34.56",
 // "1:02:03", and "2-03:04:05".
+//
+// Every sub-field below the leading one must be in range (minutes and seconds
+// below 60 whenever a higher field is present), every field must be
+// non-negative and finite, and the total must fit in a time.Duration.
+// Out-of-range input is rejected instead of wrapping into a duration that
+// looks plausible.
 func parseCPUTime(raw string) (time.Duration, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -527,44 +613,42 @@ func parseCPUTime(raw string) (time.Duration, error) {
 	if len(parts) < 1 || len(parts) > 3 {
 		return 0, fmt.Errorf("monitor: parse cpu time %q: invalid field count", raw)
 	}
+
 	var secs float64
-	switch len(parts) {
-	case 1:
-		v, err := strconv.ParseFloat(parts[0], 64)
-		if err != nil {
-			return 0, fmt.Errorf("monitor: parse cpu time %q: %w", raw, err)
+	for i, part := range parts {
+		last := i == len(parts)-1
+		if last {
+			v, err := strconv.ParseFloat(part, 64)
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+				return 0, fmt.Errorf("monitor: parse cpu time %q: invalid seconds", raw)
+			}
+			if i > 0 && v >= 60 {
+				return 0, fmt.Errorf("monitor: parse cpu time %q: seconds out of range", raw)
+			}
+			secs += v
+			continue
 		}
-		secs = v
-	case 2:
-		m, err := strconv.ParseInt(parts[0], 10, 64)
-		if err != nil || m < 0 {
-			return 0, fmt.Errorf("monitor: parse cpu time %q: invalid minutes", raw)
+		v, err := strconv.ParseInt(part, 10, 64)
+		if err != nil || v < 0 {
+			return 0, fmt.Errorf("monitor: parse cpu time %q: invalid field %q", raw, part)
 		}
-		sec, err := strconv.ParseFloat(parts[1], 64)
-		if err != nil || sec < 0 {
-			return 0, fmt.Errorf("monitor: parse cpu time %q: invalid seconds", raw)
+		if i > 0 && v >= 60 {
+			return 0, fmt.Errorf("monitor: parse cpu time %q: field %q out of range", raw, part)
 		}
-		secs = float64(m)*60 + sec
-	case 3:
-		h, err := strconv.ParseInt(parts[0], 10, 64)
-		if err != nil || h < 0 {
-			return 0, fmt.Errorf("monitor: parse cpu time %q: invalid hours", raw)
+		// Fields count down from the right: seconds, minutes, hours.
+		unit := 1.0
+		for k := i + 1; k < len(parts); k++ {
+			unit *= 60
 		}
-		m, err := strconv.ParseInt(parts[1], 10, 64)
-		if err != nil || m < 0 {
-			return 0, fmt.Errorf("monitor: parse cpu time %q: invalid minutes", raw)
-		}
-		sec, err := strconv.ParseFloat(parts[2], 64)
-		if err != nil || sec < 0 {
-			return 0, fmt.Errorf("monitor: parse cpu time %q: invalid seconds", raw)
-		}
-		secs = float64(h)*3600 + float64(m)*60 + sec
+		secs += float64(v) * unit
 	}
-	if math.IsNaN(secs) || math.IsInf(secs, 0) || secs < 0 {
-		return 0, fmt.Errorf("monitor: parse cpu time %q: non-finite value", raw)
+	secs += float64(days) * 86400
+
+	ns := secs * float64(time.Second)
+	if math.IsNaN(ns) || math.IsInf(ns, 0) || ns < 0 || ns >= float64(math.MaxInt64) {
+		return 0, fmt.Errorf("monitor: parse cpu time %q: out of range", raw)
 	}
-	total := time.Duration(days)*24*time.Hour + time.Duration(math.Round(secs*float64(time.Second)))
-	return total, nil
+	return time.Duration(math.Round(ns)), nil
 }
 
 func topProcessesByCPU(procs []psProcess, limit int) []ProcessInfo {
@@ -1204,12 +1288,15 @@ func batteryPercent(v any) *int {
 
 // ---- media (camera/mic) ioreg parsing ----
 
+// cutIORegLine splits a `"key" = value` property line. ioreg prefixes nested
+// property lines with tree guide characters (spaces and `|`), so they are
+// stripped before the key is read.
 func cutIORegLine(line string) (key, val string, ok bool) {
 	left, right, found := strings.Cut(line, "=")
 	if !found {
 		return "", "", false
 	}
-	key = strings.Trim(strings.TrimSpace(left), `"`)
+	key = strings.Trim(strings.TrimSpace(strings.TrimLeft(left, " |")), `"`)
 	val = strings.Trim(strings.TrimSpace(right), `"`)
 	if key == "" {
 		return "", "", false
@@ -1228,13 +1315,77 @@ func parseIORegBool(val string) (bool, bool) {
 	}
 }
 
-// parseAudioIOReg extracts microphone/audio engine activity from
-// `ioreg -c IOAudioEngine`. It returns nil when no IOAudioEngineState entry is
-// present, avoiding a fabricated false value.
-func parseAudioIOReg(data []byte) (inUse *bool, clients []string) {
-	found := false
-	anyActive := false
+// audioEngineBlock accumulates the properties of one IOAudioEngine subtree
+// (the engine node plus its IOAudioStream children).
+type audioEngineBlock struct {
+	state       int
+	hasState    bool
+	activeUsers int
+	hasUsers    bool
+
+	inputStreams  int
+	outputStreams int
+	// unknownDirection records a stream whose direction could not be read as
+	// input (1) or output (0).
+	unknownDirection bool
+
+	clients []string
+}
+
+// active reports whether the engine is running or has user clients attached.
+func (b *audioEngineBlock) active() bool {
+	return (b.hasState && b.state > 0) || (b.hasUsers && b.activeUsers > 0)
+}
+
+// measured reports whether the block exposes any activity evidence.
+func (b *audioEngineBlock) measured() bool {
+	return b.hasState || b.hasUsers
+}
+
+// ioregNodeIndent reports how many guide characters (spaces and '|') precede
+// a `+-o` node line. Zero means a subtree root; ok is false for any other
+// line.
+func ioregNodeIndent(line string) (indent int, ok bool) {
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case ' ', '|':
+			continue
+		case '+':
+			return i, strings.HasPrefix(line[i:], "+-o ")
+		default:
+			return 0, false
+		}
+	}
+	return 0, false
+}
+
+// parseAudioIOReg extracts microphone in-use state from
+// `ioreg -r -d 2 -c IOAudioEngine`, which shows each engine together with its
+// IOAudioStream children.
+//
+// A running audio engine is not evidence of microphone use: the same state
+// is reported while audio is merely playing through speakers or headphones.
+// MicInUse is therefore derived only from engines that positively expose an
+// input stream (IOAudioStreamDirection = 1) and no output stream. Whenever
+// the registry cannot distinguish input from output, or an input engine
+// exposes no activity evidence, inUse stays nil and diag explains why instead
+// of asserting a value that playback would falsify.
+//
+// clients lists the user clients of active input engines only.
+func parseAudioIOReg(data []byte) (inUse *bool, clients []string, diag string) {
+	var blocks []*audioEngineBlock
+	var cur *audioEngineBlock
 	for _, raw := range strings.Split(string(data), "\n") {
+		if indent, isNode := ioregNodeIndent(raw); isNode {
+			if indent == 0 {
+				cur = &audioEngineBlock{}
+				blocks = append(blocks, cur)
+			}
+			continue
+		}
+		if cur == nil {
+			continue
+		}
 		key, val, ok := cutIORegLine(strings.TrimSpace(raw))
 		if !ok {
 			continue
@@ -1242,23 +1393,86 @@ func parseAudioIOReg(data []byte) (inUse *bool, clients []string) {
 		switch key {
 		case "IOAudioEngineState":
 			if n, err := strconv.Atoi(val); err == nil {
-				found = true
-				if n > 0 {
-					anyActive = true
-				}
+				cur.state, cur.hasState = n, true
+			}
+		case "IOAudioEngineNumActiveUserClients":
+			if n, err := strconv.Atoi(val); err == nil {
+				cur.activeUsers, cur.hasUsers = n, true
+			}
+		case "IOAudioStreamDirection":
+			n, err := strconv.Atoi(val)
+			switch {
+			case err != nil:
+				cur.unknownDirection = true
+			case n == 1:
+				cur.inputStreams++
+			case n == 0:
+				cur.outputStreams++
+			default:
+				cur.unknownDirection = true
 			}
 		case "IOUserClientCreator", "ClientName":
 			if val != "" {
-				clients = append(clients, val)
+				cur.clients = append(cur.clients, val)
 			}
 		}
 	}
-	if found {
-		v := anyActive
-		inUse = &v
+
+	if len(blocks) == 0 {
+		return nil, nil, "no IOAudioEngine entries in the audio registry (zero-root/TCC may be required); microphone state unknown"
 	}
-	sort.Strings(clients)
-	return inUse, clients
+
+	var inputs []*audioEngineBlock
+	hasOutputOnly, hasDuplex, hasUndirected := false, false, false
+	for _, b := range blocks {
+		switch {
+		case b.unknownDirection:
+			hasUndirected = true
+		case b.inputStreams > 0 && b.outputStreams == 0:
+			inputs = append(inputs, b)
+		case b.inputStreams > 0:
+			hasDuplex = true
+		case b.outputStreams > 0:
+			hasOutputOnly = true
+		default:
+			hasUndirected = true
+		}
+	}
+
+	// An active input engine is positive evidence; anything else needs every
+	// possibly-input engine to be readable before false can be asserted.
+	anyActive := false
+	allInputsMeasured := true
+	for _, b := range inputs {
+		if b.active() {
+			anyActive = true
+			clients = append(clients, b.clients...)
+		}
+		if !b.measured() {
+			allInputsMeasured = false
+		}
+	}
+	if anyActive {
+		v := true
+		sort.Strings(clients)
+		return &v, clients, ""
+	}
+	if !allInputsMeasured {
+		return nil, nil, "input audio engine exposes no activity state; microphone state unknown"
+	}
+	switch {
+	case hasDuplex:
+		return nil, nil, "audio engines expose both input and output streams; microphone state not distinguishable"
+	case hasUndirected:
+		return nil, nil, "audio registry does not expose stream direction; microphone state unknown"
+	case len(inputs) > 0:
+		v := false
+		return &v, nil, ""
+	case hasOutputOnly:
+		return nil, nil, "audio registry exposes output-only engines; microphone input state not exposed"
+	default:
+		return nil, nil, "audio registry does not expose stream direction; microphone state unknown"
+	}
 }
 
 // parseCameraIOReg extracts camera in-use state from

@@ -27,11 +27,14 @@ func (m *Monitor) collectHost(ctx context.Context) HostInfo {
 
 func (m *Monitor) collectCPU(ctx context.Context) CPUStats {
 	return CPUStats{
-		PerCoreStatus: StatusUnavailable,
-		SplitStatus:   StatusUnavailable,
-		TempStatus:    StatusUnavailable,
-		Status:        StatusUnavailable,
-		Diagnostic:    "CPU telemetry is macOS-only in DDUP v2 (requires macOS sysctl/ps)",
+		// UsageAvailable stays false: no CPU usage source exists on this
+		// platform, so the zero UsagePercent is not an idle reading.
+		UsageAvailable: false,
+		PerCoreStatus:  StatusUnavailable,
+		SplitStatus:    StatusUnavailable,
+		TempStatus:     StatusUnavailable,
+		Status:         StatusUnavailable,
+		Diagnostic:     "CPU telemetry is macOS-only in DDUP v2 (requires macOS sysctl/ps)",
 	}
 }
 

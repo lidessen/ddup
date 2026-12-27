@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -331,5 +332,86 @@ func TestAuditSummaryStatusCaseInsensitiveAndLatestFiltered(t *testing.T) {
 	}
 	if want := base.Add(4 * time.Minute); !got.LastUpgradeAt.Equal(want) {
 		t.Errorf("LastUpgradeAt = %v, want %v", got.LastUpgradeAt, want)
+	}
+}
+
+// TestAuditSummarySnapshotConsistencyUnderConcurrentAppends proves the totals
+// query and the run-count query observe one snapshot: every row carries a
+// distinct run_id and a fixed byte count, so CleanedBytes must always be
+// exactly CleanedRuns*bytesPerRow no matter how many appends commit while the
+// summary is being computed.
+func TestAuditSummarySnapshotConsistencyUnderConcurrentAppends(t *testing.T) {
+	base := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+	clock := newFakeClock(base)
+	s, _ := openTestStore(t, clock)
+	ctx := context.Background()
+
+	const rows = 400
+	const bytesPerRow = int64(1024)
+
+	firstRead := make(chan struct{})
+	writerDone := make(chan struct{})
+	var writerOnce sync.Once
+	var writerErr error
+	go func() {
+		defer close(writerDone)
+		<-firstRead // guarantee the reader overlaps the appends
+		for i := 0; i < rows; i++ {
+			if _, err := s.RecordAudit(ctx, AuditRecord{
+				EntryID:        fmt.Sprintf("concurrent-%d", i),
+				Kind:           "cleanup",
+				Action:         "clean",
+				Risk:           "safe",
+				BytesReclaimed: bytesPerRow,
+				Status:         "success",
+				MetadataJSON:   fmt.Sprintf(`{"run_id":"run-%d"}`, i),
+				CreatedAt:      base.Add(time.Duration(i) * time.Second),
+			}); err != nil {
+				writerErr = err
+				return
+			}
+		}
+	}()
+
+	reads := 0
+	var prev AuditSummary
+	for {
+		select {
+		case <-writerDone:
+			goto verify
+		default:
+		}
+		got, err := s.AuditSummary(ctx)
+		if err != nil {
+			t.Fatalf("AuditSummary: %v", err)
+		}
+		reads++
+		if got.CleanedBytes != got.CleanedRuns*bytesPerRow {
+			t.Fatalf("inconsistent snapshot after %d reads: CleanedBytes=%d CleanedRuns=%d (want bytes = runs*%d)",
+				reads, got.CleanedBytes, got.CleanedRuns, bytesPerRow)
+		}
+		if got.CleanedBytes < prev.CleanedBytes || got.CleanedRuns < prev.CleanedRuns {
+			t.Fatalf("summary went backwards after %d reads: %+v then %+v", reads, prev, got)
+		}
+		prev = got
+		writerOnce.Do(func() { close(firstRead) })
+	}
+
+verify:
+	if writerErr != nil {
+		t.Fatalf("RecordAudit: %v", writerErr)
+	}
+	if reads < 2 {
+		t.Fatalf("only %d summary read(s); want the reader to overlap the appends", reads)
+	}
+	final, err := s.AuditSummary(ctx)
+	if err != nil {
+		t.Fatalf("final AuditSummary: %v", err)
+	}
+	if final.CleanedRuns != rows || final.CleanedBytes != rows*bytesPerRow {
+		t.Errorf("final summary = %+v, want %d runs and %d bytes", final, rows, rows*bytesPerRow)
+	}
+	if !final.LastCleanupAt.Equal(base.Add((rows - 1) * time.Second)) {
+		t.Errorf("LastCleanupAt = %v, want %v", final.LastCleanupAt, base.Add((rows-1)*time.Second))
 	}
 }

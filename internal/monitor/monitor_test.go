@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -121,6 +122,105 @@ func TestComputeByteRate(t *testing.T) {
 	}
 	if rate, reset := computeByteRate(10, 20, -time.Second); rate != 0 || reset {
 		t.Errorf("negative elapsed = (%v, %v), want (0, false)", rate, reset)
+	}
+}
+
+func TestNetworkRatesBaselineOrdering(t *testing.T) {
+	base := time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC)
+	m := New()
+
+	rx, tx, computed, diag := m.networkRates("en0", 1000, 500, base)
+	if computed || rx != 0 || tx != 0 || !strings.Contains(diag, "priming") {
+		t.Fatalf("first sample = (%v, %v, %v, %q), want priming", rx, tx, computed, diag)
+	}
+
+	rx, tx, computed, diag = m.networkRates("en0", 3000, 1500, base.Add(2*time.Second))
+	if !computed || rx != 1000 || tx != 500 || diag != "" {
+		t.Fatalf("second sample = (%v, %v, %v, %q), want rates 1000/500", rx, tx, computed, diag)
+	}
+
+	// A delayed sample (counters read before the stored baseline) computes no
+	// rate and must not replace the newer baseline.
+	rx, tx, computed, diag = m.networkRates("en0", 2500, 1200, base.Add(time.Second))
+	if computed || rx != 0 || tx != 0 || !strings.Contains(diag, "out-of-order") {
+		t.Fatalf("delayed sample = (%v, %v, %v, %q), want out-of-order degradation", rx, tx, computed, diag)
+	}
+	if m.netPrev.iface != "en0" || !m.netPrev.at.Equal(base.Add(2*time.Second)) || m.netPrev.rx != 3000 || m.netPrev.tx != 1500 {
+		t.Fatalf("baseline after delayed sample = %+v, want the newer en0 sample", *m.netPrev)
+	}
+
+	// An equal timestamp is out of order too.
+	if _, _, computed, diag = m.networkRates("en0", 3500, 1600, base.Add(2*time.Second)); computed || !strings.Contains(diag, "out-of-order") {
+		t.Fatalf("equal-timestamp sample = (%v, %q), want out-of-order degradation", computed, diag)
+	}
+
+	// The next in-order sample still measures against the newest baseline:
+	// (4000-3000)/1s = 1000, never (4000-2500)/1s.
+	rx, tx, computed, diag = m.networkRates("en0", 4000, 2000, base.Add(3*time.Second))
+	if !computed || rx != 1000 || tx != 500 || diag != "" {
+		t.Fatalf("post-delay sample = (%v, %v, %v, %q), want rates 1000/500", rx, tx, computed, diag)
+	}
+}
+
+func TestNetworkRatesConcurrentSamplesKeepNewestBaseline(t *testing.T) {
+	base := time.Date(2026, 12, 27, 9, 30, 0, 0, time.UTC)
+	m := New()
+
+	const samples = 16
+	// Fixed shuffled submission order so delayed samples interleave with
+	// newer ones on every run.
+	order := []int{7, 2, 15, 0, 11, 4, 9, 1, 14, 6, 3, 12, 8, 5, 13, 10}
+	type result struct {
+		rx, tx   float64
+		computed bool
+		diag     string
+	}
+	results := make([]result, samples)
+	var wg sync.WaitGroup
+	for _, i := range order {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			// Counters grow linearly with time, so every genuine pair of
+			// samples yields exactly 1000 rx and 500 tx per second.
+			at := base.Add(time.Duration(i) * time.Second)
+			rx, tx, computed, diag := m.networkRates("en0", uint64(1000*(i+1)), uint64(500*(i+1)), at)
+			results[i] = result{rx: rx, tx: tx, computed: computed, diag: diag}
+		}(i)
+	}
+	wg.Wait()
+
+	for i, r := range results {
+		switch {
+		case r.computed:
+			if r.rx != 1000 || r.tx != 500 {
+				t.Errorf("sample %d rates = (%v, %v), want (1000, 500)", i, r.rx, r.tx)
+			}
+			if r.diag != "" {
+				t.Errorf("sample %d diagnostic = %q, want none", i, r.diag)
+			}
+		default:
+			if r.rx != 0 || r.tx != 0 {
+				t.Errorf("uncomputed sample %d carried rates (%v, %v)", i, r.rx, r.tx)
+			}
+			if !strings.Contains(r.diag, "priming") && !strings.Contains(r.diag, "out-of-order") {
+				t.Errorf("sample %d diagnostic = %q, want priming or out-of-order", i, r.diag)
+			}
+		}
+	}
+
+	// The surviving baseline is exactly the newest sample, counters and
+	// timestamp paired; a stale baseline would make the follow-up rate wrong.
+	m.mu.Lock()
+	prev := *m.netPrev
+	m.mu.Unlock()
+	newest := base.Add((samples - 1) * time.Second)
+	if !prev.at.Equal(newest) || prev.rx != uint64(1000*samples) || prev.tx != uint64(500*samples) {
+		t.Fatalf("baseline = %+v, want newest sample at %v (rx %d tx %d)", prev, newest, 1000*samples, 500*samples)
+	}
+	rx, tx, computed, diag := m.networkRates("en0", uint64(1000*samples)+900, uint64(500*samples)+300, newest.Add(time.Second))
+	if !computed || rx != 900 || tx != 300 || diag != "" {
+		t.Errorf("follow-up = (%v, %v, %v, %q), want rates 900/300 against the newest baseline", rx, tx, computed, diag)
 	}
 }
 
@@ -573,6 +673,14 @@ func TestSampleFailingCollectorsAreHonest(t *testing.T) {
 	if snap.CPU.PerCoreStatus == StatusUnavailable && len(snap.CPU.PerCore) != 0 {
 		t.Errorf("unavailable per-core status has fabricated data: %+v", snap.CPU.PerCore)
 	}
+	// No collector could measure CPU usage, so it must be reported as such
+	// rather than as a healthy zero.
+	if snap.CPU.UsageAvailable {
+		t.Errorf("CPU usage reported available with every command failing: %+v", snap.CPU)
+	}
+	if !slices.Contains(snap.Health.DegradedInputs, DegradedInputCPUUsage) {
+		t.Errorf("health degraded inputs = %v, want %s", snap.Health.DegradedInputs, DegradedInputCPUUsage)
+	}
 	if snap.TopProcesses.Status == StatusUnavailable && (len(snap.TopProcesses.ByCPU) != 0 || len(snap.TopProcesses.ByMemory) != 0) {
 		t.Errorf("unavailable process stats fabricated data: %+v", snap.TopProcesses)
 	}
@@ -757,7 +865,7 @@ func TestCloneSnapshotIsDeepForMutableFields(t *testing.T) {
 			PerCore:     []CoreUsage{{Index: 0, UsagePercent: 10}},
 			TempCelsius: floatPtr(50),
 		},
-		Health: HealthScore{Reasons: []string{"reason"}},
+		Health: HealthScore{Reasons: []string{"reason"}, DegradedInputs: []string{DegradedInputCPUUsage}},
 		GPU: GPUStats{
 			UtilizationPercent: floatPtr(30),
 			InUseMemoryBytes:   uintPtr(1024),
@@ -791,6 +899,7 @@ func TestCloneSnapshotIsDeepForMutableFields(t *testing.T) {
 	cloned.CPU.PerCore[0].UsagePercent = 99
 	*cloned.CPU.TempCelsius = 99
 	cloned.Health.Reasons[0] = "changed"
+	cloned.Health.DegradedInputs[0] = "changed"
 	*cloned.GPU.UtilizationPercent = 99
 	*cloned.GPU.InUseMemoryBytes = 9
 	*cloned.Network.LatencyMs = 99
@@ -811,6 +920,9 @@ func TestCloneSnapshotIsDeepForMutableFields(t *testing.T) {
 
 	if orig.CPU.PerCore[0].UsagePercent != 10 || *orig.CPU.TempCelsius != 50 || orig.Health.Reasons[0] != "reason" {
 		t.Errorf("orig CPU/health mutated: %+v %+v", orig.CPU, orig.Health)
+	}
+	if len(orig.Health.DegradedInputs) != 1 || orig.Health.DegradedInputs[0] != DegradedInputCPUUsage {
+		t.Errorf("orig health degraded inputs mutated: %v", orig.Health.DegradedInputs)
 	}
 	if *orig.GPU.UtilizationPercent != 30 || *orig.GPU.InUseMemoryBytes != 1024 || *orig.Network.LatencyMs != 12.5 {
 		t.Errorf("orig GPU/network mutated")
@@ -853,7 +965,7 @@ func TestSnapshotJSONTags(t *testing.T) {
 	for _, key := range []string{
 		`"timestamp"`, `"host"`, `"health"`, `"cpu"`, `"gpu"`, `"memory"`, `"disk"`,
 		`"network"`, `"thermal"`, `"bluetooth"`, `"top_processes"`, `"media"`, `"maintenance"`,
-		`"per_core_status"`, `"split_status"`, `"temp_status"`,
+		`"per_core_status"`, `"split_status"`, `"temp_status"`, `"usage_available"`,
 	} {
 		if !strings.Contains(raw, key) {
 			t.Errorf("marshaled snapshot missing %s: %s", key, raw)

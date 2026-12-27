@@ -29,6 +29,10 @@ const cleanupSessionWindow = time.Minute
 // AuditSummary aggregates the append-only audit log without QueryAudit's
 // DefaultLimit row cap.
 //
+// Both aggregation queries run inside a single read-only transaction, so the
+// totals/timestamps and the cleanup run count always observe the same database
+// snapshot even when RecordAudit appends concurrently.
+//
 // Only non-dry-run rows with a successful status (case-insensitive "ok",
 // "success", "succeeded", or "completed") contribute. CleanedBytes sums
 // bytes_reclaimed for successful cleanup rows; UpgradedCount counts successful
@@ -63,9 +67,18 @@ func (s *Store) AuditSummary(ctx context.Context) (AuditSummary, error) {
 		ctx = context.Background()
 	}
 
+	// One read-only transaction pins a single WAL snapshot for both queries;
+	// without it a concurrent append committed between them would let the
+	// run count disagree with the totals.
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return AuditSummary{}, fmt.Errorf("store: audit summary: begin read transaction: %w", err)
+	}
+	defer tx.Rollback()
+
 	var summary AuditSummary
 	var lastCleanup, lastUpgrade sql.NullString
-	err := s.db.QueryRowContext(ctx, `SELECT
+	err = tx.QueryRowContext(ctx, `SELECT
 		COALESCE(SUM(CASE WHEN kind = 'cleanup' THEN bytes_reclaimed ELSE 0 END), 0),
 		COALESCE(SUM(CASE WHEN kind = 'upgrade' THEN 1 ELSE 0 END), 0),
 		MAX(CASE WHEN kind = 'cleanup' THEN created_at END),
@@ -92,7 +105,7 @@ func (s *Store) AuditSummary(ctx context.Context) (AuditSummary, error) {
 		summary.LastUpgradeAt = t.UTC()
 	}
 
-	runs, err := s.cleanupRuns(ctx)
+	runs, err := cleanupRuns(ctx, tx)
 	if err != nil {
 		return AuditSummary{}, err
 	}
@@ -100,8 +113,10 @@ func (s *Store) AuditSummary(ctx context.Context) (AuditSummary, error) {
 	return summary, nil
 }
 
-func (s *Store) cleanupRuns(ctx context.Context) (int64, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT metadata_json, created_at
+// cleanupRuns counts distinct successful cleanup runs inside the caller's
+// read transaction so it shares the totals query's snapshot.
+func cleanupRuns(ctx context.Context, tx *sql.Tx) (int64, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT metadata_json, created_at
 		FROM audit_log
 		WHERE kind = 'cleanup' AND dry_run = 0 AND `+successfulAuditStatusesSQL+`
 		ORDER BY created_at ASC, id ASC`)

@@ -4,7 +4,9 @@ package monitor
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -194,6 +196,12 @@ func TestMacOSCollectorsWithFixtures(t *testing.T) {
 	if cpu.UsagePercent != 1.31 || cpu.IdlePercent != 98.69 {
 		t.Errorf("CPU usage/idle = (%v, %v), want (1.31, 98.69)", cpu.UsagePercent, cpu.IdlePercent)
 	}
+	if !cpu.UsageAvailable {
+		t.Error("CPU usage measured from ps but reported unavailable")
+	}
+	if len(snap1.Health.DegradedInputs) != 0 {
+		t.Errorf("health degraded inputs = %v, want none with measured CPU usage", snap1.Health.DegradedInputs)
+	}
 	if cpu.UserPercent != 0 || cpu.SystemPercent != 0 {
 		t.Errorf("CPU split fabricated: user=%v system=%v", cpu.UserPercent, cpu.SystemPercent)
 	}
@@ -342,6 +350,9 @@ func TestMacOSCollectorsWithFixtures(t *testing.T) {
 	if cpu2.UsagePercent != 4.17 || cpu2.IdlePercent != 95.83 {
 		t.Errorf("second CPU usage/idle = (%v, %v), want (4.17, 95.83)", cpu2.UsagePercent, cpu2.IdlePercent)
 	}
+	if !cpu2.UsageAvailable {
+		t.Error("second CPU sample measured from ps deltas but reported unavailable")
+	}
 	if !strings.Contains(cpu2.Diagnostic, "per-process CPU-time deltas") || strings.Contains(cpu2.Diagnostic, "first sample") {
 		t.Errorf("second CPU diagnostic = %q", cpu2.Diagnostic)
 	}
@@ -387,6 +398,215 @@ func TestMacOSCollectorsWithFixtures(t *testing.T) {
 	}
 	if snap3.Health.Score < 0 || snap3.Health.Score > 100 || snap3.Health.Tier == "" {
 		t.Errorf("health = %+v", snap3.Health)
+	}
+}
+
+// psBlockedRunner fails every ps invocation, as a sandbox or restricted
+// environment would, while leaving the other collectors on fixtures.
+type psBlockedRunner struct{ *fixtureRunner }
+
+func (r psBlockedRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if name == cmdPS {
+		return nil, errors.New("operation not permitted")
+	}
+	return r.fixtureRunner.Run(ctx, name, args...)
+}
+
+func TestMacOSCPUUsageUnavailableWhenPSFails(t *testing.T) {
+	runner := psBlockedRunner{newFixtureRunner()}
+	clock := newTestClock(time.Date(2026, 12, 27, 6, 0, 0, 0, time.UTC))
+	m := New(
+		WithCommandRunner(runner),
+		WithNow(clock.Now),
+		WithDiskPath(t.TempDir()),
+		WithBluetoothProbe(unavailableBluetoothProbe()),
+	)
+	ctx := context.Background()
+
+	for sample := 1; sample <= 2; sample++ {
+		snap, err := m.Sample(ctx)
+		if err != nil {
+			t.Fatalf("Sample %d: %v", sample, err)
+		}
+		cpu := snap.CPU
+		// Load average comes from sysctl, so the subsystem is degraded rather
+		// than unavailable, but the usage percentage was never measured.
+		if cpu.Status != StatusDegraded {
+			t.Errorf("sample %d CPU status = %q, want degraded", sample, cpu.Status)
+		}
+		if cpu.UsageAvailable {
+			t.Errorf("sample %d CPU usage reported available with ps blocked: %+v", sample, cpu)
+		}
+		if cpu.UsagePercent != 0 || cpu.IdlePercent != 0 {
+			t.Errorf("sample %d unmeasured usage = (%v, %v), want zero placeholders", sample, cpu.UsagePercent, cpu.IdlePercent)
+		}
+		if cpu.LoadAvg != [3]float64{2.00, 1.50, 1.00} {
+			t.Errorf("sample %d LoadAvg = %v, want the measured sysctl value", sample, cpu.LoadAvg)
+		}
+		if !strings.Contains(cpu.Diagnostic, "CPU usage unavailable") {
+			t.Errorf("sample %d CPU diagnostic = %q", sample, cpu.Diagnostic)
+		}
+		if snap.TopProcesses.Status != StatusUnavailable {
+			t.Errorf("sample %d TopProcesses status = %q, want unavailable", sample, snap.TopProcesses.Status)
+		}
+		// 2.00/12 logical CPUs is well below 1.0x, so no load deduction.
+		if snap.Health.Breakdown.CPU != 0 {
+			t.Errorf("sample %d CPU breakdown = %d, want 0", sample, snap.Health.Breakdown.CPU)
+		}
+		if !slices.Contains(snap.Health.DegradedInputs, DegradedInputCPUUsage) {
+			t.Errorf("sample %d degraded inputs = %v, want %s", sample, snap.Health.DegradedInputs, DegradedInputCPUUsage)
+		}
+		clock.Advance(time.Second)
+	}
+}
+
+func TestMacOSNetworkOutOfOrderSample(t *testing.T) {
+	base := time.Date(2026, 12, 27, 7, 0, 0, 0, time.UTC)
+	clock := newTestClock(base)
+	runner := newFixtureRunner()
+	m := New(
+		WithCommandRunner(runner),
+		WithNow(clock.Now),
+		WithDiskPath(t.TempDir()),
+		WithBluetoothProbe(unavailableBluetoothProbe()),
+	)
+	ctx := context.Background()
+
+	const rx0, tx0 = uint64(10088407766), uint64(20298859451)
+	const mib = 1024 * 1024
+	netstatWith := func(rx, tx uint64) string {
+		return strings.NewReplacer(
+			fmt.Sprintf("%d", rx0), fmt.Sprintf("%d", rx),
+			fmt.Sprintf("%d", tx0), fmt.Sprintf("%d", tx),
+		).Replace(fixtureNetstatIB)
+	}
+
+	snap1, err := m.Sample(ctx)
+	if err != nil {
+		t.Fatalf("first Sample: %v", err)
+	}
+	if !strings.Contains(snap1.Network.Diagnostic, "priming") {
+		t.Fatalf("first network = %+v, want priming", snap1.Network)
+	}
+
+	// A delayed sample whose counters predate the stored baseline.
+	runner.setNetstatIB(netstatWith(rx0+mib, tx0+mib))
+	clock.Advance(-5 * time.Second)
+	snap2, err := m.Sample(ctx)
+	if err != nil {
+		t.Fatalf("delayed Sample: %v", err)
+	}
+	net2 := snap2.Network
+	if net2.Status != StatusDegraded || net2.RxBytesPerSec != 0 || net2.TxBytesPerSec != 0 {
+		t.Errorf("delayed network = %+v, want degraded without rates", net2)
+	}
+	if !strings.Contains(net2.Diagnostic, "out-of-order") {
+		t.Errorf("delayed network diagnostic = %q", net2.Diagnostic)
+	}
+
+	// The next in-order sample still measures against the first baseline:
+	// +2 MiB over 1s, never +1 MiB over 6s from the delayed counters.
+	runner.setNetstatIB(netstatWith(rx0+2*mib, tx0+2*mib))
+	clock.Advance(6 * time.Second)
+	snap3, err := m.Sample(ctx)
+	if err != nil {
+		t.Fatalf("third Sample: %v", err)
+	}
+	net3 := snap3.Network
+	if net3.Status != StatusAvailable || net3.Diagnostic != "" {
+		t.Errorf("third network = (%q, %q), want available", net3.Status, net3.Diagnostic)
+	}
+	if net3.RxBytesPerSec != 2*mib || net3.TxBytesPerSec != 2*mib {
+		t.Errorf("third network rates = rx %v tx %v, want %d/%d", net3.RxBytesPerSec, net3.TxBytesPerSec, 2*mib, 2*mib)
+	}
+}
+
+// routeDelayRunner advances the test clock while the default-route lookup
+// runs, making the gap between reading counters and finishing a sample
+// observable. A rate timestamped after the lookup would divide by this gap.
+type routeDelayRunner struct {
+	*fixtureRunner
+	clock  *testClock
+	delays []time.Duration
+	calls  int
+}
+
+func (r *routeDelayRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if name == cmdNetstat && len(args) > 0 && args[0] == "-rn" && r.calls < len(r.delays) {
+		r.clock.Advance(r.delays[r.calls])
+		r.calls++
+	}
+	return r.fixtureRunner.Run(ctx, name, args...)
+}
+
+func TestMacOSNetworkRateTimestampedAtCounterRead(t *testing.T) {
+	base := time.Date(2026, 12, 27, 8, 0, 0, 0, time.UTC)
+	clock := newTestClock(base)
+	runner := &routeDelayRunner{
+		fixtureRunner: newFixtureRunner(),
+		clock:         clock,
+		delays:        []time.Duration{10 * time.Second, 30 * time.Second},
+	}
+	m := New(
+		WithCommandRunner(runner),
+		WithNow(clock.Now),
+		WithDiskPath(t.TempDir()),
+		WithBluetoothProbe(unavailableBluetoothProbe()),
+	)
+	ctx := context.Background()
+
+	if _, err := m.Sample(ctx); err != nil {
+		t.Fatalf("first Sample: %v", err)
+	}
+
+	const rx0, tx0 = uint64(10088407766), uint64(20298859451)
+	const mib = 1024 * 1024
+	runner.setNetstatIB(strings.NewReplacer(
+		fmt.Sprintf("%d", rx0), fmt.Sprintf("%d", rx0+2*mib),
+		fmt.Sprintf("%d", tx0), fmt.Sprintf("%d", tx0+2*mib),
+	).Replace(fixtureNetstatIB))
+
+	// Counters were read 10s after the first sample (the clock only moved
+	// during that sample's route lookup), so the rate is 2 MiB / 10s. Timing
+	// the sample after the 30s route lookup would report 2 MiB / 30s.
+	snap, err := m.Sample(ctx)
+	if err != nil {
+		t.Fatalf("second Sample: %v", err)
+	}
+	net := snap.Network
+	want := round2(float64(2*mib) / 10)
+	if net.Status != StatusAvailable || net.RxBytesPerSec != want || net.TxBytesPerSec != want {
+		t.Errorf("network = (%q, rx %v, tx %v), want available with rates %v", net.Status, net.RxBytesPerSec, net.TxBytesPerSec, want)
+	}
+}
+
+func TestMacOSMediaPlaybackIsNotMicrophoneUse(t *testing.T) {
+	runner := newFixtureRunner()
+	runner.setMediaOutputs(fixtureMediaAudioOutputActive, fixtureMediaCameraIdle)
+	m := New(
+		WithCommandRunner(runner),
+		WithDiskPath(t.TempDir()),
+		WithBluetoothProbe(unavailableBluetoothProbe()),
+	)
+	snap, err := m.Sample(context.Background())
+	if err != nil {
+		t.Fatalf("Sample: %v", err)
+	}
+	media := snap.Media
+	if media.MicInUse != nil {
+		t.Errorf("audio playback reported microphone in use: %v", *media.MicInUse)
+	}
+	if len(media.MicClients) != 0 {
+		t.Errorf("audio playback reported microphone clients: %v", media.MicClients)
+	}
+	if media.CameraInUse == nil || *media.CameraInUse {
+		t.Errorf("camera state = %v, want known idle", media.CameraInUse)
+	}
+	if media.Status != StatusDegraded {
+		t.Errorf("media status = %q, want degraded (camera known, microphone unknown)", media.Status)
+	}
+	if !strings.Contains(media.Diagnostic, "output-only") {
+		t.Errorf("media diagnostic = %q", media.Diagnostic)
 	}
 }
 

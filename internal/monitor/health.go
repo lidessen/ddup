@@ -8,6 +8,12 @@ import "fmt"
 // contribute no deduction, so missing permissions or unsupported platforms do
 // not falsely penalize the score.
 //
+// CPU usage is scored only when CPUStats.UsageAvailable is true; an unmeasured
+// usage percentage is never read as an idle one. When it is unavailable the
+// input is listed in DegradedInputs (DegradedInputCPUUsage) so callers can
+// distinguish "no CPU deduction" from "CPU usage was not measured". The load
+// average is scored independently because it comes from a different source.
+//
 // Deduction table:
 //
 //	CPU     usage >=90% -> 20, >=75% -> 12, >=50% -> 5
@@ -23,17 +29,23 @@ import "fmt"
 func ComputeHealthScore(snap Snapshot) HealthScore {
 	var breakdown HealthBreakdown
 	reasons := make([]string, 0, 4)
+	var degradedInputs []string
 
 	// CPU: usage and load average are additive but bounded by the thresholds.
+	if !snap.CPU.UsageAvailable {
+		degradedInputs = append(degradedInputs, DegradedInputCPUUsage)
+	}
 	if snap.CPU.Status != StatusUnavailable {
 		usageDeduct := 0
-		switch {
-		case snap.CPU.UsagePercent >= 90:
-			usageDeduct = 20
-		case snap.CPU.UsagePercent >= 75:
-			usageDeduct = 12
-		case snap.CPU.UsagePercent >= 50:
-			usageDeduct = 5
+		if snap.CPU.UsageAvailable {
+			switch {
+			case snap.CPU.UsagePercent >= 90:
+				usageDeduct = 20
+			case snap.CPU.UsagePercent >= 75:
+				usageDeduct = 12
+			case snap.CPU.UsagePercent >= 50:
+				usageDeduct = 5
+			}
 		}
 		loadDeduct := 0
 		loadReason := ""
@@ -175,10 +187,11 @@ func ComputeHealthScore(snap Snapshot) HealthScore {
 		score = 100
 	}
 	return HealthScore{
-		Score:     score,
-		Tier:      healthTier(score),
-		Reasons:   reasons,
-		Breakdown: breakdown,
+		Score:          score,
+		Tier:           healthTier(score),
+		Reasons:        reasons,
+		DegradedInputs: degradedInputs,
+		Breakdown:      breakdown,
 	}
 }
 

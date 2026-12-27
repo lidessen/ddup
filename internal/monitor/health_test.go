@@ -13,9 +13,10 @@ func healthySnapshot() Snapshot {
 	return Snapshot{
 		Host: HostInfo{LogicalCPUs: 8},
 		CPU: CPUStats{
-			UsagePercent: 10,
-			LoadAvg:      [3]float64{0.5, 0.5, 0.5},
-			Status:       StatusAvailable,
+			UsagePercent:   10,
+			UsageAvailable: true,
+			LoadAvg:        [3]float64{0.5, 0.5, 0.5},
+			Status:         StatusAvailable,
 		},
 		Memory: MemoryStats{
 			UsedPercent:   40,
@@ -179,6 +180,9 @@ func TestComputeHealthScoreUnavailableMetricsNotPenalized(t *testing.T) {
 	if len(score.Reasons) != 0 {
 		t.Errorf("unavailable reasons = %v, want none", score.Reasons)
 	}
+	if !reflect.DeepEqual(score.DegradedInputs, []string{DegradedInputCPUUsage}) {
+		t.Errorf("unavailable degraded inputs = %v, want [%s]", score.DegradedInputs, DegradedInputCPUUsage)
+	}
 
 	// A partially available snapshot scores only available components.
 	snap = unhealthyPartialSnapshot()
@@ -194,7 +198,7 @@ func TestComputeHealthScoreUnavailableMetricsNotPenalized(t *testing.T) {
 func unhealthyPartialSnapshot() Snapshot {
 	return Snapshot{
 		Host: HostInfo{LogicalCPUs: 8},
-		CPU:  CPUStats{UsagePercent: 55, Status: StatusAvailable}, // -5
+		CPU:  CPUStats{UsagePercent: 55, UsageAvailable: true, Status: StatusAvailable}, // -5
 		Memory: MemoryStats{
 			UsedPercent: 99,
 			Status:      StatusUnavailable,
@@ -205,6 +209,66 @@ func unhealthyPartialSnapshot() Snapshot {
 			Status:       StatusUnavailable,
 		},
 		GPU: GPUStats{Status: StatusUnavailable},
+	}
+}
+
+func TestComputeHealthScoreCPUUsageAvailability(t *testing.T) {
+	// A measured idle CPU costs nothing and reports nothing degraded.
+	measured := healthySnapshot()
+	measured.CPU.UsagePercent = 0
+	score := ComputeHealthScore(measured)
+	if score.Breakdown.CPU != 0 || len(score.DegradedInputs) != 0 || len(score.Reasons) != 0 {
+		t.Errorf("measured 0%% CPU = %+v, want no deduction and no degraded inputs", score)
+	}
+
+	busy := healthySnapshot()
+	busy.CPU.UsagePercent = 95 // -20
+	score = ComputeHealthScore(busy)
+	if score.Breakdown.CPU != 20 || len(score.DegradedInputs) != 0 {
+		t.Errorf("measured 95%% CPU = %+v, want a 20-point deduction", score)
+	}
+
+	// ps blocked but load average real: the zero usage value must not be read
+	// as idle, the usage input is reported degraded, and only the measured
+	// load average is scored.
+	unmeasured := healthySnapshot()
+	unmeasured.CPU.UsagePercent = 0
+	unmeasured.CPU.UsageAvailable = false
+	unmeasured.CPU.Status = StatusDegraded
+	unmeasured.CPU.Diagnostic = "CPU usage unavailable: ps failed"
+	unmeasured.CPU.LoadAvg = [3]float64{13, 13, 13} // 13/8 > 1.5 -> -8
+	score = ComputeHealthScore(unmeasured)
+	if score.Breakdown.CPU != 8 {
+		t.Errorf("unmeasured CPU breakdown = %+v, want only the load deduction", score.Breakdown)
+	}
+	if !reflect.DeepEqual(score.DegradedInputs, []string{DegradedInputCPUUsage}) {
+		t.Errorf("unmeasured degraded inputs = %v, want [%s]", score.DegradedInputs, DegradedInputCPUUsage)
+	}
+	if len(score.Reasons) != 1 || !strings.Contains(score.Reasons[0], "Load average") {
+		t.Errorf("unmeasured reasons = %v, want only the load reason", score.Reasons)
+	}
+
+	// The gate is availability, not the value: a stale-looking critical
+	// percentage is not scored either.
+	unmeasured.CPU.UsagePercent = 99
+	score = ComputeHealthScore(unmeasured)
+	if score.Breakdown.CPU != 8 || !reflect.DeepEqual(score.DegradedInputs, []string{DegradedInputCPUUsage}) {
+		t.Errorf("unmeasured 99%% CPU = %+v, want no usage deduction", score)
+	}
+
+	// Fully unavailable CPU (unsupported platform): no deduction, still
+	// reported so callers can tell it apart from a healthy measurement.
+	off := healthySnapshot()
+	off.CPU = CPUStats{
+		UsagePercent:   99,
+		UsageAvailable: false,
+		LoadAvg:        [3]float64{100, 100, 100},
+		Status:         StatusUnavailable,
+		Diagnostic:     "CPU telemetry is macOS-only",
+	}
+	score = ComputeHealthScore(off)
+	if score.Breakdown.CPU != 0 || !reflect.DeepEqual(score.DegradedInputs, []string{DegradedInputCPUUsage}) {
+		t.Errorf("unavailable CPU = %+v, want no deduction and a degraded input", score)
 	}
 }
 

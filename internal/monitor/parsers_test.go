@@ -2,6 +2,7 @@ package monitor
 
 import (
 	"encoding/json"
+	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -63,6 +64,53 @@ func TestParseVMStat(t *testing.T) {
 		if _, err := parseVMStat([]byte(input)); err == nil {
 			t.Errorf("parseVMStat(%q) succeeded, want error", input)
 		}
+	}
+}
+
+func TestVMStatByteTotalsAndOverflow(t *testing.T) {
+	vm, err := parseVMStat([]byte(fixtureVMStat))
+	if err != nil {
+		t.Fatalf("parseVMStat: %v", err)
+	}
+	const page = uint64(16384)
+	want := vmStatBytes{
+		App:        uint64(464940-2858) * page,
+		Wired:      uint64(205200) * page,
+		Compressed: uint64(447253) * page,
+		Cached:     uint64(333956+2858) * page,
+	}
+	want.Used = want.App + want.Wired + want.Compressed
+	got, err := vmStatByteTotals(vm)
+	if err != nil {
+		t.Fatalf("vmStatByteTotals: %v", err)
+	}
+	if got != want {
+		t.Errorf("vmStatByteTotals = %+v, want %+v", got, want)
+	}
+
+	// Page counts whose byte products or sums leave the uint64 range are
+	// rejected; they must never wrap into a plausible-looking figure.
+	for _, tc := range []struct {
+		name string
+		vm   vmStatValues
+	}{
+		{"wired product", vmStatValues{PageSize: page, Wired: math.MaxUint64/page + 1}},
+		{"app product", vmStatValues{PageSize: page, Anonymous: math.MaxUint64/page + 2, Purgeable: 1}},
+		{"compressed product", vmStatValues{PageSize: page, CompressorOccupied: math.MaxUint64/page + 1}},
+		{"cached page sum", vmStatValues{PageSize: 1, FileBacked: math.MaxUint64, Purgeable: 1}},
+		{"cached product", vmStatValues{PageSize: 2, FileBacked: math.MaxUint64}},
+		{"used sum", vmStatValues{PageSize: 1, Anonymous: 1, Wired: math.MaxUint64 - 1, CompressorOccupied: 1}},
+	} {
+		if _, err := vmStatByteTotals(tc.vm); err == nil {
+			t.Errorf("%s: vmStatByteTotals succeeded, want overflow error", tc.name)
+		}
+	}
+
+	// The largest page count whose byte product still fits is accepted.
+	exact := vmStatValues{PageSize: page, Wired: math.MaxUint64 / page}
+	got, err = vmStatByteTotals(exact)
+	if err != nil || got.Wired != (math.MaxUint64/page)*page {
+		t.Errorf("exact-fit product = (%d, %v), want (%d, nil)", got.Wired, err, (math.MaxUint64/page)*page)
 	}
 }
 
@@ -312,6 +360,47 @@ func TestParsePSAndCPUTime(t *testing.T) {
 	}
 	if got := topProcessesByMemory(tied, 2); got[0].PID != 10 {
 		t.Errorf("memory tie order = %+v", got)
+	}
+}
+
+func TestParseCPUTimeRangeChecks(t *testing.T) {
+	// Sub-fields below the leading one must stay below 60, and a total that
+	// leaves the time.Duration range must be rejected instead of wrapping.
+	for _, bad := range []string{
+		"1:60:00",                  // minutes with hours present
+		"1:00:60",                  // seconds with hours present
+		"12:60.00",                 // seconds with minutes present
+		"0:60",                     // seconds with minutes present
+		"1:00:60.5",                // fractional seconds out of range
+		"inf",                      // non-finite
+		"1e400",                    // overflows to +Inf
+		"99999999999999999999-0:0", // days overflow int64
+		"1000000000000-00:00:00",   // total overflows time.Duration
+	} {
+		if got, err := parseCPUTime(bad); err == nil {
+			t.Errorf("parseCPUTime(%q) = %v, want error", bad, got)
+		}
+	}
+
+	// Leading fields are unbounded: ps rolls them up into the next unit.
+	for _, tc := range []struct {
+		in   string
+		want time.Duration
+	}{
+		{"99:30.00", 99*time.Minute + 30*time.Second},
+		{"100:00:00", 100 * time.Hour},
+		{"3-00:00:00", 3 * 24 * time.Hour},
+		{"59.99", 59990 * time.Millisecond},
+	} {
+		got, err := parseCPUTime(tc.in)
+		if err != nil || got != tc.want {
+			t.Errorf("parseCPUTime(%q) = (%v, %v), want %v", tc.in, got, err, tc.want)
+		}
+	}
+
+	// A row with an out-of-range TIME column is skipped, not misparsed.
+	if _, err := parsePS([]byte("  1  0.0  1024  1:60:00 launchd\n")); err == nil {
+		t.Error("parsePS accepted an out-of-range cpu time row")
 	}
 }
 
@@ -571,25 +660,71 @@ func TestParseBluetoothSystemProfiler(t *testing.T) {
 }
 
 func TestParseMediaIOReg(t *testing.T) {
-	mic, clients := parseAudioIOReg([]byte(fixtureMediaAudioActive))
+	mic, clients, diag := parseAudioIOReg([]byte(fixtureMediaAudioActive))
 	if mic == nil || !*mic {
 		t.Errorf("active mic = %v", mic)
 	}
 	if !reflect.DeepEqual(clients, []string{"pid 1234, Zoom"}) {
 		t.Errorf("mic clients = %v", clients)
 	}
+	if diag != "" {
+		t.Errorf("active mic diagnostic = %q, want none", diag)
+	}
 
-	mic, clients = parseAudioIOReg([]byte(fixtureMediaAudioIdle))
+	mic, clients, diag = parseAudioIOReg([]byte(fixtureMediaAudioIdle))
 	if mic == nil || *mic {
 		t.Errorf("idle mic = %v", mic)
 	}
 	if len(clients) != 0 {
 		t.Errorf("idle mic clients = %v", clients)
 	}
+	if diag != "" {
+		t.Errorf("idle mic diagnostic = %q, want none", diag)
+	}
 
-	mic, clients = parseAudioIOReg([]byte(""))
-	if mic != nil || len(clients) != 0 {
-		t.Errorf("empty audio = (%v, %v), want unknown", mic, clients)
+	// Playback through an output-only engine is not microphone use.
+	mic, clients, diag = parseAudioIOReg([]byte(fixtureMediaAudioOutputActive))
+	if mic != nil {
+		t.Errorf("output-only playback reported mic = %v, want unknown", mic)
+	}
+	if len(clients) != 0 {
+		t.Errorf("output-only playback reported mic clients = %v", clients)
+	}
+	if !strings.Contains(diag, "output-only") {
+		t.Errorf("output-only diagnostic = %q", diag)
+	}
+
+	// An input engine running alongside playback is still microphone use, and
+	// only its own client is a microphone client.
+	mic, clients, _ = parseAudioIOReg([]byte(fixtureMediaAudioInputAndOutputActive))
+	if mic == nil || !*mic {
+		t.Errorf("input+output active mic = %v", mic)
+	}
+	if !reflect.DeepEqual(clients, []string{"pid 1234, Zoom"}) {
+		t.Errorf("input+output clients = %v, want only the input engine client", clients)
+	}
+
+	// Direction cannot be read: never guess from engine state or names.
+	for _, tc := range []struct {
+		name    string
+		fixture string
+		want    string
+	}{
+		{"duplex", fixtureMediaAudioDuplex, "both input and output"},
+		{"no direction", fixtureMediaAudioNoDirection, "stream direction"},
+		{"unmeasured input", fixtureMediaAudioInputUnmeasured, "no activity state"},
+		{"empty", "", "zero-root"},
+	} {
+		mic, clients, diag = parseAudioIOReg([]byte(tc.fixture))
+		if mic != nil {
+			t.Errorf("%s: mic = %v, want unknown", tc.name, mic)
+		}
+		if len(clients) != 0 {
+			t.Errorf("%s: clients = %v, want none", tc.name, clients)
+		}
+		if !strings.Contains(diag, tc.want) {
+			t.Errorf("%s: diagnostic = %q, want it to mention %q", tc.name, diag, tc.want)
+		}
 	}
 
 	camera, clients := parseCameraIOReg([]byte(fixtureMediaCameraActive))

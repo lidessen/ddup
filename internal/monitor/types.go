@@ -120,12 +120,24 @@ type HealthBreakdown struct {
 	Total   int `json:"total"`
 }
 
+// DegradedInputCPUUsage is the DegradedInputs entry recorded when CPU usage
+// could not be measured, so a zero usage deduction cannot be mistaken for a
+// measured idle CPU.
+const DegradedInputCPUUsage = "cpu_usage"
+
 // HealthScore is a deterministic 0-100 health score with transparent reasons.
 type HealthScore struct {
-	Score     int             `json:"score"`
-	Tier      string          `json:"tier"`
-	Reasons   []string        `json:"reasons"`
-	Breakdown HealthBreakdown `json:"breakdown"`
+	Score int    `json:"score"`
+	Tier  string `json:"tier"`
+	// Reasons explains every applied deduction.
+	Reasons []string `json:"reasons"`
+	// DegradedInputs names scoring inputs that were not measured and therefore
+	// contributed no deduction. It exists for inputs whose absence is
+	// otherwise indistinguishable from a healthy measured value (currently
+	// DegradedInputCPUUsage); inputs with their own CapabilityStatus are
+	// reported there.
+	DegradedInputs []string        `json:"degraded_inputs,omitempty"`
+	Breakdown      HealthBreakdown `json:"breakdown"`
 }
 
 // CoreUsage is one logical CPU core's utilization.
@@ -138,18 +150,23 @@ type CoreUsage struct {
 // temperature each carry their own status so unavailable sub-capabilities are
 // never confused with real zero values.
 type CPUStats struct {
-	UsagePercent  float64          `json:"usage_percent"`
-	UserPercent   float64          `json:"user_percent"`
-	SystemPercent float64          `json:"system_percent"`
-	IdlePercent   float64          `json:"idle_percent"`
-	LoadAvg       [3]float64       `json:"load_avg"`
-	PerCore       []CoreUsage      `json:"per_core"`
-	PerCoreStatus CapabilityStatus `json:"per_core_status"`
-	SplitStatus   CapabilityStatus `json:"split_status"`
-	TempCelsius   *float64         `json:"temp_celsius"`
-	TempStatus    CapabilityStatus `json:"temp_status"`
-	Status        CapabilityStatus `json:"status"`
-	Diagnostic    string           `json:"diagnostic"`
+	UsagePercent float64 `json:"usage_percent"`
+	// UsageAvailable reports whether UsagePercent was actually measured.
+	// When false (ps blocked, parse failure, or an unsupported platform)
+	// UsagePercent and IdlePercent are zero placeholders, not idle readings,
+	// and consumers must not read them as measurements.
+	UsageAvailable bool             `json:"usage_available"`
+	UserPercent    float64          `json:"user_percent"`
+	SystemPercent  float64          `json:"system_percent"`
+	IdlePercent    float64          `json:"idle_percent"`
+	LoadAvg        [3]float64       `json:"load_avg"`
+	PerCore        []CoreUsage      `json:"per_core"`
+	PerCoreStatus  CapabilityStatus `json:"per_core_status"`
+	SplitStatus    CapabilityStatus `json:"split_status"`
+	TempCelsius    *float64         `json:"temp_celsius"`
+	TempStatus     CapabilityStatus `json:"temp_status"`
+	Status         CapabilityStatus `json:"status"`
+	Diagnostic     string           `json:"diagnostic"`
 }
 
 // GPUStats is GPU utilization telemetry. Nil pointers mean the metric was not
