@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -29,6 +30,9 @@ var (
 	idPattern       = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
 	bundleIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 	validPlatforms  = map[string]bool{"darwin": true, "linux": true}
+	validParsers    = map[string]bool{"": true, "lines": true, "json": true, "regex": true, "semver": true}
+	validFormats    = map[string]bool{"": true, "sparkle": true, "github": true, "json": true}
+	shellBinaries   = map[string]bool{"sh": true, "bash": true, "zsh": true, "fish": true}
 )
 
 // targetHome is a synthetic home used to validate declarative target paths
@@ -47,6 +51,39 @@ func validateTargetPath(guard *safety.PathGuard, field, path string) error {
 		return fmt.Errorf("%w: %s %q: %v", ErrUnsafeTarget, field, path, err)
 	}
 	return nil
+}
+
+// validateScanPath checks a read-only discovery directory. Unlike target
+// paths, exact-protected roots such as /Applications are permitted because
+// scanning never mutates them; only empty or non-absolute/relative paths are
+// rejected.
+func validateScanPath(guard *safety.PathGuard, field, path string) error {
+	if strings.TrimSpace(path) == "" {
+		return fmt.Errorf("%w: %s: empty path", ErrUnsafeTarget, field)
+	}
+	if _, err := guard.Expand(path); err != nil {
+		return fmt.Errorf("%w: %s %q: %v", ErrUnsafeTarget, field, path, err)
+	}
+	return nil
+}
+
+// isShellWrapper reports whether command invokes a POSIX shell, optionally
+// via an absolute path, and therefore could smuggle arbitrary shell syntax.
+func isShellWrapper(command string, args []string) bool {
+	base := strings.ToLower(filepath.Base(strings.TrimSpace(command)))
+	if shellBinaries[base] {
+		return true
+	}
+	for _, arg := range args {
+		if arg == "-c" {
+			for shell := range shellBinaries {
+				if strings.HasSuffix(base, shell) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // ValidID reports whether id is kebab-case.
@@ -204,6 +241,14 @@ func validatePrimitive(guard *safety.PathGuard, e Entry) error {
 		if s.MinAgeDays < 0 {
 			return fmt.Errorf("%w: entry %q: fs.min_age_days must be >= 0", ErrInvalidPrimitive, e.ID)
 		}
+		for _, pattern := range s.Exclude {
+			if strings.TrimSpace(pattern) == "" {
+				return fmt.Errorf("%w: entry %q: fs.exclude contains an empty pattern", ErrInvalidPrimitive, e.ID)
+			}
+		}
+		if s.MinSizeBytes < 0 {
+			return fmt.Errorf("%w: entry %q: fs.min_size_bytes must be >= 0", ErrInvalidPrimitive, e.ID)
+		}
 	case PrimitiveGitWorktree:
 		s := p.GitWorktree
 		if len(s.Paths) == 0 {
@@ -217,13 +262,27 @@ func validatePrimitive(guard *safety.PathGuard, e Entry) error {
 		if strings.TrimSpace(s.Command) == "" {
 			return fmt.Errorf("%w: entry %q: git_worktree.command is required", ErrInvalidPrimitive, e.ID)
 		}
+		switch s.Command {
+		case "prune", "remove", "remove-and-prune":
+		default:
+			return fmt.Errorf("%w: entry %q: git_worktree.command %q must be prune, remove, or remove-and-prune", ErrInvalidPrimitive, e.ID, s.Command)
+		}
 		if s.OlderThanDays < 0 {
 			return fmt.Errorf("%w: entry %q: git_worktree.older_than_days must be >= 0", ErrInvalidPrimitive, e.ID)
 		}
+		if s.MaxDepth < 0 {
+			return fmt.Errorf("%w: entry %q: git_worktree.max_depth must be >= 0", ErrInvalidPrimitive, e.ID)
+		}
 	case PrimitiveCmd:
 		s := p.Cmd
-		if strings.TrimSpace(s.Command) == "" {
-			return fmt.Errorf("%w: entry %q: cmd.command is required", ErrInvalidPrimitive, e.ID)
+		hasCommand := strings.TrimSpace(s.Command) != ""
+		if !hasCommand && s.Probe == nil && s.Run == nil {
+			return fmt.Errorf("%w: entry %q: cmd.command, cmd.probe, or cmd.run is required", ErrInvalidPrimitive, e.ID)
+		}
+		if hasCommand {
+			if isShellWrapper(s.Command, s.Args) {
+				return fmt.Errorf("%w: entry %q: cmd.command %q must not invoke a shell", ErrInvalidPrimitive, e.ID, s.Command)
+			}
 		}
 		if s.WorkingDir != "" {
 			if err := validateTargetPath(guard, "cmd.working_dir", s.WorkingDir); err != nil {
@@ -233,14 +292,29 @@ func validatePrimitive(guard *safety.PathGuard, e Entry) error {
 		if s.TimeoutSeconds < 0 {
 			return fmt.Errorf("%w: entry %q: cmd.timeout_seconds must be >= 0", ErrInvalidPrimitive, e.ID)
 		}
+		if s.Probe != nil {
+			if err := validateCmdProbe(guard, e.ID, s.Probe); err != nil {
+				return err
+			}
+		}
+		if s.Run != nil {
+			if err := validateCmdRun(guard, e.ID, s.Run); err != nil {
+				return err
+			}
+		}
 	case PrimitiveAppBundle:
 		s := p.AppBundle
-		if len(s.BundleIDs) == 0 {
-			return fmt.Errorf("%w: entry %q: app_bundle.bundle_ids is required", ErrInvalidPrimitive, e.ID)
+		if len(s.BundleIDs) == 0 && len(s.ScanPaths) == 0 {
+			return fmt.Errorf("%w: entry %q: app_bundle requires bundle_ids or scan_paths", ErrInvalidPrimitive, e.ID)
 		}
 		for _, id := range s.BundleIDs {
 			if !bundleIDPattern.MatchString(id) {
 				return fmt.Errorf("%w: entry %q: invalid bundle id %q", ErrInvalidPrimitive, e.ID, id)
+			}
+		}
+		for _, path := range s.ScanPaths {
+			if err := validateScanPath(guard, "app_bundle.scan_paths", path); err != nil {
+				return fmt.Errorf("entry %q: %w", e.ID, err)
 			}
 		}
 		for _, path := range s.Caches {
@@ -264,6 +338,64 @@ func validatePrimitive(guard *safety.PathGuard, e Entry) error {
 			if err := validateTargetPath(guard, "http_release.install_path", s.InstallPath); err != nil {
 				return fmt.Errorf("entry %q: %w", e.ID, err)
 			}
+		}
+		if !validFormats[s.Format] {
+			return fmt.Errorf("%w: entry %q: http_release.format %q must be sparkle, github, or json", ErrInvalidPrimitive, e.ID, s.Format)
+		}
+		if s.CurrentVersionRegex != "" {
+			if _, err := regexp.Compile(s.CurrentVersionRegex); err != nil {
+				return fmt.Errorf("%w: entry %q: http_release.current_version_regex: %v", ErrInvalidPrimitive, e.ID, err)
+			}
+		}
+		if s.TimeoutSeconds < 0 {
+			return fmt.Errorf("%w: entry %q: http_release.timeout_seconds must be >= 0", ErrInvalidPrimitive, e.ID)
+		}
+		if s.CacheTTLSeconds < 0 {
+			return fmt.Errorf("%w: entry %q: http_release.cache_ttl_seconds must be >= 0", ErrInvalidPrimitive, e.ID)
+		}
+	}
+	return nil
+}
+
+func validateCmdProbe(guard *safety.PathGuard, entryID string, s *CmdProbeSpec) error {
+	if strings.TrimSpace(s.Command) == "" {
+		return fmt.Errorf("%w: entry %q: cmd.probe.command is required", ErrInvalidPrimitive, entryID)
+	}
+	if isShellWrapper(s.Command, s.Args) {
+		return fmt.Errorf("%w: entry %q: cmd.probe.command %q must not invoke a shell", ErrInvalidPrimitive, entryID, s.Command)
+	}
+	if !validParsers[s.Parser] {
+		return fmt.Errorf("%w: entry %q: cmd.probe.parser %q must be lines, json, regex, or semver", ErrInvalidPrimitive, entryID, s.Parser)
+	}
+	if s.Pattern != "" {
+		if _, err := regexp.Compile(s.Pattern); err != nil {
+			return fmt.Errorf("%w: entry %q: cmd.probe.pattern: %v", ErrInvalidPrimitive, entryID, err)
+		}
+	}
+	if s.TimeoutSeconds < 0 {
+		return fmt.Errorf("%w: entry %q: cmd.probe.timeout_seconds must be >= 0", ErrInvalidPrimitive, entryID)
+	}
+	if s.WorkingDir != "" {
+		if err := validateTargetPath(guard, "cmd.probe.working_dir", s.WorkingDir); err != nil {
+			return fmt.Errorf("entry %q: %w", entryID, err)
+		}
+	}
+	return nil
+}
+
+func validateCmdRun(guard *safety.PathGuard, entryID string, s *CmdRunSpec) error {
+	if strings.TrimSpace(s.Command) == "" {
+		return fmt.Errorf("%w: entry %q: cmd.run.command is required", ErrInvalidPrimitive, entryID)
+	}
+	if isShellWrapper(s.Command, s.Args) {
+		return fmt.Errorf("%w: entry %q: cmd.run.command %q must not invoke a shell", ErrInvalidPrimitive, entryID, s.Command)
+	}
+	if s.TimeoutSeconds < 0 {
+		return fmt.Errorf("%w: entry %q: cmd.run.timeout_seconds must be >= 0", ErrInvalidPrimitive, entryID)
+	}
+	if s.WorkingDir != "" {
+		if err := validateTargetPath(guard, "cmd.run.working_dir", s.WorkingDir); err != nil {
+			return fmt.Errorf("entry %q: %w", entryID, err)
 		}
 	}
 	return nil

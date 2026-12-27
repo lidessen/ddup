@@ -1,0 +1,233 @@
+# Built-in container runtime, simulator, and iOS device artifact cleanup
+# descriptors. Destructive entries are disabled by default.
+version: 1
+entries:
+  - id: docker-build-cache
+    name: Docker Build Cache
+    description: Prune Docker's builder cache.
+    kind: cleanup
+    category: containers
+    risk: caution
+    enabled_by_default: true
+    platforms: [darwin]
+    tags: [docker, build, cache]
+    requires_fda: false
+    notes: Builder cache entries are rebuilt on demand; active builds may slow down.
+    detect:
+      binaries: [docker]
+    primitive:
+      type: cmd
+      cmd:
+        probe:
+          command: docker
+          args: ["system", "df", "--format", "{{json .}}"]
+          timeout_seconds: 60
+          parser: json
+        run:
+          command: docker
+          args: ["builder", "prune", "-f"]
+          timeout_seconds: 600
+
+  - id: docker-dangling-images
+    name: Docker Dangling Images
+    description: Remove dangling Docker images.
+    kind: cleanup
+    category: containers
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin]
+    tags: [docker, images]
+    requires_fda: false
+    notes: Only untagged, dangling images are removed.
+    detect:
+      binaries: [docker]
+    primitive:
+      type: cmd
+      cmd:
+        probe:
+          command: docker
+          args: ["images", "-f", "dangling=true", "--format", "{{json .}}"]
+          timeout_seconds: 60
+          parser: json
+        run:
+          command: docker
+          args: ["image", "prune", "-f"]
+          timeout_seconds: 600
+
+  - id: orbstack-cache
+    name: OrbStack Cache
+    description: Trash OrbStack virtual machine and container runtime caches.
+    kind: cleanup
+    category: containers
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin]
+    tags: [orbstack, containers, cache]
+    requires_fda: false
+    notes: OrbStack rebuilds caches on demand.
+    detect:
+      paths:
+        - ~/Library/Caches/dev.kdrag0n.MacVirt
+        - ~/Library/Caches/OrbStack
+    primitive:
+      type: fs
+      fs:
+        paths:
+          - ~/Library/Caches/dev.kdrag0n.MacVirt
+          - ~/Library/Caches/OrbStack
+        action: trash
+
+  - id: podman-prune
+    name: Podman System Prune
+    description: Prune unused Podman containers, images, and networks.
+    kind: cleanup
+    category: containers
+    risk: caution
+    enabled_by_default: true
+    platforms: [darwin, linux]
+    tags: [podman, containers]
+    requires_fda: false
+    notes: Removes unused containers, images, and networks.
+    detect:
+      binaries: [podman]
+    primitive:
+      type: cmd
+      cmd:
+        probe:
+          command: podman
+          args: ["system", "df", "--format", "json"]
+          timeout_seconds: 60
+          parser: json
+        run:
+          command: podman
+          args: ["system", "prune", "-f"]
+          timeout_seconds: 600
+
+  - id: coresimulator-unavailable
+    name: Unavailable CoreSimulator Devices
+    description: Delete unavailable iOS simulator devices.
+    kind: cleanup
+    category: simulators
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin]
+    tags: [xcode, simulator, ios]
+    requires_fda: false
+    notes: Only simulators marked unavailable by simctl are deleted.
+    detect:
+      binaries: [xcrun]
+    primitive:
+      type: cmd
+      cmd:
+        probe:
+          command: xcrun
+          args: ["simctl", "list", "devices", "unavailable", "-j"]
+          timeout_seconds: 60
+          parser: json
+        run:
+          command: xcrun
+          args: ["simctl", "delete", "unavailable"]
+          timeout_seconds: 600
+
+  - id: coresimulator-caches
+    name: CoreSimulator Caches
+    description: Trash CoreSimulator runtime caches.
+    kind: cleanup
+    category: simulators
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin]
+    tags: [xcode, simulator, cache]
+    requires_fda: false
+    notes: Caches are regenerated when simulators next start.
+    detect:
+      paths: [~/Library/Developer/CoreSimulator/Caches]
+    primitive:
+      type: fs
+      fs:
+        paths: [~/Library/Developer/CoreSimulator/Caches]
+        action: trash
+
+  - id: ios-mobilesync-backups
+    name: iOS Device Backups
+    description: Trash local iTunes/Finder backups of iOS devices.
+    kind: cleanup
+    category: ios-devices
+    risk: destructive
+    enabled_by_default: false
+    platforms: [darwin]
+    tags: [ios, backup, mobilesync]
+    requires_fda: true
+    notes: Device backups are removed to the Trash; disabled by default because they are irreplaceable offline copies.
+    detect:
+      paths: [~/Library/Application Support/MobileSync/Backup]
+    primitive:
+      type: fs
+      fs:
+        paths: [~/Library/Application Support/MobileSync/Backup]
+        action: trash
+        include_dirs: true
+
+  - id: xcode-ios-device-support
+    name: Xcode iOS DeviceSupport
+    description: Trash Xcode's iOS device symbol and support directories.
+    kind: cleanup
+    category: ios-devices
+    risk: caution
+    enabled_by_default: true
+    platforms: [darwin]
+    tags: [xcode, ios, device-support]
+    requires_fda: false
+    notes: Xcode recreates device support data the next time a device is connected.
+    detect:
+      paths: [~/Library/Developer/Xcode/iOS DeviceSupport]
+    primitive:
+      type: fs
+      fs:
+        paths: [~/Library/Developer/Xcode/iOS DeviceSupport]
+        action: trash
+        include_dirs: true
+
+  - id: xcode-archives
+    name: Xcode Archives
+    description: Trash Xcode application archives.
+    kind: cleanup
+    category: ios-devices
+    risk: destructive
+    enabled_by_default: false
+    platforms: [darwin]
+    tags: [xcode, archives, ios]
+    requires_fda: false
+    notes: Archives may contain the only signed build artifacts for shipped releases; disabled by default.
+    detect:
+      paths: [~/Library/Developer/Xcode/Archives]
+    primitive:
+      type: fs
+      fs:
+        paths: [~/Library/Developer/Xcode/Archives]
+        action: trash
+        include_dirs: true
+
+  - id: ios-ipsw-firmware
+    name: iOS IPSW Firmware Files
+    description: Trash downloaded iPhone and iPad IPSW firmware files.
+    kind: cleanup
+    category: ios-devices
+    risk: caution
+    enabled_by_default: true
+    platforms: [darwin]
+    tags: [ios, ipsw, firmware]
+    requires_fda: false
+    notes: Only *.ipsw files are matched; firmware can be downloaded again when needed.
+    detect:
+      paths:
+        - ~/Library/iTunes/iPhone Software Updates
+        - ~/Library/iTunes/iPad Software Updates
+    primitive:
+      type: fs
+      fs:
+        paths:
+          - ~/Library/iTunes/iPhone Software Updates
+          - ~/Library/iTunes/iPad Software Updates
+        patterns: ["*.ipsw"]
+        action: trash

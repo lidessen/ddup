@@ -1,0 +1,84 @@
+# Built-in macOS system and log cleanup descriptors.
+#
+# All filesystem cleanup entries default to trash-first deletion and only
+# target paths permitted by internal/safety's PathGuard.
+version: 1
+entries:
+  - id: macos-temp-items
+    name: macOS Temporary Items
+    description: Trash application temporary item caches in ~/Library/Caches/TemporaryItems.
+    kind: cleanup
+    category: system
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin]
+    tags: [macos, temp, caches]
+    requires_fda: false
+    notes: Disposable temporary files created by macOS applications.
+    detect:
+      paths: [~/Library/Caches/TemporaryItems]
+    primitive:
+      type: fs
+      fs:
+        paths: [~/Library/Caches/TemporaryItems]
+        action: trash
+
+  - id: macos-user-logs
+    name: macOS User Logs
+    description: Trash user log files older than seven days in ~/Library/Logs.
+    kind: cleanup
+    category: logs
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin]
+    tags: [macos, logs]
+    requires_fda: false
+    notes: Keeps recent logs for diagnostics while clearing older entries.
+    detect:
+      paths: [~/Library/Logs]
+    primitive:
+      type: fs
+      fs:
+        paths: [~/Library/Logs]
+        action: trash
+        min_age_days: 7
+
+  - id: macos-user-crash-reports
+    name: macOS User Crash Reports
+    description: Trash user crash reports older than seven days in ~/Library/Logs/DiagnosticReports.
+    kind: cleanup
+    category: logs
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin]
+    tags: [macos, logs, crash-reports]
+    requires_fda: false
+    notes: Clears only reports older than seven days.
+    detect:
+      paths: [~/Library/Logs/DiagnosticReports]
+    primitive:
+      type: fs
+      fs:
+        paths: [~/Library/Logs/DiagnosticReports]
+        action: trash
+        min_age_days: 7
+
+  - id: macos-system-crash-reports
+    name: macOS System Crash Reports
+    description: Trash system-wide crash reports older than fourteen days in /Library/Logs/DiagnosticReports.
+    kind: cleanup
+    category: logs
+    risk: caution
+    enabled_by_default: true
+    platforms: [darwin]
+    tags: [macos, logs, crash-reports, system]
+    requires_fda: true
+    notes: Reading /Library/Logs/DiagnosticReports may require Full Disk Access.
+    detect:
+      paths: [/Library/Logs/DiagnosticReports]
+    primitive:
+      type: fs
+      fs:
+        paths: [/Library/Logs/DiagnosticReports]
+        action: trash
+        min_age_days: 14

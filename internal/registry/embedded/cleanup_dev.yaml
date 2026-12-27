@@ -1,0 +1,274 @@
+# Built-in developer tooling cleanup descriptors: stale Git worktrees, package
+# manager caches, and Xcode build artifacts.
+version: 1
+entries:
+  - id: stale-git-worktrees
+    name: Stale Git Worktrees
+    description: Remove stale Git worktrees older than fourteen days and prune metadata.
+    kind: cleanup
+    category: dev-tools
+    risk: caution
+    enabled_by_default: true
+    platforms: [darwin, linux]
+    tags: [git, worktree, dev]
+    requires_fda: false
+    notes: Force is disabled; only worktrees older than fourteen days are selected.
+    detect:
+      binaries: [git]
+    primitive:
+      type: git.worktree
+      git_worktree:
+        paths: ["~/workspaces", "~/Projects", "~/Developer", "~/src", "~/code"]
+        command: remove-and-prune
+        older_than_days: 14
+        force: false
+
+  - id: homebrew-cache
+    name: Homebrew Cache
+    description: Trash downloaded Homebrew bottles and caches.
+    kind: cleanup
+    category: package-managers
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin, linux]
+    tags: [brew, cache]
+    requires_fda: false
+    notes: Downloaded bottles are re-fetched on demand.
+    detect:
+      binaries: [brew]
+    primitive:
+      type: fs
+      fs:
+        paths: [~/Library/Caches/Homebrew]
+        action: trash
+
+  - id: go-build-cache
+    name: Go Build Cache
+    description: Trash the Go compiler and test build cache.
+    kind: cleanup
+    category: dev-caches
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin, linux]
+    tags: [go, cache, build]
+    requires_fda: false
+    notes: The Go toolchain rebuilds cache entries on demand.
+    detect:
+      binaries: [go]
+    primitive:
+      type: fs
+      fs:
+        paths: [~/Library/Caches/go-build]
+        action: trash
+
+  - id: go-mod-cache
+    name: Go Module Download Cache
+    description: Trash downloaded Go module archives in the module cache.
+    kind: cleanup
+    category: dev-caches
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin, linux]
+    tags: [go, modules, cache]
+    requires_fda: false
+    notes: Modules are re-downloaded when next needed.
+    detect:
+      binaries: [go]
+    primitive:
+      type: fs
+      fs:
+        paths: [~/go/pkg/mod/cache]
+        action: trash
+
+  - id: bun-cache
+    name: Bun Package Cache
+    description: Trash Bun's global package install cache.
+    kind: cleanup
+    category: package-managers
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin, linux]
+    tags: [bun, cache]
+    requires_fda: false
+    notes: Cached packages are re-fetched on demand.
+    detect:
+      binaries: [bun]
+    primitive:
+      type: fs
+      fs:
+        paths: [~/.bun/install/cache]
+        action: trash
+
+  - id: npm-cache
+    name: npm Cache
+    description: Trash npm's content-addressable cache.
+    kind: cleanup
+    category: package-managers
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin, linux]
+    tags: [npm, cache]
+    requires_fda: false
+    notes: Packages are re-downloaded on demand.
+    detect:
+      binaries: [npm]
+    primitive:
+      type: fs
+      fs:
+        paths: [~/.npm/_cacache]
+        action: trash
+
+  - id: pnpm-store-cache
+    name: pnpm Store Cache
+    description: Trash the pnpm global content-addressable store.
+    kind: cleanup
+    category: package-managers
+    risk: caution
+    enabled_by_default: true
+    platforms: [darwin, linux]
+    tags: [pnpm, cache, store]
+    requires_fda: false
+    notes: Removing the store causes pnpm to re-download or re-link packages.
+    detect:
+      binaries: [pnpm]
+    primitive:
+      type: fs
+      fs:
+        paths: [~/Library/pnpm/store]
+        action: trash
+
+  - id: yarn-cache
+    name: Yarn Cache
+    description: Trash Yarn's global package cache.
+    kind: cleanup
+    category: package-managers
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin, linux]
+    tags: [yarn, cache]
+    requires_fda: false
+    notes: Packages are re-downloaded on demand.
+    detect:
+      binaries: [yarn]
+    primitive:
+      type: fs
+      fs:
+        paths: [~/Library/Caches/Yarn]
+        action: trash
+
+  - id: cargo-cache
+    name: Cargo Registry and Git Cache
+    description: Trash Cargo's downloaded crate and Git checkout caches.
+    kind: cleanup
+    category: dev-caches
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin, linux]
+    tags: [rust, cargo, cache]
+    requires_fda: false
+    notes: Crates and Git checkouts are re-fetched on the next build.
+    detect:
+      binaries: [cargo]
+    primitive:
+      type: fs
+      fs:
+        paths:
+          - ~/.cargo/registry/cache
+          - ~/.cargo/git/checkouts
+        action: trash
+
+  - id: pip-cache
+    name: pip Cache
+    description: Trash pip's wheel and HTTP cache.
+    kind: cleanup
+    category: package-managers
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin, linux]
+    tags: [pip, python, cache]
+    requires_fda: false
+    notes: Wheels are re-downloaded on demand.
+    detect:
+      binaries: [pip]
+    primitive:
+      type: fs
+      fs:
+        paths: [~/Library/Caches/pip]
+        action: trash
+
+  - id: uv-cache
+    name: uv Cache
+    description: Trash uv's package and build cache.
+    kind: cleanup
+    category: package-managers
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin, linux]
+    tags: [uv, python, cache]
+    requires_fda: false
+    notes: Packages are re-fetched on demand.
+    detect:
+      binaries: [uv]
+    primitive:
+      type: fs
+      fs:
+        paths: [~/Library/Caches/uv]
+        action: trash
+
+  - id: cocoapods-cache
+    name: CocoaPods Cache
+    description: Trash downloaded CocoaPods pod specs and archives.
+    kind: cleanup
+    category: package-managers
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin]
+    tags: [cocoapods, ios, cache]
+    requires_fda: false
+    notes: Pods are re-downloaded on demand.
+    detect:
+      binaries: [pod]
+    primitive:
+      type: fs
+      fs:
+        paths: [~/Library/Caches/CocoaPods]
+        action: trash
+
+  - id: gradle-cache
+    name: Gradle Cache
+    description: Trash Gradle's downloaded dependency cache.
+    kind: cleanup
+    category: dev-caches
+    risk: caution
+    enabled_by_default: true
+    platforms: [darwin, linux]
+    tags: [gradle, jvm, cache]
+    requires_fda: false
+    notes: Gradle re-downloads dependencies on the next build, which can be slow.
+    detect:
+      binaries: [gradle]
+    primitive:
+      type: fs
+      fs:
+        paths: [~/.gradle/caches]
+        action: trash
+
+  - id: xcode-derived-data
+    name: Xcode Derived Data
+    description: Trash Xcode DerivedData build artifacts and indexes.
+    kind: cleanup
+    category: xcode
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin]
+    tags: [xcode, derived-data, build]
+    requires_fda: false
+    notes: IncludeDirs is enabled so per-project DerivedData directories are targeted.
+    detect:
+      paths: [~/Library/Developer/Xcode/DerivedData]
+    primitive:
+      type: fs
+      fs:
+        paths: [~/Library/Developer/Xcode/DerivedData]
+        action: trash
+        include_dirs: true

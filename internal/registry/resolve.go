@@ -126,30 +126,66 @@ func cloneEntry(e Entry) Entry {
 	out.Detect.Bundles = append([]string(nil), e.Detect.Bundles...)
 	out.Detect.Env = append([]string(nil), e.Detect.Env...)
 	if e.Primitive.FS != nil {
-		s := *e.Primitive.FS
-		s.Paths = append([]string(nil), e.Primitive.FS.Paths...)
-		s.Patterns = append([]string(nil), e.Primitive.FS.Patterns...)
+		src := e.Primitive.FS
+		s := *src
+		s.Paths = append([]string(nil), src.Paths...)
+		s.Patterns = append([]string(nil), src.Patterns...)
+		s.Exclude = append([]string(nil), src.Exclude...)
 		out.Primitive.FS = &s
 	}
 	if e.Primitive.GitWorktree != nil {
-		s := *e.Primitive.GitWorktree
-		s.Paths = append([]string(nil), e.Primitive.GitWorktree.Paths...)
+		src := e.Primitive.GitWorktree
+		s := *src
+		s.Paths = append([]string(nil), src.Paths...)
+		s.IncludeMerged = cloneBoolPtr(src.IncludeMerged)
+		s.IncludePrunable = cloneBoolPtr(src.IncludePrunable)
+		s.IncludeStale = cloneBoolPtr(src.IncludeStale)
 		out.Primitive.GitWorktree = &s
 	}
 	if e.Primitive.Cmd != nil {
-		s := *e.Primitive.Cmd
-		s.Args = append([]string(nil), e.Primitive.Cmd.Args...)
+		src := e.Primitive.Cmd
+		s := *src
+		s.Args = append([]string(nil), src.Args...)
+		if src.Probe != nil {
+			probe := *src.Probe
+			probe.Args = append([]string(nil), src.Probe.Args...)
+			s.Probe = &probe
+		}
+		if src.Run != nil {
+			run := *src.Run
+			run.Args = append([]string(nil), src.Run.Args...)
+			s.Run = &run
+		}
 		out.Primitive.Cmd = &s
 	}
 	if e.Primitive.AppBundle != nil {
-		s := *e.Primitive.AppBundle
-		s.BundleIDs = append([]string(nil), e.Primitive.AppBundle.BundleIDs...)
-		s.Caches = append([]string(nil), e.Primitive.AppBundle.Caches...)
+		src := e.Primitive.AppBundle
+		s := *src
+		s.BundleIDs = append([]string(nil), src.BundleIDs...)
+		s.ScanPaths = append([]string(nil), src.ScanPaths...)
+		s.Caches = append([]string(nil), src.Caches...)
 		out.Primitive.AppBundle = &s
 	}
 	if e.Primitive.HTTPRelease != nil {
-		s := *e.Primitive.HTTPRelease
+		src := e.Primitive.HTTPRelease
+		s := *src
+		s.CurrentVersionArgs = append([]string(nil), src.CurrentVersionArgs...)
+		if src.Headers != nil {
+			headers := make(map[string]string, len(src.Headers))
+			for k, v := range src.Headers {
+				headers[k] = v
+			}
+			s.Headers = headers
+		}
 		out.Primitive.HTTPRelease = &s
 	}
 	return out
+}
+
+func cloneBoolPtr(p *bool) *bool {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }

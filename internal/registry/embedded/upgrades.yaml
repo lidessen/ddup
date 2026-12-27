@@ -1,0 +1,408 @@
+# Built-in upgrade descriptors.
+#
+# Every command descriptor uses a read-only probe and a controlled run command
+# invoked directly (never through a shell). Placeholders such as {{name}} are
+# substituted only when the run spec sets per_item: true.
+version: 1
+entries:
+  - id: brew-formulae
+    name: Homebrew Formulae
+    description: Upgrade outdated Homebrew formulae.
+    kind: upgrade
+    category: package-managers
+    risk: caution
+    enabled_by_default: true
+    platforms: [darwin, linux]
+    tags: [brew, formulae, upgrade]
+    requires_fda: false
+    notes: Uses brew outdated for read-only discovery and upgrades one formula at a time.
+    detect:
+      binaries: [brew]
+    primitive:
+      type: cmd
+      cmd:
+        probe:
+          command: brew
+          args: ["outdated", "--formula", "--json=v2"]
+          timeout_seconds: 120
+          parser: json
+          json_path: formulas
+          name_field: name
+          current_field: installed_versions
+          latest_field: current_version
+        run:
+          command: brew
+          args: ["upgrade", "--formula", "{{name}}"]
+          timeout_seconds: 3600
+          per_item: true
+
+  - id: brew-casks
+    name: Homebrew Casks
+    description: Upgrade outdated Homebrew casks.
+    kind: upgrade
+    category: package-managers
+    risk: caution
+    enabled_by_default: true
+    platforms: [darwin]
+    tags: [brew, casks, upgrade]
+    requires_fda: false
+    notes: Uses brew outdated --cask for read-only discovery and upgrades one cask at a time.
+    detect:
+      binaries: [brew]
+    primitive:
+      type: cmd
+      cmd:
+        probe:
+          command: brew
+          args: ["outdated", "--cask", "--json=v2"]
+          timeout_seconds: 120
+          parser: json
+          json_path: casks
+          name_field: name
+          current_field: installed_versions
+          latest_field: current_version
+        run:
+          command: brew
+          args: ["upgrade", "--cask", "{{name}}"]
+          timeout_seconds: 3600
+          per_item: true
+
+  - id: mas-apps
+    name: Mac App Store Apps
+    description: Upgrade outdated Mac App Store applications.
+    kind: upgrade
+    category: app-updates
+    risk: caution
+    enabled_by_default: true
+    platforms: [darwin]
+    tags: [mas, app-store, upgrade]
+    requires_fda: false
+    notes: Requires the mas CLI; parses "mas outdated" output with a regular expression.
+    detect:
+      binaries: [mas]
+    primitive:
+      type: cmd
+      cmd:
+        probe:
+          command: mas
+          args: ["outdated"]
+          timeout_seconds: 120
+          parser: regex
+          pattern: '^(?P<name>.+?)\s+\(?(?P<current>[0-9][^)\s]*)\)?\s+->\s+(?P<latest>\S+)$'
+          name_field: name
+          current_field: current
+          latest_field: latest
+        run:
+          command: mas
+          args: ["upgrade"]
+          timeout_seconds: 1800
+
+  - id: macos-sparkle-apps
+    name: macOS Sparkle Apps
+    description: Discover and upgrade apps that use Sparkle, the Mac App Store, or Homebrew Cask.
+    kind: upgrade
+    category: app-updates
+    risk: caution
+    enabled_by_default: true
+    platforms: [darwin]
+    tags: [apps, sparkle, mas, cask]
+    requires_fda: false
+    notes: Scan paths are read-only discovery directories and are never mutated.
+    detect: {}
+    primitive:
+      type: app.bundle
+      app_bundle:
+        scan_paths: ["/Applications", "~/Applications"]
+        check_sparkle: true
+        check_mas: true
+        check_brew_cask: true
+
+  - id: rustup-toolchain
+    name: Rustup Toolchains
+    description: Check and update Rust toolchains managed by rustup.
+    kind: upgrade
+    category: toolchains
+    risk: caution
+    enabled_by_default: true
+    platforms: [darwin, linux]
+    tags: [rust, rustup, toolchain, upgrade]
+    requires_fda: false
+    notes: Uses rustup check for read-only discovery before running rustup update.
+    detect:
+      binaries: [rustup]
+    primitive:
+      type: cmd
+      cmd:
+        probe:
+          command: rustup
+          args: ["check"]
+          timeout_seconds: 120
+          parser: lines
+          pattern: '^(?P<name>\S+)\s+-\s+Update available'
+          name_field: name
+        run:
+          command: rustup
+          args: ["update"]
+          timeout_seconds: 1800
+
+  - id: bun-cli
+    name: Bun CLI
+    description: Check and update Bun and Bun-managed packages.
+    kind: upgrade
+    category: toolchains
+    risk: caution
+    enabled_by_default: true
+    platforms: [darwin, linux]
+    tags: [bun, javascript, upgrade]
+    requires_fda: false
+    notes: Uses bun outdated for read-only discovery before running bun update.
+    detect:
+      binaries: [bun]
+    primitive:
+      type: cmd
+      cmd:
+        probe:
+          command: bun
+          args: ["outdated"]
+          timeout_seconds: 120
+          parser: lines
+          pattern: '^(?P<name>\S+)\s+(?P<current>\S+)\s+(?P<latest>\S+)$'
+          name_field: name
+          current_field: current
+          latest_field: latest
+        run:
+          command: bun
+          args: ["update"]
+          timeout_seconds: 600
+
+  - id: npm-global
+    name: npm Global Packages
+    description: Check and update globally installed npm packages.
+    kind: upgrade
+    category: package-managers
+    risk: caution
+    enabled_by_default: true
+    platforms: [darwin, linux]
+    tags: [npm, node, global, upgrade]
+    requires_fda: false
+    notes: npm outdated exits non-zero when updates exist, so allow_non_zero_exit is enabled.
+    detect:
+      binaries: [npm]
+    primitive:
+      type: cmd
+      cmd:
+        probe:
+          command: npm
+          args: ["outdated", "-g", "--json"]
+          timeout_seconds: 120
+          parser: json
+          name_field: name
+          current_field: current
+          latest_field: latest
+          allow_non_zero_exit: true
+        run:
+          command: npm
+          args: ["install", "-g", "{{name}}@latest"]
+          timeout_seconds: 900
+          per_item: true
+
+  - id: pnpm-global
+    name: pnpm Global Packages
+    description: Check and update globally installed pnpm packages.
+    kind: upgrade
+    category: package-managers
+    risk: caution
+    enabled_by_default: true
+    platforms: [darwin, linux]
+    tags: [pnpm, node, global, upgrade]
+    requires_fda: false
+    notes: pnpm outdated exits non-zero when updates exist, so allow_non_zero_exit is enabled.
+    detect:
+      binaries: [pnpm]
+    primitive:
+      type: cmd
+      cmd:
+        probe:
+          command: pnpm
+          args: ["outdated", "-g", "--format", "json"]
+          timeout_seconds: 120
+          parser: json
+          name_field: name
+          current_field: current
+          latest_field: latest
+          allow_non_zero_exit: true
+        run:
+          command: pnpm
+          args: ["update", "-g", "{{name}}"]
+          timeout_seconds: 900
+          per_item: true
+
+  - id: uv-tools
+    name: uv Tools
+    description: Check and update Python tools installed with uv.
+    kind: upgrade
+    category: package-managers
+    risk: caution
+    enabled_by_default: true
+    platforms: [darwin, linux]
+    tags: [uv, python, tools, upgrade]
+    requires_fda: false
+    notes: Uses uv tool list --outdated for read-only discovery before upgrading all tools.
+    detect:
+      binaries: [uv]
+    primitive:
+      type: cmd
+      cmd:
+        probe:
+          command: uv
+          args: ["tool", "list", "--outdated"]
+          timeout_seconds: 120
+          parser: lines
+          pattern: '^(?P<name>[A-Za-z0-9_.-]+)\s+v?(?P<current>\S+)'
+          name_field: name
+          current_field: current
+        run:
+          command: uv
+          args: ["tool", "upgrade", "--all"]
+          timeout_seconds: 900
+
+  - id: pipx-packages
+    name: pipx Packages
+    description: Check and update Python applications managed by pipx.
+    kind: upgrade
+    category: package-managers
+    risk: caution
+    enabled_by_default: true
+    platforms: [darwin, linux]
+    tags: [pipx, python, upgrade]
+    requires_fda: false
+    notes: Uses the machine-readable pipx list output for read-only discovery.
+    detect:
+      binaries: [pipx]
+    primitive:
+      type: cmd
+      cmd:
+        probe:
+          command: pipx
+          args: ["list", "--json"]
+          timeout_seconds: 120
+          parser: json
+          json_path: venvs
+          name_field: name
+          current_field: current_version
+          latest_field: latest_version
+        run:
+          command: pipx
+          args: ["upgrade-all"]
+          timeout_seconds: 900
+
+  - id: mise-tools
+    name: mise Tools
+    description: Check and update developer tools managed by mise.
+    kind: upgrade
+    category: toolchains
+    risk: caution
+    enabled_by_default: true
+    platforms: [darwin, linux]
+    tags: [mise, toolchain, upgrade]
+    requires_fda: false
+    notes: Uses mise outdated for read-only discovery before running mise upgrade.
+    detect:
+      binaries: [mise]
+    primitive:
+      type: cmd
+      cmd:
+        probe:
+          command: mise
+          args: ["outdated"]
+          timeout_seconds: 120
+          parser: lines
+          pattern: '^(?P<name>\S+)\s+(?P<current>\S+)\s+(?P<latest>\S+)'
+          name_field: name
+          current_field: current
+          latest_field: latest
+        run:
+          command: mise
+          args: ["upgrade"]
+          timeout_seconds: 900
+
+  - id: gh-extensions
+    name: GitHub CLI Extensions
+    description: Check and update installed GitHub CLI extensions.
+    kind: upgrade
+    category: toolchains
+    risk: caution
+    enabled_by_default: true
+    platforms: [darwin, linux]
+    tags: [gh, github, extensions, upgrade]
+    requires_fda: false
+    notes: Uses gh extension list for read-only discovery before upgrading all extensions.
+    detect:
+      binaries: [gh]
+    primitive:
+      type: cmd
+      cmd:
+        probe:
+          command: gh
+          args: ["extension", "list"]
+          timeout_seconds: 120
+          parser: lines
+          pattern: '^(?P<name>\S+)\s+\S+\s+(?P<current>\S+)'
+          name_field: name
+          current_field: current
+        run:
+          command: gh
+          args: ["extension", "upgrade", "--all"]
+          timeout_seconds: 900
+
+  - id: claude-cli
+    name: Claude Code CLI
+    description: Check the installed Claude Code CLI version and update it.
+    kind: upgrade
+    category: toolchains
+    risk: caution
+    enabled_by_default: true
+    platforms: [darwin, linux]
+    tags: [claude, cli, upgrade]
+    requires_fda: false
+    notes: Uses claude --version for read-only discovery before running claude update.
+    detect:
+      binaries: [claude]
+    primitive:
+      type: cmd
+      cmd:
+        probe:
+          command: claude
+          args: ["--version"]
+          timeout_seconds: 30
+          parser: semver
+        run:
+          command: claude
+          args: ["update"]
+          timeout_seconds: 600
+
+  - id: codex-cli
+    name: Codex CLI
+    description: Check the installed Codex CLI version and update it via npm.
+    kind: upgrade
+    category: toolchains
+    risk: caution
+    enabled_by_default: true
+    platforms: [darwin, linux]
+    tags: [codex, cli, upgrade]
+    requires_fda: false
+    notes: Probes codex --version read-only and installs the latest npm package.
+    detect:
+      binaries: [codex, npm]
+    primitive:
+      type: cmd
+      cmd:
+        probe:
+          command: codex
+          args: ["--version"]
+          timeout_seconds: 30
+          parser: semver
+        run:
+          command: npm
+          args: ["install", "-g", "@openai/codex@latest"]
+          timeout_seconds: 900

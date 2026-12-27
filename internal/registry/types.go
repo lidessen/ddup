@@ -3,6 +3,8 @@
 // of built-in entries with user overrides and custom entries.
 package registry
 
+import "github.com/lidessen/ddup/internal/safety"
+
 // Kind is the high-level purpose of a Registry entry.
 type Kind string
 
@@ -32,6 +34,12 @@ func (r Risk) Severity() int {
 	default:
 		return -1
 	}
+}
+
+// ToSafetyRisk converts the Registry risk tier into the safety package's risk
+// tier. Unknown tiers return safety.ErrInvalidRisk.
+func (r Risk) ToSafetyRisk() (safety.Risk, error) {
+	return safety.ParseRisk(string(r))
 }
 
 // PrimitiveType identifies one of the five generic primitives.
@@ -105,12 +113,18 @@ type FSSpec struct {
 	Paths []string `yaml:"paths" toml:"paths"`
 	// Patterns are optional glob patterns applied within Paths.
 	Patterns []string `yaml:"patterns" toml:"patterns"`
+	// Exclude is an optional list of glob patterns to skip within Paths.
+	Exclude []string `yaml:"exclude,omitempty" toml:"exclude,omitempty"`
 	// Action is "trash" (default) or "remove".
 	Action string `yaml:"action" toml:"action"`
 	// MaxDepth limits recursive traversal (0 means primitive default).
 	MaxDepth int `yaml:"max_depth" toml:"max_depth"`
 	// MinAgeDays only considers files at least this old (0 disables).
 	MinAgeDays int `yaml:"min_age_days" toml:"min_age_days"`
+	// MinSizeBytes only considers files at least this large (0 disables).
+	MinSizeBytes int64 `yaml:"min_size_bytes,omitempty" toml:"min_size_bytes,omitempty"`
+	// IncludeDirs allows directory entries themselves to match, not just files.
+	IncludeDirs bool `yaml:"include_dirs,omitempty" toml:"include_dirs,omitempty"`
 }
 
 // GitWorktreeSpec manages Git worktrees for repositories.
@@ -123,23 +137,84 @@ type GitWorktreeSpec struct {
 	OlderThanDays int `yaml:"older_than_days" toml:"older_than_days"`
 	// Force passes force flags where the command supports it.
 	Force bool `yaml:"force" toml:"force"`
+	// MaxDepth limits repository discovery depth (0 means primitive default).
+	MaxDepth int `yaml:"max_depth,omitempty" toml:"max_depth,omitempty"`
+	// IncludeMerged includes worktrees whose branch has been merged.
+	IncludeMerged *bool `yaml:"include_merged,omitempty" toml:"include_merged,omitempty"`
+	// IncludePrunable includes worktrees whose checkout is missing or broken.
+	IncludePrunable *bool `yaml:"include_prunable,omitempty" toml:"include_prunable,omitempty"`
+	// IncludeStale includes worktrees whose checkout has stale metadata.
+	IncludeStale *bool `yaml:"include_stale,omitempty" toml:"include_stale,omitempty"`
 }
 
-// CmdSpec runs a command-line program.
+// CmdSpec runs a command-line program. At least one of the top-level Command,
+// Probe, or Run fields must be configured. Top-level Command/Args/WorkingDir/
+// TimeoutSeconds remain supported for simple entries; Probe and Run describe
+// structured read-only discovery and controlled execution.
 type CmdSpec struct {
 	Command string   `yaml:"command" toml:"command"`
 	Args    []string `yaml:"args" toml:"args"`
 	// WorkingDir is optional; when set it must be a safe target path.
 	WorkingDir     string `yaml:"working_dir" toml:"working_dir"`
 	TimeoutSeconds int    `yaml:"timeout_seconds" toml:"timeout_seconds"`
+	// Probe is an optional structured, strictly read-only discovery command.
+	Probe *CmdProbeSpec `yaml:"probe,omitempty" toml:"probe,omitempty"`
+	// Run is an optional controlled execution command.
+	Run *CmdRunSpec `yaml:"run,omitempty" toml:"run,omitempty"`
 }
 
-// AppBundleSpec targets macOS application bundles by bundle identifier.
+// CmdProbeSpec describes a structured read-only command used to discover
+// upgrade candidates. It is executed without a shell.
+type CmdProbeSpec struct {
+	Command        string   `yaml:"command" toml:"command"`
+	Args           []string `yaml:"args,omitempty" toml:"args,omitempty"`
+	WorkingDir     string   `yaml:"working_dir,omitempty" toml:"working_dir,omitempty"`
+	TimeoutSeconds int      `yaml:"timeout_seconds,omitempty" toml:"timeout_seconds,omitempty"`
+	// Parser is one of "", "lines", "json", "regex", or "semver".
+	Parser string `yaml:"parser,omitempty" toml:"parser,omitempty"`
+	// Pattern is an optional regular expression for regex/line parsing.
+	Pattern string `yaml:"pattern,omitempty" toml:"pattern,omitempty"`
+	// JSONPath optionally selects a subtree of JSON output.
+	JSONPath string `yaml:"json_path,omitempty" toml:"json_path,omitempty"`
+	// NameField names the extracted item name field.
+	NameField string `yaml:"name_field,omitempty" toml:"name_field,omitempty"`
+	// CurrentField names the currently installed version field.
+	CurrentField string `yaml:"current_field,omitempty" toml:"current_field,omitempty"`
+	// LatestField names the latest available version field.
+	LatestField string `yaml:"latest_field,omitempty" toml:"latest_field,omitempty"`
+	// SizeField is the optional size field reported by the probe.
+	SizeField string `yaml:"size_field,omitempty" toml:"size_field,omitempty"`
+	// AllowNonZeroExit accepts non-zero exit codes from tools that use them
+	// to report "outdated found" (for example npm outdated).
+	AllowNonZeroExit bool `yaml:"allow_non_zero_exit,omitempty" toml:"allow_non_zero_exit,omitempty"`
+}
+
+// CmdRunSpec describes a controlled execution command. It is executed without
+// a shell and supports {{name}} item substitution when PerItem is true.
+type CmdRunSpec struct {
+	Command        string   `yaml:"command" toml:"command"`
+	Args           []string `yaml:"args,omitempty" toml:"args,omitempty"`
+	WorkingDir     string   `yaml:"working_dir,omitempty" toml:"working_dir,omitempty"`
+	TimeoutSeconds int      `yaml:"timeout_seconds,omitempty" toml:"timeout_seconds,omitempty"`
+	PerItem        bool     `yaml:"per_item,omitempty" toml:"per_item,omitempty"`
+}
+
+// AppBundleSpec targets macOS application bundles by bundle identifier, or
+// discovers them in read-only scan directories.
 type AppBundleSpec struct {
 	BundleIDs []string `yaml:"bundle_ids" toml:"bundle_ids"`
+	// ScanPaths are read-only discovery directories (e.g. /Applications,
+	// ~/Applications). They are scanned but never mutated.
+	ScanPaths []string `yaml:"scan_paths,omitempty" toml:"scan_paths,omitempty"`
 	// Caches are optional cache paths associated with the bundle.
 	Caches     []string `yaml:"caches" toml:"caches"`
 	MaxAgeDays int      `yaml:"max_age_days" toml:"max_age_days"`
+	// CheckSparkle enables Sparkle appcast update checks.
+	CheckSparkle bool `yaml:"check_sparkle,omitempty" toml:"check_sparkle,omitempty"`
+	// CheckMAS enables Mac App Store update checks.
+	CheckMAS bool `yaml:"check_mas,omitempty" toml:"check_mas,omitempty"`
+	// CheckBrewCask enables Homebrew Cask update checks.
+	CheckBrewCask bool `yaml:"check_brew_cask,omitempty" toml:"check_brew_cask,omitempty"`
 }
 
 // HTTPReleaseSpec checks or downloads a release over HTTP(S).
@@ -149,6 +224,18 @@ type HTTPReleaseSpec struct {
 	ChecksumURL    string `yaml:"checksum_url" toml:"checksum_url"`
 	InstallPath    string `yaml:"install_path" toml:"install_path"`
 	VersionCommand string `yaml:"version_command" toml:"version_command"`
+	// Format is one of "", "sparkle", "github", or "json".
+	Format string `yaml:"format,omitempty" toml:"format,omitempty"`
+	// JSONVersionField names the version field for the json format.
+	JSONVersionField string `yaml:"json_version_field,omitempty" toml:"json_version_field,omitempty"`
+	// CurrentVersionArgs are arguments appended to a current-version probe.
+	CurrentVersionArgs []string `yaml:"current_version_args,omitempty" toml:"current_version_args,omitempty"`
+	// CurrentVersionRegex extracts the installed version from probe output.
+	CurrentVersionRegex string `yaml:"current_version_regex,omitempty" toml:"current_version_regex,omitempty"`
+	TimeoutSeconds      int    `yaml:"timeout_seconds,omitempty" toml:"timeout_seconds,omitempty"`
+	CacheTTLSeconds     int    `yaml:"cache_ttl_seconds,omitempty" toml:"cache_ttl_seconds,omitempty"`
+	// Headers are optional additional HTTP request headers.
+	Headers map[string]string `yaml:"headers,omitempty" toml:"headers,omitempty"`
 }
 
 // Override adjusts a built-in entry from user configuration. It deliberately
