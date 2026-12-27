@@ -13,7 +13,8 @@ html {
   background: #e5eaee;
 }
 
-html:has(#ddup-pearl[data-appearance="night"]) {
+html:has(#ddup-pearl[data-appearance="night"]),
+html[data-appearance="night"] {
   background: #1a212a;
 }
 
@@ -167,6 +168,140 @@ a:hover {
   color: var(--muted);
   font-size: 12px;
   line-height: 1.45;
+}
+
+/* ---- Collapsible degraded diagnostics ---------------------------------- */
+
+.diag-disclosure {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.diag-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 8px;
+  border: 1px dashed var(--line);
+  border-radius: 999px;
+  background: var(--glass-quiet);
+  color: var(--warn);
+  font-size: 10.5px;
+  font-weight: 650;
+  line-height: 1.4;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.diag-toggle:hover {
+  background: var(--accent-soft);
+  color: var(--selected-ink);
+}
+
+.diag-toggle:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.diag-toggle .ico {
+  width: 12px;
+  height: 12px;
+  flex: none;
+}
+
+.diag-summary {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.diag-chevron {
+  transition: transform .16s ease;
+}
+
+.diag-disclosure[data-expanded="true"] .diag-chevron {
+  transform: rotate(180deg);
+}
+
+.diag-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--glass-quiet);
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.diag-panel[hidden] {
+  display: none;
+}
+
+.diag-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  line-height: 1.4;
+}
+
+.diag-item-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.diag-item-head strong {
+  color: var(--ink);
+  font-weight: 650;
+}
+
+.diag-item-text {
+  color: var(--soft);
+  overflow-wrap: anywhere;
+}
+
+.diag-compact .diag-toggle {
+  padding: 1px 6px;
+  font-size: 9.5px;
+}
+
+.diag-compact .diag-panel {
+  padding: 6px 8px;
+  font-size: 10px;
+}
+
+.health-details .diag-disclosure {
+  margin-top: 2px;
+}
+
+.telemetry-card > .diag-disclosure,
+.processes-card > .diag-disclosure,
+.maintenance-card > .diag-disclosure {
+  margin-top: 10px;
+}
+
+.popover-cell .diag-disclosure {
+  margin-top: auto;
+}
+
+.popover-cell .diag-toggle {
+  max-width: 100%;
+  padding: 1px 6px;
+  font-size: 9.5px;
+}
+
+.popover-cell .diag-panel {
+  padding: 6px 7px;
+  font-size: 10px;
 }
 
 .error-copy {

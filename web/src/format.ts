@@ -242,6 +242,22 @@ export function degradedCapabilities(snapshot: Snapshot): DegradedCapability[] {
   return rows;
 }
 
+/** Splits a joined capability diagnostic (for example
+ * "load average unavailable; CPU temperature unavailable") into the individual
+ * clauses so a collapsed disclosure can count and list them honestly. */
+export function diagnosticClauses(diagnostic: string): string[] {
+  return (diagnostic || "")
+    .split(";")
+    .map(part => part.trim())
+    .filter(Boolean);
+}
+
+/** First diagnostic clause for compact inline copy; the full set stays
+ * available in the collapsible diagnostics disclosure. */
+export function conciseDiagnosticText(diagnostic: string, fallback: string): string {
+  return diagnosticClauses(diagnostic)[0] || fallback;
+}
+
 export function cpuUsageAvailable(cpu: CPUStats): boolean {
   return cpu.status !== "unavailable" && cpu.usage_available;
 }

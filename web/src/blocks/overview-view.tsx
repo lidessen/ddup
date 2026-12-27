@@ -1,8 +1,10 @@
 import type { Child } from "meowjsx";
 import { mapSignal, signal } from "meowjsx/signal";
 import {
+  conciseDiagnosticText,
   cpuUsageAvailable,
   degradedCapabilities,
+  diagnosticClauses,
   formatBytes,
   formatFixed,
   formatLatency,
@@ -16,7 +18,6 @@ import {
   gpuAvailable,
   gpuDegradedText,
   healthBreakdownRows,
-  healthDegradedLabels,
   healthTierKey,
   sortedProcesses,
   statusLabel,
@@ -37,7 +38,7 @@ import type {
 } from "../types";
 import { Icon } from "./icons";
 import { KeepAwakeCard } from "./keep-awake";
-import { BluetoothBar, ProgressBar, Sparkline, StatusBadge, ariaBool } from "./shared";
+import { BluetoothBar, DiagnosticsDisclosure, ProgressBar, Sparkline, StatusBadge, ariaBool } from "./shared";
 
 export const processSort = signal<ProcessSort>("memory");
 
@@ -86,6 +87,29 @@ function DegradedCopy({ title, text }: { title: string; text: string }) {
   );
 }
 
+/** Collapsible, collapsed-by-default diagnostics for an Overview card. */
+function CardDiagnostics({
+  id,
+  status,
+  diagnostic,
+  compact = true,
+}: {
+  id: string;
+  status: CapabilityStatus;
+  diagnostic: string;
+  compact?: boolean;
+}) {
+  const clauses = diagnosticClauses(diagnostic);
+  if (clauses.length === 0) return null;
+  return (
+    <DiagnosticsDisclosure
+      id={id}
+      items={clauses.map(text => ({ status, diagnostic: text }))}
+      compact={compact}
+    />
+  );
+}
+
 function Facts({ items }: { items: [string, string][] }) {
   return (
     <dl class="metric-facts">
@@ -123,8 +147,8 @@ function TelemetryCard({
         </h2>
         {status !== "available" ? <StatusBadge status={status} /> : null}
       </header>
-      {status !== "available" && diagnostic ? <p class="degraded-copy telemetry-diagnostic">{diagnostic}</p> : null}
       <div class="telemetry-body">{children}</div>
+      <CardDiagnostics id={`overview-${metric}-diagnostics`} status={status} diagnostic={diagnostic} />
     </article>
   );
 }
@@ -141,7 +165,10 @@ function CpuCard({ cpu }: { cpu: CPUStats }) {
           <span class="metric-unit">usage</span>
         </div>
       ) : (
-        <DegradedCopy title="CPU usage not measured" text={cpu.diagnostic || "CPU usage is unavailable on this host."} />
+        <DegradedCopy
+          title="CPU usage not measured"
+          text={conciseDiagnosticText(cpu.diagnostic, "CPU usage is unavailable on this host.")}
+        />
       )}
       {perCoreAvailable ? (
         <div class="core-bars" aria-label="Per-core CPU usage">
@@ -168,7 +195,10 @@ function GpuCard({ gpu }: { gpu: GPUStats }) {
   if (!gpuAvailable(gpu)) {
     return (
       <TelemetryCard metric="gpu" icon="gpu" title="GPU" status={gpu.status} diagnostic={gpu.diagnostic}>
-        <DegradedCopy title="GPU metrics unavailable" text={gpuDegradedText(gpu)} />
+        <DegradedCopy
+          title="GPU metrics unavailable"
+          text={conciseDiagnosticText(gpuDegradedText(gpu), "GPU utilization is not exposed on this Mac.")}
+        />
       </TelemetryCard>
     );
   }
@@ -199,7 +229,10 @@ function MemoryCard({ memory }: { memory: MemoryStats }) {
   if (memory.status === "unavailable") {
     return (
       <TelemetryCard metric="memory" icon="memory" title="Memory" status={memory.status} diagnostic={memory.diagnostic}>
-        <DegradedCopy title="Memory metrics unavailable" text={memory.diagnostic || "Memory telemetry is unavailable."} />
+        <DegradedCopy
+          title="Memory metrics unavailable"
+          text={conciseDiagnosticText(memory.diagnostic, "Memory telemetry is unavailable.")}
+        />
       </TelemetryCard>
     );
   }
@@ -242,7 +275,10 @@ function DiskCard({ disk }: { disk: DiskStats }) {
   if (disk.status === "unavailable") {
     return (
       <TelemetryCard metric="disk" icon="disk" title="Disk" status={disk.status} diagnostic={disk.diagnostic}>
-        <DegradedCopy title="Disk metrics unavailable" text={disk.diagnostic || "Disk telemetry is unavailable."} />
+        <DegradedCopy
+          title="Disk metrics unavailable"
+          text={conciseDiagnosticText(disk.diagnostic, "Disk telemetry is unavailable.")}
+        />
       </TelemetryCard>
     );
   }
@@ -277,7 +313,10 @@ function NetworkCard({ network }: { network: NetworkStats }) {
   if (network.status === "unavailable") {
     return (
       <TelemetryCard metric="network" icon="network" title="Network" status={network.status} diagnostic={network.diagnostic}>
-        <DegradedCopy title="Network metrics unavailable" text={network.diagnostic || "Network telemetry is unavailable."} />
+        <DegradedCopy
+          title="Network metrics unavailable"
+          text={conciseDiagnosticText(network.diagnostic, "Network telemetry is unavailable.")}
+        />
       </TelemetryCard>
     );
   }
@@ -306,7 +345,10 @@ function ThermalCard({ thermal }: { thermal: ThermalStats }) {
   if (thermal.status === "unavailable") {
     return (
       <TelemetryCard metric="thermal" icon="thermal" title="Thermal" status={thermal.status} diagnostic={thermal.diagnostic}>
-        <DegradedCopy title="Thermal metrics unavailable" text={thermal.diagnostic || "Thermal telemetry is unavailable."} />
+        <DegradedCopy
+          title="Thermal metrics unavailable"
+          text={conciseDiagnosticText(thermal.diagnostic, "Thermal telemetry is unavailable.")}
+        />
       </TelemetryCard>
     );
   }
@@ -335,7 +377,6 @@ function HealthHero({ snapshot: snap }: { snapshot: Snapshot }) {
   const health = snap.health;
   const host = snap.host;
   const rows = healthBreakdownRows(health.breakdown);
-  const degradedInputs = healthDegradedLabels(health);
   const degraded = degradedCapabilities(snap);
   return (
     <section class="panel health-hero" data-tier={healthTierKey(health.tier)} aria-label="Health score">
@@ -396,25 +437,15 @@ function HealthHero({ snapshot: snap }: { snapshot: Snapshot }) {
             <span>No deductions — all measured inputs are healthy.</span>
           </p>
         )}
-        {degradedInputs.length > 0 ? (
-          <p class="health-degraded">
-            <Icon name="alert" />
-            <span>Degraded inputs: {degradedInputs.join(", ")}</span>
-          </p>
-        ) : null}
-        {degraded.length > 0 ? (
-          <ul class="health-degraded-list" aria-label="Degraded telemetry inputs">
-            {degraded.map(item => (
-              <li>
-                <strong>{item.label}</strong>{" "}
-                <span class="badge badge-status" data-tone={item.status === "degraded" ? "warn" : "bad"}>
-                  {statusLabel(item.status)}
-                </span>{" "}
-                <span class="muted">{item.diagnostic || "No diagnostic reported"}</span>
-              </li>
-            ))}
-          </ul>
-        ) : null}
+        <DiagnosticsDisclosure
+          id="overview-health-degraded"
+          summary={`${degraded.length} limited ${degraded.length === 1 ? "input" : "inputs"}`}
+          items={degraded.map(item => ({
+            label: item.label,
+            status: item.status,
+            diagnostic: item.diagnostic || "No diagnostic reported",
+          }))}
+        />
       </div>
     </section>
   );
@@ -474,7 +505,9 @@ function TopProcessesCard({ snapshot: snap }: { snapshot: Snapshot }) {
           </table>
         </div>
       )}
-      {stats.status === "degraded" && stats.diagnostic ? <p class="degraded-copy">{stats.diagnostic}</p> : null}
+      {stats.status === "degraded" && stats.diagnostic ? (
+        <CardDiagnostics id="overview-processes-diagnostics" status={stats.status} diagnostic={stats.diagnostic} />
+      ) : null}
     </section>
   );
 }
@@ -518,7 +551,7 @@ function MaintenanceCard({ snapshot: snap }: { snapshot: Snapshot }) {
         </dl>
       )}
       {maintenance.status === "degraded" && maintenance.diagnostic ? (
-        <p class="degraded-copy">{maintenance.diagnostic}</p>
+        <CardDiagnostics id="overview-maintenance-diagnostics" status={maintenance.status} diagnostic={maintenance.diagnostic} />
       ) : null}
       <div class="maintenance-actions">
         <button

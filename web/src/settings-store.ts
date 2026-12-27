@@ -99,9 +99,14 @@ export const theme = derived<"light" | "dark">(() => (appearance.value === "nigh
 export const interfaceFont = signal<InterfaceFont>("System");
 export const keepAwakeDefaults = signal<KeepAwakeDefaults>({ durationSeconds: 0, preventDisplay: false });
 
-function applyDocumentColorScheme(): void {
+/** Keeps the document root in sync with the resolved appearance so native
+ * surfaces, CSS `:root` rules, and DOM consumers see the same Day/Night
+ * state as `#ddup-pearl` immediately on every change. */
+function applyDocumentAppearance(): void {
   if (typeof document === "undefined" || !document.documentElement) return;
-  document.documentElement.style.colorScheme = appearance.value === "night" ? "dark" : "light";
+  const mode = appearance.value;
+  document.documentElement.style.colorScheme = mode === "night" ? "dark" : "light";
+  document.documentElement.dataset.appearance = mode;
 }
 
 export function loadSettings(): void {
@@ -110,13 +115,14 @@ export function loadSettings(): void {
   const storedFont = readStorage(FONT_STORAGE_KEY);
   if (isInterfaceFont(storedFont)) interfaceFont.value = storedFont;
   keepAwakeDefaults.value = parseKeepAwakeDefaults(readStorage(KEEP_AWAKE_DEFAULTS_KEY));
+  applyDocumentAppearance();
 }
 
 export function setThemeMode(mode: ThemeMode): void {
   if (!isThemeMode(mode)) return;
   themeMode.value = mode;
   writeStorage(THEME_STORAGE_KEY, mode);
-  applyDocumentColorScheme();
+  applyDocumentAppearance();
 }
 
 export function toggleAppearance(): void {
@@ -125,7 +131,7 @@ export function toggleAppearance(): void {
 
 export function setSystemScheme(scheme: SystemScheme): void {
   systemScheme.value = scheme === "dark" ? "dark" : "light";
-  applyDocumentColorScheme();
+  applyDocumentAppearance();
 }
 
 export function setInterfaceFont(font: InterfaceFont): void {
@@ -167,7 +173,7 @@ export function initSettings(): () => void {
       cleanup = () => query.removeListener(listener);
     }
   } else {
-    applyDocumentColorScheme();
+    applyDocumentAppearance();
   }
   return cleanup;
 }

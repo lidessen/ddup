@@ -1,6 +1,7 @@
-import { bluetoothBatteryLabel, mediaIndicator, riskLabel, riskTone, statusLabel, statusTone } from "../format";
+import { mapSignal, signal } from "meowjsx/signal";
+import { bluetoothBatteryLabel, diagnosticClauses, mediaIndicator, riskLabel, riskTone, statusLabel, statusTone } from "../format";
 import { progressPercent, progressLabel } from "../operations-store";
-import type { BluetoothStats, ProgressEventDTO } from "../types";
+import type { BluetoothStats, CapabilityStatus, ProgressEventDTO } from "../types";
 import { Icon } from "./icons";
 
 export const ariaBool = (value: boolean): "true" | "false" => (value ? "true" : "false");
@@ -58,6 +59,146 @@ export function ProgressBar({ event, label, running }: ProgressBarProps) {
   );
 }
 
+// ---- Collapsible degraded diagnostics ------------------------------------
+
+export interface DisclosureItem {
+  label?: string;
+  status?: CapabilityStatus;
+  diagnostic: string;
+}
+
+/** Open/closed state for diagnostic disclosures, keyed by a stable id. Every
+ * disclosure starts collapsed so primary metrics stay above the fold. */
+export const expandedDisclosures = signal<Record<string, boolean>>({});
+
+export function isDisclosureOpen(id: string): boolean {
+  return Boolean(expandedDisclosures.value[id]);
+}
+
+export function setDisclosureOpen(id: string, open: boolean): void {
+  expandedDisclosures.value = { ...expandedDisclosures.value, [id]: open };
+}
+
+export function toggleDisclosure(id: string): void {
+  setDisclosureOpen(id, !isDisclosureOpen(id));
+}
+
+export function resetDisclosures(): void {
+  expandedDisclosures.value = {};
+}
+
+/** Concise degraded-sensor badge that reveals the full, honest diagnostics on
+ * click (C5/C7). The panel stays in the DOM as `hidden` so assistive tech and
+ * serialized views retain the complete truth while the card stays metric-first. */
+export function DiagnosticsDisclosure({
+  id,
+  summary,
+  items,
+  compact = false,
+}: {
+  id: string;
+  summary?: string;
+  items: DisclosureItem[];
+  compact?: boolean;
+}) {
+  if (items.length === 0) return null;
+  const resolvedSummary = summary ?? `${items.length} ${items.length === 1 ? "diagnostic" : "diagnostics"}`;
+  return (
+    <div
+      class={compact ? "diag-disclosure diag-compact" : "diag-disclosure"}
+      data-disclosure={id}
+      data-expanded={mapSignal(expandedDisclosures, map => ariaBool(Boolean(map[id])))}
+      data-degraded="true"
+    >
+      <button
+        type="button"
+        class="diag-toggle"
+        aria-expanded={mapSignal(expandedDisclosures, map => ariaBool(Boolean(map[id])))}
+        aria-controls={`${id}-panel`}
+        onClick={() => toggleDisclosure(id)}
+      >
+        <Icon name="alert" />
+        <span class="diag-summary">{resolvedSummary}</span>
+        <Icon name="chevron" class="diag-chevron" />
+      </button>
+      <ul class="diag-panel" id={`${id}-panel`} hidden={mapSignal(expandedDisclosures, map => !map[id])}>
+        {items.map(item => (
+          <li class="diag-item" data-status={item.status ?? "degraded"}>
+            {item.label ? (
+              <span class="diag-item-head">
+                <strong>{item.label}</strong>
+                {item.status ? (
+                  <span class="badge badge-status" data-tone={statusTone(item.status)}>
+                    {statusLabel(item.status)}
+                  </span>
+                ) : null}
+              </span>
+            ) : null}
+            <span class="diag-item-text">{item.diagnostic || "No diagnostic reported"}</span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+// ---- Sparkline ------------------------------------------------------------
+
+export const SPARKLINE_PADDING = 2;
+/** Utilisation is displayed as whole percentages, so the sparkline quantizes to
+ * the same precision before scaling; sub-percent idle noise near zero must not
+ * be stretched into full-height spikes. */
+export const SPARKLINE_DISPLAY_QUANTUM = 1;
+
+export interface SparklinePoint {
+  x: number;
+  y: number;
+}
+
+export interface SparklineGeometry {
+  width: number;
+  height: number;
+  top: number;
+  baseline: number;
+  flat: boolean;
+  points: SparklinePoint[];
+}
+
+function clampPercentValue(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.min(100, Math.max(0, value));
+}
+
+/** Pure coordinate math for the sparkline. Percentages are clamped to 0..100,
+ * quantized to display precision, and normalized to the chart's padded box.
+ * Zero and flat series render a clean horizontal line (zero on the bottom
+ * baseline) instead of a jagged polyline. */
+export function sparklineGeometry(values: number[], width = 118, height = 30): SparklineGeometry {
+  const baseline = Math.max(SPARKLINE_PADDING, height - SPARKLINE_PADDING);
+  const top = Math.min(baseline, SPARKLINE_PADDING);
+  if (values.length < 2) {
+    return { width, height, top, baseline, flat: true, points: [] };
+  }
+  const samples = values.map(value => Math.round(clampPercentValue(value) / SPARKLINE_DISPLAY_QUANTUM) * SPARKLINE_DISPLAY_QUANTUM);
+  const lo = Math.min(...samples);
+  const hi = Math.max(...samples);
+  const span = hi - lo;
+  const flat = span === 0;
+  const usable = Math.max(0, baseline - top);
+  const points = samples.map((value, index) => {
+    const x = (index / (samples.length - 1)) * width;
+    // A flat series has no range to normalize: zero sits on the bottom
+    // baseline and a flat non-zero series sits at its honest percentage.
+    const y = flat
+      ? value <= 0
+        ? baseline
+        : baseline - (value / 100) * usable
+      : baseline - ((value - lo) / span) * usable;
+    return { x, y: Math.min(baseline, Math.max(top, y)) };
+  });
+  return { width, height, top, baseline, flat, points };
+}
+
 export function Sparkline({
   values,
   label,
@@ -76,15 +217,8 @@ export function Sparkline({
       </div>
     );
   }
-  const lo = Math.min(...values);
-  const hi = Math.max(...values);
-  const span = hi - lo || 1;
-  const points = values
-    .map((value, index) => {
-      const x = (index / (values.length - 1)) * width;
-      const y = height - 2 - ((value - lo) / span) * (height - 4);
-      return `${x.toFixed(2)},${y.toFixed(2)}`;
-    })
+  const points = sparklineGeometry(values, width, height)
+    .points.map(point => `${point.x.toFixed(2)},${point.y.toFixed(2)}`)
     .join(" ");
   return (
     <svg
@@ -132,7 +266,12 @@ export function BluetoothBar({ bluetooth, compact = false }: { bluetooth: Blueto
             : statusLabel(bluetooth.status)}
         </span>
       </header>
-      {bluetooth.status !== "available" && bluetooth.diagnostic ? <p class="degraded-copy">{bluetooth.diagnostic}</p> : null}
+      {bluetooth.status !== "available" && bluetooth.diagnostic ? (
+        <DiagnosticsDisclosure
+          id="bluetooth-diagnostics"
+          items={diagnosticClauses(bluetooth.diagnostic).map(text => ({ status: bluetooth.status, diagnostic: text }))}
+        />
+      ) : null}
       <ul class="bt-list">
         {bluetooth.devices.map(device => (
           <li class="bt-device" data-connected={ariaBool(device.connected)}>

@@ -8,6 +8,8 @@
 }
 
 .bar {
+  position: relative;
+  z-index: 10;
   flex: none;
   height: 42px;
   display: flex;

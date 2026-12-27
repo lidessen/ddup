@@ -26,6 +26,7 @@ export function KeepAwakeQuickPill() {
       type="button"
       id="ddup-awake-pill"
       class="awake-pill"
+      data-app-region="no-drag"
       role="switch"
       aria-label="Keep Awake"
       aria-checked={mapSignal(awakeActive, ariaBool)}

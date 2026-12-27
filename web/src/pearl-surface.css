@@ -114,19 +114,50 @@
   box-sizing: border-box;
 }
 
+/* The inline SVG sprite must not occupy a line box above the workbench:
+ * otherwise the header shifts down out from under the hidden title bar. */
+#ddup-pearl .pearl-sprite {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
 /* Hidden macOS title bar: the header bar is draggable, interactive children
  * are not, and the traffic-light inset is reserved at the leading edge. */
-[data-host="desktop"] .bar {
+#ddup-pearl[data-host="desktop"] .bar {
   --app-region: drag;
   -webkit-app-region: drag;
 }
 
-[data-host="desktop"] .bar :is(button, a, input, select, textarea, [role="switch"], .awake-pill) {
+#ddup-pearl[data-host="desktop"] .bar :is(
+  button,
+  a,
+  input,
+  select,
+  textarea,
+  summary,
+  [role="switch"],
+  [data-app-region="no-drag"],
+  .awake-pill
+),
+#ddup-pearl[data-host="desktop"] .bar :is(
+  button,
+  a,
+  input,
+  select,
+  textarea,
+  summary,
+  [role="switch"],
+  [data-app-region="no-drag"],
+  .awake-pill
+) * {
   --app-region: no-drag;
   -webkit-app-region: no-drag;
 }
 
-[data-titlebar="hidden-macos"] .bar {
+#ddup-pearl[data-titlebar="hidden-macos"] .bar {
   padding-left: 84px;
 }
 

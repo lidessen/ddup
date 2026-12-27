@@ -1,7 +1,9 @@
 import { mapSignal } from "meowjsx/signal";
 import { openMainWindow } from "../bridge";
 import {
+  conciseDiagnosticText,
   cpuUsageAvailable,
+  diagnosticClauses,
   formatBytes,
   formatPercent,
   formatRate,
@@ -32,9 +34,9 @@ import {
   snapshot,
   toggleKeepAwake,
 } from "../telemetry-store";
-import type { CPUStats, DiskStats, GPUStats, MemoryStats, NetworkStats, Snapshot, ThermalStats } from "../types";
+import type { CPUStats, CapabilityStatus, DiskStats, GPUStats, MemoryStats, NetworkStats, Snapshot, ThermalStats } from "../types";
 import { DdupMark, Icon } from "./icons";
-import { BluetoothBar, MediaPill, Sparkline, ariaBool } from "./shared";
+import { BluetoothBar, DiagnosticsDisclosure, MediaPill, Sparkline, ariaBool } from "./shared";
 
 function clampPercent(value: number): number {
   if (!Number.isFinite(value)) return 0;
@@ -74,6 +76,27 @@ function PopoverDegraded({ text }: { text: string }) {
       <strong>Degraded</strong>
       <span>{text}</span>
     </div>
+  );
+}
+
+/** Compact collapsed diagnostics for a popover cell, keeping the metric first. */
+function CellDiagnostics({
+  id,
+  status,
+  diagnostic,
+}: {
+  id: string;
+  status: CapabilityStatus;
+  diagnostic: string;
+}) {
+  const clauses = diagnosticClauses(diagnostic);
+  if (clauses.length === 0) return null;
+  return (
+    <DiagnosticsDisclosure
+      id={id}
+      items={clauses.map(text => ({ status, diagnostic: text }))}
+      compact
+    />
   );
 }
 
@@ -121,8 +144,9 @@ function CpuCell({ cpu }: { cpu: CPUStats }) {
           )}
         </>
       ) : (
-        <PopoverDegraded text={cpu.diagnostic || "CPU usage not measured"} />
+        <PopoverDegraded text={conciseDiagnosticText(cpu.diagnostic, "CPU usage not measured")} />
       )}
+      <CellDiagnostics id="popover-cpu-diagnostics" status={cpu.status} diagnostic={cpu.diagnostic} />
     </article>
   );
 }
@@ -137,7 +161,8 @@ function GpuCell({ gpu }: { gpu: GPUStats }) {
             GPU
           </h2>
         </header>
-        <PopoverDegraded text={gpuDegradedText(gpu)} />
+        <PopoverDegraded text={conciseDiagnosticText(gpuDegradedText(gpu), "GPU utilization is not exposed on this Mac.")} />
+        <CellDiagnostics id="popover-gpu-diagnostics" status={gpu.status} diagnostic={gpu.diagnostic} />
       </article>
     );
   }
@@ -156,6 +181,7 @@ function GpuCell({ gpu }: { gpu: GPUStats }) {
           <Sparkline values={values} label="GPU utilization history" width={118} height={22} />
         ))}
       </div>
+      <CellDiagnostics id="popover-gpu-diagnostics" status={gpu.status} diagnostic={gpu.diagnostic} />
     </article>
   );
 }
@@ -170,7 +196,8 @@ function MemoryCell({ memory }: { memory: MemoryStats }) {
             Memory
           </h2>
         </header>
-        <PopoverDegraded text={memory.diagnostic || "Memory metrics unavailable"} />
+        <PopoverDegraded text={conciseDiagnosticText(memory.diagnostic, "Memory metrics unavailable")} />
+        <CellDiagnostics id="popover-memory-diagnostics" status={memory.status} diagnostic={memory.diagnostic} />
       </article>
     );
   }
@@ -199,6 +226,7 @@ function MemoryCell({ memory }: { memory: MemoryStats }) {
       <span class="muted popover-note mono">
         {formatBytes(memory.used_bytes)} / {formatBytes(memory.total_bytes)}
       </span>
+      <CellDiagnostics id="popover-memory-diagnostics" status={memory.status} diagnostic={memory.diagnostic} />
     </article>
   );
 }
@@ -213,7 +241,8 @@ function DiskCell({ disk }: { disk: DiskStats }) {
             Disk
           </h2>
         </header>
-        <PopoverDegraded text={disk.diagnostic || "Disk metrics unavailable"} />
+        <PopoverDegraded text={conciseDiagnosticText(disk.diagnostic, "Disk metrics unavailable")} />
+        <CellDiagnostics id="popover-disk-diagnostics" status={disk.status} diagnostic={disk.diagnostic} />
       </article>
     );
   }
@@ -238,6 +267,7 @@ function DiskCell({ disk }: { disk: DiskStats }) {
         <span class="meter-fill" style={{ width: `${clampPercent(disk.used_percent)}%` }} />
       </div>
       <span class="muted popover-note">free on {disk.mount_point}</span>
+      <CellDiagnostics id="popover-disk-diagnostics" status={disk.status} diagnostic={disk.diagnostic} />
     </article>
   );
 }
@@ -252,7 +282,8 @@ function NetworkCell({ network }: { network: NetworkStats }) {
             Network
           </h2>
         </header>
-        <PopoverDegraded text={network.diagnostic || "Network telemetry unavailable"} />
+        <PopoverDegraded text={conciseDiagnosticText(network.diagnostic, "Network telemetry unavailable")} />
+        <CellDiagnostics id="popover-network-diagnostics" status={network.status} diagnostic={network.diagnostic} />
       </article>
     );
   }
@@ -272,6 +303,7 @@ function NetworkCell({ network }: { network: NetworkStats }) {
         <span class="net-tx">↑ {formatRate(network.tx_bytes_per_sec)}</span>
       </div>
       <span class="muted popover-note mono">{network.active_interface || "—"}</span>
+      <CellDiagnostics id="popover-network-diagnostics" status={network.status} diagnostic={network.diagnostic} />
     </article>
   );
 }
@@ -286,7 +318,8 @@ function ThermalCell({ thermal }: { thermal: ThermalStats }) {
             Thermal
           </h2>
         </header>
-        <PopoverDegraded text={thermal.diagnostic || "Thermal telemetry unavailable"} />
+        <PopoverDegraded text={conciseDiagnosticText(thermal.diagnostic, "Thermal telemetry unavailable")} />
+        <CellDiagnostics id="popover-thermal-diagnostics" status={thermal.status} diagnostic={thermal.diagnostic} />
       </article>
     );
   }
@@ -303,6 +336,7 @@ function ThermalCell({ thermal }: { thermal: ThermalStats }) {
       </header>
       <div class="popover-cell-value mono">{formatTemperature(thermal.temp_celsius)}</div>
       <span class="muted popover-note mono">Fan {formatRPM(thermal.fan_rpm)}</span>
+      <CellDiagnostics id="popover-thermal-diagnostics" status={thermal.status} diagnostic={thermal.diagnostic} />
     </article>
   );
 }

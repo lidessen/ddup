@@ -11,6 +11,7 @@ import { PopoverView } from "./blocks/popover-view";
 import { RegistryView } from "./blocks/registry-view";
 import { SettingsView } from "./blocks/settings-view";
 import { Shell } from "./blocks/shell";
+import { resetDisclosures } from "./blocks/shared";
 import { UpgradesView } from "./blocks/upgrades-view";
 import {
   addSafetyProtectedPath,
@@ -39,6 +40,7 @@ beforeEach(() => {
   resetTelemetryState();
   resetOperationsState();
   resetMaintenanceState();
+  resetDisclosures();
   activeView.value = "overview";
 });
 

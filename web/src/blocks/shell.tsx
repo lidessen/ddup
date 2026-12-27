@@ -46,6 +46,7 @@ export function Shell() {
               type="button"
               class="nav-tab"
               data-view={view.id}
+              data-app-region="no-drag"
               aria-current={mapSignal(activeView, current => (current === view.id ? "page" : "false"))}
               data-active={mapSignal(activeView, current => ariaBool(current === view.id))}
               onClick={() => navigateTo(view.id)}
@@ -61,6 +62,7 @@ export function Shell() {
             type="button"
             id="ddup-appearance-toggle"
             class="appearance-toggle"
+            data-app-region="no-drag"
             aria-label={mapSignal(appearance, mode => (mode === "night" ? "Switch to day appearance" : "Switch to night appearance"))}
             data-current={mapSignal(appearance, mode => mode)}
             onClick={() => toggleAppearance()}
