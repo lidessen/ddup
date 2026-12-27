@@ -60,6 +60,7 @@ COMMIT=""
 
 # Cleanup/rollback state shared with the EXIT/HUP/INT/TERM traps.
 TMP_ROOT=""
+BUILD_WORKSPACE=""
 APP_BUILD_STAGE=""
 APP_STAGING_COPY=""
 APP_BACKUP_PATH=""
@@ -104,13 +105,11 @@ Modes:
                      anything.
 
 Options:
-  --staging-dir DIR  Build output directory. With --build-only the directory is
-                     kept for inspection and defaults to <repo>/dist. In install
-                     mode, DIR stages the build outputs and is kept when given;
-                     otherwise a temporary directory is used and removed on exit.
-                     In install mode DIR must be distinct from --app-dir and
-                     --cli-dir. Existing staging outputs are replaced only after
-                     a successful build.
+  --staging-dir DIR  With --build-only, write build outputs into DIR and keep
+                     them for inspection (default: <repo>/dist). Requires
+                     --build-only; use --app-dir, --cli-dir, or --prefix to
+                     customize install destinations. Existing staging outputs
+                     are replaced only after a successful build.
   --cli-only         Build/install only the ddup CLI; skip the web frontend and
                      DDUP.app. Alias: --no-app.
   --no-app           Alias for --cli-only.
@@ -218,88 +217,6 @@ normalize_dir() {
       printf '%s/%s\n' "$PWD" "$p"
       ;;
   esac
-}
-
-# lexical_normalize_path collapses `.` and `..` segments in an absolute path
-# without touching the filesystem, so paths such as `missing/../cmd` normalize
-# to `/.../cmd` before symlink resolution.
-lexical_normalize_path() {
-  local rest="$1"
-  local out=""
-  local comp
-  while [[ -n "$rest" ]]; do
-    if [[ "$rest" == */* ]]; then
-      comp="${rest%%/*}"
-      rest="${rest#*/}"
-    else
-      comp="$rest"
-      rest=""
-    fi
-    case "$comp" in
-      "" | ".")
-        ;;
-      "..")
-        if [[ -n "$out" ]]; then
-          out="${out%/*}"
-        fi
-        ;;
-      *)
-        out="${out}/${comp}"
-        ;;
-    esac
-  done
-  if [[ -z "$out" ]]; then
-    printf '/\n'
-  else
-    printf '%s\n' "$out"
-  fi
-}
-
-# canonicalize_path lexically normalizes `.`/`..`, resolves the deepest existing
-# ancestor with `cd -P` (so symlinks such as /tmp -> /private/tmp compare
-# equal), and re-appends any not-yet-existing path components.
-canonicalize_path() {
-  local input="$1"
-  if [[ "$input" != /* ]]; then
-    input="$PWD/$input"
-  fi
-  local path
-  path="$(lexical_normalize_path "$input")"
-  local suffix=""
-  local base parent
-  while [[ ! -e "$path" && ! -L "$path" ]]; do
-    base="$(basename "$path")"
-    suffix="/$base$suffix"
-    parent="$(dirname "$path")"
-    if [[ "$parent" == "$path" ]]; then
-      break
-    fi
-    path="$parent"
-  done
-  local resolved
-  if [[ -d "$path" ]]; then
-    if resolved="$(cd -P "$path" 2>/dev/null && pwd -P)"; then
-      if [[ "$resolved" == "/" ]]; then
-        printf '/%s\n' "${suffix#/}"
-      else
-        printf '%s%s\n' "$resolved" "$suffix"
-      fi
-    else
-      printf '%s%s\n' "$path" "$suffix"
-    fi
-    return 0
-  fi
-  base="$(basename "$path")"
-  parent="$(dirname "$path")"
-  if resolved="$(cd -P "$parent" 2>/dev/null && pwd -P)"; then
-    if [[ "$resolved" == "/" ]]; then
-      printf '/%s%s\n' "$base" "$suffix"
-    else
-      printf '%s/%s%s\n' "$resolved" "$base" "$suffix"
-    fi
-  else
-    printf '%s%s\n' "$path" "$suffix"
-  fi
 }
 
 json_field() {
@@ -668,12 +585,32 @@ publish_app() {
   release_app_lock 0 "$lock_dir"
 }
 
-build_artifacts() {
-  local staging="$1"
-  local need_app="$2"
+# build_workspace builds all requested artifacts inside the private temporary
+# workspace. Nothing outside TMP_ROOT is touched until callers install or
+# publish the finished outputs.
+build_workspace() {
+  local need_app="$1"
   [[ -d "$ROOT/$CLI_SRC_REL" ]] || die "missing $ROOT/$CLI_SRC_REL"
   if [[ "$need_app" == "1" ]]; then
     [[ -d "$ROOT/$APP_SRC_REL" ]] || die "missing $ROOT/$APP_SRC_REL"
+  fi
+  ensure_tmp_root
+  BUILD_WORKSPACE="$TMP_ROOT/build"
+  mkdir -p "$BUILD_WORKSPACE" || die "cannot create build workspace $BUILD_WORKSPACE"
+  build_cli "$BUILD_WORKSPACE/ddup"
+  if [[ "$need_app" == "1" ]]; then
+    build_app "$BUILD_WORKSPACE/$APP_BUNDLE_NAME" "$BUILD_WORKSPACE/ddup"
+  fi
+}
+
+# publish_artifacts copies finished --build-only outputs into the requested
+# staging directory, replacing existing outputs only after a successful build.
+publish_artifacts() {
+  local staging="$1"
+  local need_app="$2"
+  local built_cli="$BUILD_WORKSPACE/ddup"
+  if [[ ! -x "$built_cli" ]]; then
+    die "build workspace does not contain the ddup binary"
   fi
   if [[ -e "$staging" && ! -d "$staging" ]]; then
     die "staging path $staging exists and is not a directory"
@@ -681,21 +618,11 @@ build_artifacts() {
   if [[ -d "$staging/ddup" && ! -L "$staging/ddup" ]]; then
     die "refusing to overwrite directory $staging/ddup with the ddup binary; remove it or choose another --staging-dir"
   fi
-
-  ensure_tmp_root
-  local work="$TMP_ROOT/build"
-  mkdir -p "$work" || die "cannot create build workspace $work"
-  local built_cli="$work/ddup"
-  local built_app=""
-  build_cli "$built_cli"
-  if [[ "$need_app" == "1" ]]; then
-    built_app="$work/$APP_BUNDLE_NAME"
-    build_app "$built_app" "$built_cli"
-  fi
-
   info "Publishing build artifacts to $staging"
   publish_file "$built_cli" "$staging/ddup"
   if [[ "$need_app" == "1" ]]; then
+    local built_app="$BUILD_WORKSPACE/$APP_BUNDLE_NAME"
+    [[ -d "$built_app" ]] || die "build workspace does not contain $APP_BUNDLE_NAME"
     publish_app "$built_app" "$staging/$APP_BUNDLE_NAME"
   fi
 }
@@ -961,7 +888,7 @@ print_dry_run() {
   fi
 
   printf '  mode: install\n'
-  printf '  staging dir: %s\n' "$STAGE_DISPLAY"
+  printf '  build workspace: private temporary directory (removed on exit)\n'
   printf '  would build CLI and install to: %s/ddup\n' "$CLI_DIR"
   if [[ "$WANT_APP" == "1" ]]; then
     printf '  would build app and install to: %s/%s (version %s, id %s, min macOS %s)\n' \
@@ -1070,6 +997,9 @@ main() {
   if [[ "$BUILD_ONLY" == "1" && "$UNINSTALL" == "1" ]]; then
     die "--build-only and --uninstall cannot be used together"
   fi
+  if [[ "$STAGING_DIR_SET" == "1" && "$BUILD_ONLY" != "1" ]]; then
+    die "--staging-dir requires --build-only (use --app-dir, --cli-dir, or --prefix to customize install destinations)"
+  fi
   if [[ "$CLI_DIR_SET" == "1" && "$PREFIX_SET" == "1" ]]; then
     die "--cli-dir and --prefix cannot be used together"
   fi
@@ -1118,23 +1048,7 @@ main() {
     load_app_metadata
   fi
 
-  if [[ "$BUILD_ONLY" == "0" && "$UNINSTALL" == "0" && "$STAGING_DIR_SET" == "1" ]]; then
-    local staging_canon cli_canon app_canon
-    staging_canon="$(canonicalize_path "$STAGING_DIR")"
-    cli_canon="$(canonicalize_path "$CLI_DIR")"
-    if [[ "$staging_canon" == "$cli_canon" ]]; then
-      die "--staging-dir must be distinct from --app-dir and --cli-dir during installation (staging and --cli-dir both resolve to $cli_canon)"
-    fi
-    app_canon="$(canonicalize_path "$APP_DIR")"
-    if [[ "$staging_canon" == "$app_canon" ]]; then
-      die "--staging-dir must be distinct from --app-dir and --cli-dir during installation (staging and --app-dir both resolve to $app_canon)"
-    fi
-  fi
-
   if [[ "$UNINSTALL" == "1" ]]; then
-    if [[ "$STAGING_DIR_SET" == "1" ]]; then
-      warn "--staging-dir is ignored with --uninstall"
-    fi
     if [[ "$DRY_RUN" == "1" ]]; then
       print_dry_run uninstall
       return 0
@@ -1155,7 +1069,8 @@ main() {
       return 0
     fi
     check_toolchains "$WANT_APP"
-    build_artifacts "$STAGE_DIR" "$WANT_APP"
+    build_workspace "$WANT_APP"
+    publish_artifacts "$STAGE_DIR" "$WANT_APP"
     info "Built CLI: $STAGE_DIR/ddup"
     if [[ "$WANT_APP" == "1" ]]; then
       info "Built app: $STAGE_DIR/$APP_BUNDLE_NAME"
@@ -1164,36 +1079,23 @@ main() {
     return 0
   fi
 
-  # Regular install mode.
-  if [[ "$STAGING_DIR_SET" == "1" ]]; then
-    STAGE_DIR="$STAGING_DIR"
-    STAGE_DISPLAY="$STAGE_DIR"
-  else
-    STAGE_DIR=""
-    STAGE_DISPLAY="<temporary directory, removed on exit>"
-  fi
-
+  # Regular install mode: build in the private temporary workspace and install
+  # directly into CLI_DIR / APP_DIR (--staging-dir is rejected above).
   if [[ "$DRY_RUN" == "1" ]]; then
     print_dry_run install
     return 0
   fi
 
   check_toolchains "$WANT_APP"
-  if [[ -z "$STAGE_DIR" ]]; then
-    ensure_tmp_root
-    STAGE_DIR="$TMP_ROOT/stage"
-    STAGE_DISPLAY="$STAGE_DIR"
-  fi
-
-  build_artifacts "$STAGE_DIR" "$WANT_APP"
+  build_workspace "$WANT_APP"
 
   if [[ "$WANT_APP" == "1" ]]; then
     stop_running_app
   fi
 
-  install_cli "$STAGE_DIR/ddup"
+  install_cli "$BUILD_WORKSPACE/ddup"
   if [[ "$WANT_APP" == "1" ]]; then
-    install_app "$STAGE_DIR/$APP_BUNDLE_NAME"
+    install_app "$BUILD_WORKSPACE/$APP_BUNDLE_NAME"
   fi
 
   warn_if_not_on_path "$CLI_DIR"
@@ -1202,9 +1104,6 @@ main() {
   if [[ "$WANT_APP" == "1" ]]; then
     info "Installed app: $APP_DIR/$APP_BUNDLE_NAME"
     info "$APP_BUNDLE_NAME was not launched; open it from $APP_DIR when ready"
-  fi
-  if [[ "$STAGING_DIR_SET" == "1" ]]; then
-    info "Build artifacts preserved in $STAGE_DIR"
   fi
 }
 

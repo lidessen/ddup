@@ -39,16 +39,18 @@ Command Line Tools (`sips`, `iconutil`, `codesign`, `xattr`, `plutil`,
   which installs to `DIR/bin/ddup`); app → `/Applications/DDUP.app`
   (`--app-dir DIR`).
 - **`--build-only`** produces `<staging>/ddup` and `<staging>/DDUP.app` and
-  installs nothing; running apps are not stopped or restarted. Without
-  `--staging-dir` it keeps artifacts in `<repo>/dist`. Builds stage
-  `cmd/ddup-app` sources and the Vite frontend in a temporary directory under
-  `cmd/`, so the tracked `cmd/ddup-app/dist` is never modified.
-- **Normal install** asks a running `DDUP.app` to quit, stages the new bundle
-  next to the target, backs up the previous bundle, and restores it if the
-  swap fails. In install mode, `--staging-dir` must be distinct from
-  `--app-dir` and `--cli-dir`. It uses `sudo` only when the target directory
-  is not writable and warns when the CLI directory is not on `PATH`. The app is
-  not relaunched.
+  installs nothing; running apps are not stopped or restarted. `--staging-dir
+  DIR` is accepted only with `--build-only`; without it artifacts stay in
+  `<repo>/dist`. Builds stage `cmd/ddup-app` sources and the Vite frontend in
+  a temporary directory under `cmd/`, so the tracked `cmd/ddup-app/dist` is
+  never modified.
+- **Normal install** builds in a private temporary workspace and installs
+  directly into the CLI and app targets. `--staging-dir` is rejected unless
+  `--build-only` is given; use `--cli-dir`, `--prefix`, or `--app-dir` to
+  customize destinations. It asks a running `DDUP.app` to quit, stages the new
+  bundle next to the target, backs up the previous bundle, and restores it if
+  the swap fails. It uses `sudo` only when the target directory is not writable
+  and warns when the CLI directory is not on `PATH`. The app is not relaunched.
 - **`--uninstall`** removes the installed CLI and (unless `--cli-only`)
   `DDUP.app`; user config (`~/.config/ddup`) and state (`~/.ddup`) are
   preserved.
