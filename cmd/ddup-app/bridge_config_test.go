@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/lidessen/ddup/internal/config"
+	"github.com/lidessen/ddup/internal/primitives"
+	"github.com/lidessen/ddup/internal/registry"
 )
 
 func TestGetConfigMissingDefaults(t *testing.T) {
@@ -617,6 +620,260 @@ entries:
 	}
 	if reg.Counts.Custom != 1 {
 		t.Fatalf("registry Custom count = %d, want 1", reg.Counts.Custom)
+	}
+}
+
+func TestConfigErrorBlocksPlanAndExecuteUntilRepaired(t *testing.T) {
+	const (
+		validYAML = "version: 1\nsafety:\n  trash_first: true\n  allow_destructive: false\n  max_concurrency: 2\n"
+		validTOML = "version = 1\n\n[safety]\ntrash_first = true\nallow_destructive = false\nmax_concurrency = 2\n"
+	)
+	cfgDir := func(home string) string { return filepath.Join(home, ".config", "ddup") }
+	cases := []struct {
+		name        string
+		setup       func(t *testing.T, home string)
+		unblock     func(t *testing.T, home string)
+		repairRaw   string
+		repairFmt   string
+		wantErrPart string
+	}{
+		{
+			name: "malformed yaml",
+			setup: func(t *testing.T, home string) {
+				writeFileString(t, filepath.Join(cfgDir(home), "config.yaml"), "version: 1\nbogus_field: true\n")
+			},
+			repairRaw:   validYAML,
+			repairFmt:   "yaml",
+			wantErrPart: "invalid config",
+		},
+		{
+			name: "malformed toml",
+			setup: func(t *testing.T, home string) {
+				writeFileString(t, filepath.Join(cfgDir(home), "config.toml"), "version = 1\nbogus_field = true\n")
+			},
+			repairRaw:   validTOML,
+			repairFmt:   "toml",
+			wantErrPart: "invalid config",
+		},
+		{
+			name: "format conflict",
+			setup: func(t *testing.T, home string) {
+				writeFileString(t, filepath.Join(cfgDir(home), "config.yaml"), validYAML)
+				writeFileString(t, filepath.Join(cfgDir(home), "config.toml"), validTOML)
+			},
+			unblock: func(t *testing.T, home string) {
+				if err := os.Remove(filepath.Join(cfgDir(home), "config.toml")); err != nil {
+					t.Fatalf("remove duplicate config: %v", err)
+				}
+			},
+			repairRaw:   validYAML,
+			repairFmt:   "yaml",
+			wantErrPart: "config conflict",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			tc.setup(t, home)
+			targetDir := filepath.Join(home, "work", "cache")
+			writeTestFile(t, filepath.Join(targetDir, "a.bin"), 64)
+			runner := &fakeExecRunner{}
+			runner.run = func(_ context.Context, cmd primitives.Command) (primitives.ExecOutput, error) {
+				if strings.Join(cmd.Args, " ") == "outdated" {
+					return primitives.ExecOutput{Stdout: []byte(`{"packages":[{"name":"alpha","current":"1","latest":"2"}]}`)}, nil
+				}
+				return primitives.ExecOutput{Stdout: []byte("upgraded\n")}, nil
+			}
+			b := newTestBridge(t, BridgeOptions{
+				HomeDir: home,
+				Entries: []registry.Entry{
+					fsCleanupEntry("test-safe", registry.RiskSafe, targetDir),
+					cmdUpgradeEntry("test-upgrade"),
+				},
+				ExecRunner: runner,
+			})
+
+			assertBlocked := func(name string, err error) {
+				t.Helper()
+				if err == nil {
+					t.Fatalf("%s succeeded while config was unusable", name)
+				}
+				msg := err.Error()
+				if !strings.Contains(msg, tc.wantErrPart) || !strings.Contains(msg, "config") ||
+					!(strings.Contains(msg, "fix") || strings.Contains(msg, "resolve")) {
+					t.Fatalf("%s error = %q, want %q with fix/resolve guidance", name, msg, tc.wantErrPart)
+				}
+			}
+			_, err := b.Plan(PlanRequestDTO{EntryIDs: []string{"test-safe"}, Kind: "cleanup"})
+			assertBlocked("Plan", err)
+			_, err = b.ExecuteCleanup(ExecuteRequestDTO{EntryIDs: []string{"test-safe"}, DryRun: true})
+			assertBlocked("ExecuteCleanup", err)
+			_, err = b.ExecuteUpgrade(ExecuteRequestDTO{EntryIDs: []string{"test-upgrade"}, DryRun: true})
+			assertBlocked("ExecuteUpgrade", err)
+			if !pathExists(targetDir) {
+				t.Fatal("blocked ExecuteCleanup mutated disk")
+			}
+			if calls := runner.snapshotCalls(); len(calls) != 0 {
+				t.Fatalf("blocked execution ran commands: %v", calls)
+			}
+
+			// Read/inspection surfaces stay operational for diagnosis and repair.
+			if _, err := b.GetConfig(); err != nil {
+				t.Fatalf("GetConfig: %v", err)
+			}
+			if _, err := b.GetRegistry(); err != nil {
+				t.Fatalf("GetRegistry: %v", err)
+			}
+			if _, err := b.GetHistory(HistoryQueryDTO{}); err != nil {
+				t.Fatalf("GetHistory: %v", err)
+			}
+			if _, err := b.GetMonitorSnapshot(); err != nil {
+				t.Fatalf("GetMonitorSnapshot: %v", err)
+			}
+			if _, err := b.GetAwakeStatus(); err != nil {
+				t.Fatalf("GetAwakeStatus: %v", err)
+			}
+
+			if tc.unblock != nil {
+				tc.unblock(t, home)
+			}
+			res, err := b.ValidateAndSaveConfig(SaveConfigRequestDTO{RawContent: tc.repairRaw, Format: tc.repairFmt})
+			if err != nil || !res.Valid || !res.Saved {
+				t.Fatalf("repair save = %+v err=%v", res, err)
+			}
+
+			plan, err := b.Plan(PlanRequestDTO{EntryIDs: []string{"test-safe"}, Kind: "cleanup"})
+			if err != nil {
+				t.Fatalf("Plan after repair: %v", err)
+			}
+			if len(plan.Entries) != 1 {
+				t.Fatalf("plan after repair = %+v", plan.Entries)
+			}
+			exec, err := b.ExecuteCleanup(ExecuteRequestDTO{PlanID: plan.PlanID})
+			if err != nil {
+				t.Fatalf("ExecuteCleanup after repair: %v", err)
+			}
+			if exec.AuditRecords < 1 || len(exec.Entries) != 1 {
+				t.Fatalf("cleanup report after repair = %+v", exec)
+			}
+			if pathExists(targetDir) {
+				t.Fatal("cleanup after repair did not run")
+			}
+			upgradeScan, err := b.Scan(ScanRequestDTO{EntryIDs: []string{"test-upgrade"}, Kind: "upgrade"})
+			if err != nil {
+				t.Fatalf("Scan upgrade after repair: %v", err)
+			}
+			upgradeReport, err := b.ExecuteUpgrade(ExecuteRequestDTO{
+				ScanID:   upgradeScan.ScanID,
+				EntryIDs: []string{"test-upgrade"},
+				DryRun:   true,
+			})
+			if err != nil {
+				t.Fatalf("ExecuteUpgrade after repair: %v", err)
+			}
+			if len(upgradeReport.Entries) != 1 {
+				t.Fatalf("upgrade report after repair = %+v", upgradeReport.Entries)
+			}
+		})
+	}
+}
+
+func TestStructuredSafetySaveRejectsInvalidOrConflictingConfig(t *testing.T) {
+	const (
+		validYAML = "version: 1\nsafety:\n  trash_first: true\n  allow_destructive: false\n  max_concurrency: 4\n"
+		validTOML = "version = 1\n\n[safety]\ntrash_first = true\nallow_destructive = false\nmax_concurrency = 4\n"
+		badYAML   = "version: 1\nbogus_field: true\n"
+		badTOML   = "version = 1\nbogus_field = true\n"
+	)
+	patch := &SafetyConfigDTO{
+		TrashFirst:          false,
+		ExtraProtectedPaths: []string{"~/keep"},
+		AllowDestructive:    true,
+		MaxConcurrency:      2,
+	}
+	type fileCase struct {
+		name       string
+		files      map[string]string
+		req        SaveConfigRequestDTO
+		wantErrors []string
+	}
+	cases := []fileCase{
+		{
+			name:       "malformed yaml",
+			files:      map[string]string{"config.yaml": badYAML},
+			req:        SaveConfigRequestDTO{Safety: patch},
+			wantErrors: []string{"invalid", "raw config file first"},
+		},
+		{
+			name:       "malformed toml",
+			files:      map[string]string{"config.toml": badTOML},
+			req:        SaveConfigRequestDTO{Safety: patch},
+			wantErrors: []string{"invalid", "raw config file first"},
+		},
+		{
+			name:       "format conflict",
+			files:      map[string]string{"config.yaml": validYAML, "config.toml": validTOML},
+			req:        SaveConfigRequestDTO{Safety: patch},
+			wantErrors: []string{"multiple config files", "raw config file first"},
+		},
+		{
+			name:       "requested format conflicts with existing file",
+			files:      map[string]string{"config.yaml": validYAML},
+			req:        SaveConfigRequestDTO{Safety: patch, Format: "toml"},
+			wantErrors: []string{"cannot save toml content", "raw config file first"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			dir := filepath.Join(home, ".config", "ddup")
+			for name, content := range tc.files {
+				writeFileString(t, filepath.Join(dir, name), content)
+			}
+			b := newTestBridge(t, BridgeOptions{HomeDir: home})
+			for _, validateOnly := range []bool{true, false} {
+				req := tc.req
+				req.ValidateOnly = validateOnly
+				res, err := b.ValidateAndSaveConfig(req)
+				if err != nil {
+					t.Fatalf("ValidateAndSaveConfig(validateOnly=%v): %v", validateOnly, err)
+				}
+				if res.Valid || res.Saved || len(res.Errors) == 0 {
+					t.Fatalf("validateOnly=%v result = %+v", validateOnly, res)
+				}
+				joined := strings.Join(res.Errors, "\n")
+				for _, want := range tc.wantErrors {
+					if !strings.Contains(joined, want) {
+						t.Fatalf("validateOnly=%v errors = %v, want substring %q", validateOnly, res.Errors, want)
+					}
+				}
+				assertConfigDirUnchanged(t, dir, tc.files)
+			}
+		})
+	}
+}
+
+func assertConfigDirUnchanged(t *testing.T, dir string, want map[string]string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir(%q): %v", dir, err)
+	}
+	if len(entries) != len(want) {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("config dir entries = %v, want %d files", names, len(want))
+	}
+	for name, content := range want {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatalf("ReadFile(%q): %v", name, err)
+		}
+		if string(data) != content {
+			t.Fatalf("config %q changed:\ngot  %q\nwant %q", name, data, content)
+		}
 	}
 }
 

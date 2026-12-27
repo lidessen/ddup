@@ -105,6 +105,50 @@ type Bridge struct {
 	seq       atomic.Uint64
 	closeOnce sync.Once
 	closeErr  error
+
+	execMu  sync.Mutex
+	execWG  sync.WaitGroup
+	closing bool
+}
+
+var errBridgeClosing = errors.New("ddup-app: bridge is shutting down")
+
+// beginExecution registers an in-flight execution so close can wait for its
+// audit trail before closing SQLite. New executions are rejected once
+// shutdown starts.
+func (b *Bridge) beginExecution() error {
+	b.execMu.Lock()
+	defer b.execMu.Unlock()
+	if b.closing {
+		return errBridgeClosing
+	}
+	b.execWG.Add(1)
+	return nil
+}
+
+func (b *Bridge) endExecution() {
+	b.execWG.Done()
+}
+
+// configGuardError fails closed when the active engine was built without a
+// valid user config (malformed file or format conflict), since running on
+// defaults could drop user protections and overrides.
+func (b *Bridge) configGuardError(action string) error {
+	b.mu.RLock()
+	cfgErr := b.configErr
+	conflict := b.configConflict
+	b.mu.RUnlock()
+	if cfgErr == nil && !conflict {
+		return nil
+	}
+	detail := "configuration could not be loaded"
+	if cfgErr != nil {
+		detail = cfgErr.Error()
+	}
+	if conflict {
+		return fmt.Errorf("ddup-app: %s blocked: config conflict: %s; resolve the conflicting config files and save a valid config first", action, detail)
+	}
+	return fmt.Errorf("ddup-app: %s blocked: invalid config: %s; fix the configuration and save a valid config first", action, detail)
 }
 
 // NewBridge wires the shared Go core: config discovery/load, safety guard,
@@ -231,17 +275,23 @@ func (b *Bridge) buildEngine(cfg *config.Config, guard *safety.PathGuard) (*engi
 	return engine.New(engineOpts)
 }
 
-// close releases core resources exactly once (C6): cancels in-flight work,
-// stops any Keep Awake assertion, and closes the SQLite store.
+// close releases core resources exactly once (C6): rejects new executions,
+// cancels in-flight work, waits for active executions to finish persisting
+// their audit records against the still-open store, then stops any Keep Awake
+// assertion and closes the SQLite store.
 func (b *Bridge) close() error {
 	if b == nil {
 		return nil
 	}
 	b.closeOnce.Do(func() {
 		var errs []error
+		b.execMu.Lock()
+		b.closing = true
+		b.execMu.Unlock()
 		if b.cancel != nil {
 			b.cancel()
 		}
+		b.execWG.Wait()
 		b.mu.RLock()
 		aw := b.awake
 		st := b.store
@@ -384,6 +434,9 @@ func (b *Bridge) Scan(req ScanRequestDTO) (ScanReportDTO, error) {
 // Plan builds a pure, read-only plan from a stored scan (or performs a scan
 // first when none exists) and stores it under a generated planId.
 func (b *Bridge) Plan(req PlanRequestDTO) (PlanDTO, error) {
+	if err := b.configGuardError("Plan"); err != nil {
+		return PlanDTO{}, err
+	}
 	eng := b.engineSnapshot()
 	if eng == nil {
 		return PlanDTO{}, errors.New("ddup-app: engine is not initialized")
@@ -504,6 +557,13 @@ func (b *Bridge) planForKind(eng *engine.Engine, scan *engine.ScanReport, scanID
 // kind. The engine re-evaluates risk policy and confirmation; the bridge
 // only selects entries and forwards explicit user confirms.
 func (b *Bridge) execute(req ExecuteRequestDTO, kind registry.Kind) (ExecuteReportDTO, error) {
+	if err := b.configGuardError(executeKindLabel(kind)); err != nil {
+		return emptyExecuteReport(kind), err
+	}
+	if err := b.beginExecution(); err != nil {
+		return emptyExecuteReport(kind), err
+	}
+	defer b.endExecution()
 	eng := b.engineSnapshot()
 	if eng == nil {
 		return emptyExecuteReport(kind), errors.New("ddup-app: engine is not initialized")

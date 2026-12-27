@@ -385,7 +385,15 @@ func (b *Bridge) ValidateAndSaveConfig(req SaveConfigRequestDTO) (SaveConfigResu
 		if current.err != nil {
 			msg = current.err.Error()
 		}
+		if req.Safety != nil {
+			msg += "; resolve the conflicting config files and fix the raw config file first"
+		}
 		return fail(current.path, current.format, msg), nil
+	}
+	if req.Safety != nil && current.err != nil {
+		return fail(current.path, current.format, fmt.Sprintf(
+			"cannot save structured safety settings while the existing config file is invalid: %v; fix the raw config file first",
+			current.err)), nil
 	}
 
 	reqFormat, err := parseConfigFormat(req.Format)
@@ -394,13 +402,21 @@ func (b *Bridge) ValidateAndSaveConfig(req SaveConfigRequestDTO) (SaveConfigResu
 	}
 	target, format, err := b.resolveConfigTarget(current, reqFormat)
 	if err != nil {
-		return fail(current.path, current.format, err.Error()), nil
+		msg := err.Error()
+		if req.Safety != nil && errors.Is(err, config.ErrConfigConflict) {
+			msg += "; fix the raw config file first"
+		}
+		return fail(current.path, current.format, msg), nil
 	}
 
 	// Single-file conflict check: config.Discover ran above (loadConfigSnapshot),
 	// and canonical filenames are additionally checked for sibling formats.
 	if err := checkConfigDirConflict(target); err != nil {
-		return fail(target, format, err.Error()), nil
+		msg := err.Error()
+		if req.Safety != nil {
+			msg += "; fix the raw config file first"
+		}
+		return fail(target, format, msg), nil
 	}
 
 	if req.RawContent != "" && req.Safety != nil {

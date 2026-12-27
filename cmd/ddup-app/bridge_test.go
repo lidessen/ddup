@@ -6,10 +6,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/lidessen/ddup/internal/primitives"
 	"github.com/lidessen/ddup/internal/registry"
+	"github.com/lidessen/ddup/internal/store"
 )
 
 func TestBridgeScanPlanExecuteCleanup(t *testing.T) {
@@ -617,6 +620,102 @@ func TestBridgeExecuteUpgrade(t *testing.T) {
 	}
 	if !pathExists(cleanupFile) {
 		t.Fatal("mixed ExecuteUpgrade touched cleanup entry")
+	}
+}
+
+func TestBridgeCloseWaitsForInFlightExecutionAudit(t *testing.T) {
+	home := t.TempDir()
+	storePath := filepath.Join(home, "state.db")
+	upgradeStarted := make(chan struct{})
+	releaseUpgrade := make(chan struct{})
+	var startedOnce sync.Once
+	runner := &fakeExecRunner{}
+	runner.run = func(_ context.Context, cmd primitives.Command) (primitives.ExecOutput, error) {
+		if strings.Join(cmd.Args, " ") == "outdated" {
+			return primitives.ExecOutput{Stdout: []byte(`{"packages":[{"name":"alpha","current":"1","latest":"2"}]}`)}, nil
+		}
+		startedOnce.Do(func() { close(upgradeStarted) })
+		<-releaseUpgrade
+		return primitives.ExecOutput{Stdout: []byte("upgraded alpha\n")}, nil
+	}
+	b := newTestBridge(t, BridgeOptions{
+		HomeDir:    home,
+		StorePath:  storePath,
+		Entries:    []registry.Entry{cmdUpgradeEntry("test-upgrade")},
+		ExecRunner: runner,
+	})
+	scan, err := b.Scan(ScanRequestDTO{Kind: "upgrade"})
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	plan, err := b.Plan(PlanRequestDTO{ScanID: scan.ScanID})
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+
+	type execResult struct {
+		report ExecuteReportDTO
+		err    error
+	}
+	resultCh := make(chan execResult, 1)
+	go func() {
+		report, err := b.ExecuteUpgrade(ExecuteRequestDTO{PlanID: plan.PlanID})
+		resultCh <- execResult{report: report, err: err}
+	}()
+	select {
+	case <-upgradeStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("upgrade execution did not start")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- b.close() }()
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Bridge.close returned while execution was in flight (err=%v)", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(releaseUpgrade)
+	var res execResult
+	select {
+	case res = <-resultCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("execution did not finish after release")
+	}
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Bridge.close: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Bridge.close did not return after execution finished")
+	}
+	if res.report.AuditRecords < 1 {
+		t.Fatalf("AuditRecords = %d, want >= 1 (err=%v)", res.report.AuditRecords, res.err)
+	}
+
+	// Reopen the store to prove the audit record was persisted before SQLite
+	// was closed.
+	st, err := store.Open(storePath)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	records, err := st.QueryAudit(context.Background(), store.AuditFilter{EntryID: "test-upgrade", Limit: 100})
+	if err != nil {
+		t.Fatalf("QueryAudit: %v", err)
+	}
+	if len(records) == 0 {
+		t.Fatal("no audit record persisted before the store closed")
+	}
+
+	// New executions are rejected once shutdown has started.
+	if _, err := b.ExecuteCleanup(ExecuteRequestDTO{}); err == nil || !strings.Contains(err.Error(), "shutting down") {
+		t.Fatalf("ExecuteCleanup after close error = %v", err)
+	}
+	if _, err := b.ExecuteUpgrade(ExecuteRequestDTO{}); err == nil || !strings.Contains(err.Error(), "shutting down") {
+		t.Fatalf("ExecuteUpgrade after close error = %v", err)
 	}
 }
 

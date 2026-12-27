@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -511,6 +512,89 @@ func TestDesktopTelemetryPumpRespectsVisibility(t *testing.T) {
 	// Stopping the pump is idempotent.
 	h.stopTelemetryPump()
 	h.stopTelemetryPump()
+}
+
+func TestDesktopQuitWhileTelemetryPumpRunsDoesNotDeadlock(t *testing.T) {
+	var samples atomic.Int32
+	var emits atomic.Int32
+	b := newTestBridge(t, BridgeOptions{})
+	h, w, _ := setupTestDesktop(t, b, desktopOptions{
+		enableTray:        false,
+		quitApp:           func() {},
+		telemetryInterval: 5 * time.Millisecond,
+		sampleTelemetry: func(context.Context) (TelemetryEventDTO, error) {
+			samples.Add(1)
+			return TelemetryEventDTO{Snapshot: monitor.Snapshot{Timestamp: testClock()}}, nil
+		},
+		emitTelemetry: func(*mygo.Window, TelemetryEventDTO) error {
+			emits.Add(1)
+			return nil
+		},
+		logf: func(string, ...any) {},
+	})
+
+	waitForTest(t, 2*time.Second, func() bool { return emits.Load() >= 1 }, "initial telemetry emission")
+
+	// Block the UI thread. Any Window.IsVisible() query from the background
+	// telemetry pump would now block forever, as it does when quit on the UI
+	// thread waits for the pump.
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	entered := make(chan struct{})
+	blockerDone := make(chan struct{})
+	mygo.App.WhenReady(func() {
+		close(entered)
+		<-release
+		close(blockerDone)
+	})
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("UI thread did not enter blocking callback")
+	}
+	// Let the pump tick while the UI thread is blocked.
+	time.Sleep(30 * time.Millisecond)
+
+	// Listing visible windows must not query the UI thread.
+	windowsDone := make(chan []*mygo.Window, 1)
+	go func() { windowsDone <- h.visibleWindows() }()
+	select {
+	case got := <-windowsDone:
+		if len(got) != 1 || got[0] != w {
+			t.Fatalf("visible windows = %v, want main window only", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("visibleWindows blocked on a UI-thread visibility query")
+	}
+
+	quitDone := make(chan struct{})
+	go func() {
+		h.quit()
+		close(quitDone)
+	}()
+	select {
+	case <-quitDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("quit deadlocked while the telemetry pump was running")
+	}
+	if !h.isQuitting() {
+		t.Fatal("quitting flag not set")
+	}
+	if samples.Load() < 1 {
+		t.Fatal("telemetry pump never sampled")
+	}
+	if _, err := b.GetHistory(HistoryQueryDTO{}); err == nil {
+		t.Fatal("quit did not close the store")
+	}
+
+	unblock()
+	select {
+	case <-blockerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("UI thread did not unblock")
+	}
 }
 
 func TestDesktopTelemetryPumpIgnoresSampleErrors(t *testing.T) {

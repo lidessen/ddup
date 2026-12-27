@@ -5,6 +5,7 @@ import (
 	"log"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -86,6 +87,8 @@ type desktopHost struct {
 	quitting        bool
 	mainWindow      *mygo.Window
 	popover         *mygo.Window
+	mainVisible     atomic.Bool
+	popoverVisible  atomic.Bool
 	tray            *mygo.Tray
 	trayMenu        *mygo.Menu
 	toggleAwakeItem *mygo.MenuItem
@@ -125,6 +128,32 @@ func (h *desktopHost) trayRefs() (*mygo.Tray, *mygo.Menu) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.tray, h.trayMenu
+}
+
+// setMainVisible records the main window's show/hide state from lifecycle
+// callbacks running on the UI thread. Background work reads the atomic flag
+// instead of querying the native window, which would block on the UI thread.
+func (h *desktopHost) setMainVisible(w *mygo.Window, visible bool) {
+	if w == nil {
+		return
+	}
+	h.mu.Lock()
+	if h.mainWindow == w {
+		h.mainVisible.Store(visible)
+	}
+	h.mu.Unlock()
+}
+
+// setPopoverVisible records the popover's show/hide state for the same reason.
+func (h *desktopHost) setPopoverVisible(w *mygo.Window, visible bool) {
+	if w == nil {
+		return
+	}
+	h.mu.Lock()
+	if h.popover == w {
+		h.popoverVisible.Store(visible)
+	}
+	h.mu.Unlock()
 }
 
 func (h *desktopHost) logfMessage(format string, args ...any) {
@@ -184,10 +213,20 @@ func (h *desktopHost) setupWithOptions(w *mygo.Window, opts desktopOptions) func
 
 	var offs []func()
 	offs = append(offs, w.OnClose(func(e *mygo.CloseEvent) { h.handleWindowClose(e, w) }))
+	offs = append(offs, w.OnShow(func() { h.setMainVisible(w, true) }))
+	offs = append(offs, w.OnHide(func() { h.setMainVisible(w, false) }))
+	offs = append(offs, w.OnClosed(func() { h.setMainVisible(w, false) }))
 	offs = append(offs, mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) { h.handleBeforeQuit(e, w) }))
 	offs = append(offs, mygo.App.OnWillQuit(func(*mygo.QuitEvent) { h.handleWillQuit() }))
 	offs = append(offs, mygo.App.OnWindowAllClosed(func() {}))
 	offs = append(offs, mygo.App.OnActivate(func(visible bool) { h.handleActivate(visible, w) }))
+
+	// NewWindow may already have shown the window before these listeners were
+	// installed; seed the visibility flag from the UI thread once at setup.
+	visible := !w.IsDestroyed() && w.IsVisible()
+	h.mu.Lock()
+	h.mainVisible.Store(visible)
+	h.mu.Unlock()
 
 	if opts.enableTray {
 		if err := h.setupTray(); err != nil {
@@ -326,9 +365,10 @@ func (h *desktopHost) toggleAwakeFromMenu() {
 func (h *desktopHost) togglePopover() {
 	h.mu.Lock()
 	current := h.popover
+	visible := h.popoverVisible.Load()
 	tray := h.tray
 	h.mu.Unlock()
-	if current != nil && !current.IsDestroyed() && current.IsVisible() {
+	if current != nil && !current.IsDestroyed() && visible {
 		current.Close()
 		return
 	}
@@ -336,21 +376,28 @@ func (h *desktopHost) togglePopover() {
 		return
 	}
 	popover := mygo.NewFlyout(popoverOptions(tray))
+	popover.OnShow(func() { h.setPopoverVisible(popover, true) })
+	popover.OnHide(func() { h.setPopoverVisible(popover, false) })
 	popover.OnClosed(func() {
 		h.mu.Lock()
 		if h.popover == popover {
 			h.popover = nil
+			h.popoverVisible.Store(false)
 		}
 		h.mu.Unlock()
 	})
 	h.mu.Lock()
 	h.popover = popover
+	h.popoverVisible.Store(true)
 	h.mu.Unlock()
 }
 
 func (h *desktopHost) closePopover() {
-	p := h.popoverRef()
-	if p != nil && !p.IsDestroyed() && p.IsVisible() {
+	h.mu.Lock()
+	p := h.popover
+	visible := h.popoverVisible.Load()
+	h.mu.Unlock()
+	if p != nil && !p.IsDestroyed() && visible {
 		p.Close()
 	}
 }
@@ -369,6 +416,7 @@ func (h *desktopHost) showMainWindow(w *mygo.Window) {
 		w.Restore()
 	}
 	w.Show()
+	h.setMainVisible(w, true)
 }
 
 // handleWindowClose closes to the tray: the window hides instead of closing
@@ -380,6 +428,7 @@ func (h *desktopHost) handleWindowClose(e *mygo.CloseEvent, w *mygo.Window) {
 	if !e.Quitting && !h.isQuitting() {
 		e.PreventDefault()
 		w.Hide()
+		h.setMainVisible(w, false)
 	}
 }
 
@@ -435,6 +484,8 @@ func (h *desktopHost) handleWillQuit() {
 	h.toggleAwakeItem = nil
 	popover := h.popover
 	h.popover = nil
+	h.mainVisible.Store(false)
+	h.popoverVisible.Store(false)
 	h.mu.Unlock()
 	if popover != nil && !popover.IsDestroyed() {
 		popover.Destroy()
@@ -497,7 +548,12 @@ func (h *desktopHost) stopTelemetryPump() {
 
 // pumpTelemetryOnce samples telemetry and emits it to visible windows only.
 // When every window is hidden it samples nothing, so idle CPU stays quiet.
+// It never queries native window visibility or otherwise waits on the UI
+// thread, so quitting from the UI thread cannot deadlock against a tick.
 func (h *desktopHost) pumpTelemetryOnce(ctx context.Context) {
+	if h.isQuitting() || ctx.Err() != nil {
+		return
+	}
 	windows := h.visibleWindows()
 	if len(windows) == 0 {
 		return
@@ -510,10 +566,13 @@ func (h *desktopHost) pumpTelemetryOnce(ctx context.Context) {
 		return
 	}
 	payload, err := sample(ctx)
-	if err != nil {
+	if err != nil || h.isQuitting() || ctx.Err() != nil {
 		return
 	}
 	for _, w := range windows {
+		if h.isQuitting() || ctx.Err() != nil {
+			return
+		}
 		if w.IsDestroyed() {
 			continue
 		}
@@ -525,12 +584,14 @@ func (h *desktopHost) visibleWindows() []*mygo.Window {
 	h.mu.Lock()
 	mainW := h.mainWindow
 	popover := h.popover
+	mainVisible := h.mainVisible.Load()
+	popoverVisible := h.popoverVisible.Load()
 	h.mu.Unlock()
 	windows := make([]*mygo.Window, 0, 2)
-	if mainW != nil && !mainW.IsDestroyed() && mainW.IsVisible() {
+	if mainVisible && mainW != nil && !mainW.IsDestroyed() {
 		windows = append(windows, mainW)
 	}
-	if popover != nil && !popover.IsDestroyed() && popover.IsVisible() {
+	if popoverVisible && popover != nil && !popover.IsDestroyed() {
 		windows = append(windows, popover)
 	}
 	return windows
