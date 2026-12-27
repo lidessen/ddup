@@ -134,12 +134,15 @@ entries:
 }
 
 func TestParseYAMLStrictUnknownFields(t *testing.T) {
-	cases := map[string]string{
-		"top-level": `version: 1
+	cases := map[string]struct {
+		doc            string
+		wantUnknownFld bool
+	}{
+		"top-level": {doc: `version: 1
 entries: []
 bogus: true
-`,
-		"entry field": `version: 1
+`, wantUnknownFld: true},
+		"entry field": {doc: `version: 1
 entries:
   - id: a
     name: A
@@ -151,8 +154,8 @@ entries:
       type: cmd
       cmd:
         command: echo
-`,
-		"detect field": `version: 1
+`, wantUnknownFld: true},
+		"detect field": {doc: `version: 1
 entries:
   - id: a
     name: A
@@ -165,8 +168,8 @@ entries:
       type: cmd
       cmd:
         command: echo
-`,
-		"primitive field": `version: 1
+`, wantUnknownFld: true},
+		"primitive field": {doc: `version: 1
 entries:
   - id: a
     name: A
@@ -178,18 +181,22 @@ entries:
       cmd:
         command: echo
         shell: true
-`,
-		"multiple documents": `version: 1
+`, wantUnknownFld: true},
+		"multiple documents": {doc: `version: 1
 entries: []
 ---
 version: 1
 entries: []
-`,
+`, wantUnknownFld: false},
 	}
-	for name, doc := range cases {
+	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			if _, err := ParseYAML([]byte(doc)); !errors.Is(err, ErrInvalidRegistry) {
+			_, err := ParseYAML([]byte(tc.doc))
+			if !errors.Is(err, ErrInvalidRegistry) {
 				t.Errorf("ParseYAML = %v, want ErrInvalidRegistry", err)
+			}
+			if errors.Is(err, ErrUnknownField) != tc.wantUnknownFld {
+				t.Errorf("errors.Is(err, ErrUnknownField) = %v, want %v (err=%v)", errors.Is(err, ErrUnknownField), tc.wantUnknownFld, err)
 			}
 		})
 	}

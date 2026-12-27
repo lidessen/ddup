@@ -28,18 +28,34 @@ tasks:
     command: echo five
     disabled: true
     enabled: true
+  - name: Explicit Disabled False Beats Enabled False
+    command: echo seven
+    disabled: false
+    enabled: false
+  - name: Explicit Disabled False Alone
+    command: echo eight
+    disabled: false
   - name: Legacy Unknown Field
     command: echo six
     some_future_field: ignored
 `
+
+func boolPtrT(b bool) *bool { return &b }
+
+func sameBoolPtr(a, b *bool) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
 
 func TestParseLegacyConfig(t *testing.T) {
 	cfg, err := ParseLegacyConfig([]byte(legacyYAML))
 	if err != nil {
 		t.Fatalf("ParseLegacyConfig: %v", err)
 	}
-	if len(cfg.Tasks) != 6 {
-		t.Fatalf("len(Tasks) = %d, want 6", len(cfg.Tasks))
+	if len(cfg.Tasks) != 8 {
+		t.Fatalf("len(Tasks) = %d, want 8", len(cfg.Tasks))
 	}
 
 	byName := make(map[string]LegacyTask, len(cfg.Tasks))
@@ -48,17 +64,21 @@ func TestParseLegacyConfig(t *testing.T) {
 	}
 
 	cases := []struct {
-		name         string
-		wantDisabled bool
-		check        string
-		desc         string
+		name             string
+		wantDisabled     bool
+		wantDisabledFlag *bool
+		wantEnabledFlag  *bool
+		check            string
+		desc             string
 	}{
-		{"Disabled By Flag", true, "", "Explicitly disabled"},
-		{"Disabled By README Drift", true, "echo", "Uses enabled false"},
-		{"Enabled Explicitly", false, "", ""},
-		{"Default Enabled", false, "tool", "No enabled or disabled field"},
-		{"Disabled Wins Over Enabled", true, "", ""},
-		{"Legacy Unknown Field", false, "", ""},
+		{"Disabled By Flag", true, boolPtrT(true), nil, "", "Explicitly disabled"},
+		{"Disabled By README Drift", true, nil, boolPtrT(false), "echo", "Uses enabled false"},
+		{"Enabled Explicitly", false, nil, boolPtrT(true), "", ""},
+		{"Default Enabled", false, nil, nil, "tool", "No enabled or disabled field"},
+		{"Disabled Wins Over Enabled", true, boolPtrT(true), boolPtrT(true), "", ""},
+		{"Explicit Disabled False Beats Enabled False", false, boolPtrT(false), boolPtrT(false), "", ""},
+		{"Explicit Disabled False Alone", false, boolPtrT(false), nil, "", ""},
+		{"Legacy Unknown Field", false, nil, nil, "", ""},
 	}
 	for _, tc := range cases {
 		task, ok := byName[tc.name]
@@ -68,8 +88,11 @@ func TestParseLegacyConfig(t *testing.T) {
 		if task.IsDisabled() != tc.wantDisabled {
 			t.Errorf("%q IsDisabled() = %v, want %v", tc.name, task.IsDisabled(), tc.wantDisabled)
 		}
-		if task.Disabled != tc.wantDisabled {
-			t.Errorf("%q Disabled = %v, want %v (normalized)", tc.name, task.Disabled, tc.wantDisabled)
+		if !sameBoolPtr(task.Disabled, tc.wantDisabledFlag) {
+			t.Errorf("%q Disabled = %s, want %s", tc.name, formatBoolPtr(task.Disabled), formatBoolPtr(tc.wantDisabledFlag))
+		}
+		if !sameBoolPtr(task.Enabled, tc.wantEnabledFlag) {
+			t.Errorf("%q Enabled = %s, want %s", tc.name, formatBoolPtr(task.Enabled), formatBoolPtr(tc.wantEnabledFlag))
 		}
 		if task.CheckCommand != tc.check {
 			t.Errorf("%q CheckCommand = %q, want %q", tc.name, task.CheckCommand, tc.check)
@@ -78,12 +101,16 @@ func TestParseLegacyConfig(t *testing.T) {
 			t.Errorf("%q Description = %q, want %q", tc.name, task.Description, tc.desc)
 		}
 	}
-	if byName["Default Enabled"].Enabled != nil {
-		t.Errorf("Default Enabled Enabled = %v, want nil", *byName["Default Enabled"].Enabled)
+}
+
+func formatBoolPtr(p *bool) string {
+	if p == nil {
+		return "nil"
 	}
-	if byName["Disabled By README Drift"].Enabled == nil || *byName["Disabled By README Drift"].Enabled {
-		t.Errorf("Enabled pointer not preserved for README drift task")
+	if *p {
+		return "ptr(true)"
 	}
+	return "ptr(false)"
 }
 
 func TestParseLegacyConfigEmpty(t *testing.T) {
@@ -128,8 +155,8 @@ func TestLoadLegacyConfigFileReadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadLegacyConfigFile: %v", err)
 	}
-	if len(cfg.Tasks) != 6 {
-		t.Errorf("len(Tasks) = %d, want 6", len(cfg.Tasks))
+	if len(cfg.Tasks) != 8 {
+		t.Errorf("len(Tasks) = %d, want 8", len(cfg.Tasks))
 	}
 	after, err := os.ReadFile(path)
 	if err != nil {

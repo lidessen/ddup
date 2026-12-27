@@ -20,21 +20,26 @@ type LegacyTask struct {
 	Name         string `yaml:"name"`
 	Command      string `yaml:"command"`
 	CheckCommand string `yaml:"check_command"`
-	// Disabled is the canonical v1 flag.
-	Disabled bool `yaml:"disabled"`
+	// Disabled is the canonical v1 flag. It is a pointer to distinguish an
+	// explicit `disabled: false` from an omitted key.
+	Disabled *bool `yaml:"disabled"`
 	// Enabled appears in v1 README examples and is honored as drift:
-	// enabled: false disables the task when disabled is omitted.
+	// enabled: false disables the task only when disabled is omitted.
 	Enabled     *bool  `yaml:"enabled"`
 	Description string `yaml:"description"`
 }
 
-// IsDisabled reports whether the task is effectively disabled. disabled: true
-// wins over enabled: true; enabled: false disables when disabled is omitted.
+// IsDisabled reports whether the task is effectively disabled. An explicit
+// disabled value always wins; enabled: false is a fallback used only when
+// disabled is omitted.
 func (t LegacyTask) IsDisabled() bool {
-	if t.Disabled {
-		return true
+	if t.Disabled != nil {
+		return *t.Disabled
 	}
-	return t.Enabled != nil && !*t.Enabled
+	if t.Enabled != nil {
+		return !*t.Enabled
+	}
+	return false
 }
 
 // ParseLegacyConfig parses v1 ~/.ddup.yml data read-only. Unknown fields are
@@ -51,11 +56,6 @@ func ParseLegacyConfig(data []byte) (*LegacyConfig, error) {
 	}
 	for i := range cfg.Tasks {
 		t := &cfg.Tasks[i]
-		// Normalize README drift (enabled: false with disabled omitted) into
-		// the canonical Disabled flag while preserving disabled-wins semantics.
-		if !t.Disabled && t.Enabled != nil && !*t.Enabled {
-			t.Disabled = true
-		}
 		if strings.TrimSpace(t.Name) == "" {
 			return nil, fmt.Errorf("config: legacy task %d: name is required", i)
 		}

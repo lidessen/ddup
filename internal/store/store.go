@@ -431,7 +431,13 @@ func (s *Store) GetScanCache(ctx context.Context, key string) (*ScanCacheEntry, 
 		return nil, fmt.Errorf("store: parse scan cache expires_at: %w", err)
 	}
 	if !s.now().UTC().Before(entry.ExpiresAt) {
-		if _, delErr := s.db.ExecContext(ctx, `DELETE FROM scan_cache WHERE cache_key = ?`, key); delErr != nil {
+		// Delete only the exact row version we observed. A concurrent
+		// PutScanCache refresh replaces created_at/expires_at, so matching
+		// them prevents this cleanup from deleting a fresh entry.
+		if _, delErr := s.db.ExecContext(ctx,
+			`DELETE FROM scan_cache WHERE cache_key = ? AND created_at = ? AND expires_at = ?`,
+			key, created, expires,
+		); delErr != nil {
 			return nil, fmt.Errorf("store: delete expired scan cache: %w", delErr)
 		}
 		return nil, ErrCacheExpired

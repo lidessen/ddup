@@ -207,6 +207,136 @@ func TestPathGuardSymlinkEscape(t *testing.T) {
 	}
 }
 
+func TestPathGuardDanglingSymlinkEscape(t *testing.T) {
+	g, home := newTestGuard(t)
+	caches := filepath.Join(home, "Library", "Caches")
+	mustMkdirAll(t, caches)
+
+	// Absolute dangling symlink into a protected subtree whose target (and
+	// intermediate segments) do not exist on disk.
+	dangling := filepath.Join(caches, "dangling")
+	mustSymlink(t, filepath.Join(home, "Documents", "nonexistent", "sub"), dangling)
+	for _, p := range []string{
+		dangling,
+		filepath.Join(dangling, "child"),
+		filepath.Join(dangling, "child", "deeper", "file"),
+	} {
+		a, err := g.Assess(p)
+		if err != nil {
+			t.Fatalf("Assess(%q) error: %v", p, err)
+		}
+		if a.Allowed {
+			t.Errorf("Assess(%q) allowed, want blocked dangling escape (resolved=%q)", p, a.Resolved)
+		}
+		if a.Reason != "subtree" {
+			t.Errorf("Assess(%q).Reason = %q, want subtree", p, a.Reason)
+		}
+		if err := g.Check(p); !errors.Is(err, ErrProtectedPath) {
+			t.Errorf("Check(%q) = %v, want ErrProtectedPath", p, err)
+		}
+	}
+
+	// Relative dangling symlink into a protected subtree.
+	relDangling := filepath.Join(caches, "rel-dangling")
+	mustSymlink(t, "../../Documents/missing-tree", relDangling)
+	for _, p := range []string{relDangling, filepath.Join(relDangling, "leaf")} {
+		if err := g.Check(p); !errors.Is(err, ErrProtectedPath) {
+			t.Errorf("Check(%q) = %v, want ErrProtectedPath", p, err)
+		}
+	}
+
+	// Dangling symlink to a safe location remains allowed.
+	safeDangling := filepath.Join(caches, "safe-dangling")
+	mustSymlink(t, filepath.Join(home, "future-cache-dir", "x"), safeDangling)
+	for _, p := range []string{safeDangling, filepath.Join(safeDangling, "leaf")} {
+		if err := g.Check(p); err != nil {
+			t.Errorf("Check(%q) = %v, want allowed", p, err)
+		}
+	}
+}
+
+func TestPathGuardSymlinkLoop(t *testing.T) {
+	g, home := newTestGuard(t)
+	caches := filepath.Join(home, "Library", "Caches")
+	mustMkdirAll(t, caches)
+
+	a := filepath.Join(caches, "loop-a")
+	b := filepath.Join(caches, "loop-b")
+	mustSymlink(t, b, a)
+	mustSymlink(t, a, b)
+
+	for _, p := range []string{a, filepath.Join(a, "child")} {
+		assessment, err := g.Assess(p)
+		if !errors.Is(err, ErrSymlinkLoop) {
+			t.Errorf("Assess(%q) = %v, want ErrSymlinkLoop", p, err)
+		}
+		if !errors.Is(err, ErrPathUnresolvable) {
+			t.Errorf("Assess(%q) = %v, want ErrPathUnresolvable", p, err)
+		}
+		if assessment.Allowed {
+			t.Errorf("Assess(%q).Allowed = true, want false", p)
+		}
+		if err := g.Check(p); !errors.Is(err, ErrSymlinkLoop) {
+			t.Errorf("Check(%q) = %v, want ErrSymlinkLoop", p, err)
+		}
+	}
+
+	self := filepath.Join(caches, "self-loop")
+	mustSymlink(t, self, self)
+	if _, err := g.Assess(self); !errors.Is(err, ErrSymlinkLoop) {
+		t.Errorf("Assess(self-loop) = %v, want ErrSymlinkLoop", err)
+	}
+}
+
+func TestPathGuardSymlinkedProtectedDirectory(t *testing.T) {
+	base := t.TempDir()
+	home := filepath.Join(base, "home")
+	outside := filepath.Join(base, "external-volume", "docs")
+	mustMkdirAll(t, home)
+	mustMkdirAll(t, outside)
+	// ~/Documents is itself a symlink to a directory outside $HOME.
+	mustSymlink(t, outside, filepath.Join(home, "Documents"))
+
+	g, err := NewPathGuard(Options{HomeDir: home})
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+	for _, p := range []string{
+		filepath.Join(home, "Documents"),
+		filepath.Join(home, "Documents", "secret.txt"),
+		outside,
+		filepath.Join(outside, "secret.txt"),
+		filepath.Join(outside, "nested", "secret.txt"),
+	} {
+		if err := g.Check(p); !errors.Is(err, ErrProtectedPath) {
+			t.Errorf("Check(%q) = %v, want protected", p, err)
+		}
+	}
+	if err := g.Check(filepath.Join(base, "other-unprotected", "file")); err != nil {
+		t.Errorf("Check(unprotected) = %v, want allowed", err)
+	}
+
+	// Exact-protected directory symlink: the resolved root itself is blocked,
+	// while safe children of the cache root remain permitted.
+	base2 := t.TempDir()
+	home2 := filepath.Join(base2, "home")
+	extCaches := filepath.Join(base2, "external-caches")
+	mustMkdirAll(t, filepath.Join(home2, "Library"))
+	mustMkdirAll(t, extCaches)
+	mustSymlink(t, extCaches, filepath.Join(home2, "Library", "Caches"))
+
+	g2, err := NewPathGuard(Options{HomeDir: home2})
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+	if err := g2.Check(extCaches); !errors.Is(err, ErrProtectedPath) {
+		t.Errorf("Check(resolved caches root) = %v, want protected", err)
+	}
+	if err := g2.Check(filepath.Join(extCaches, "com.example.app", "file")); err != nil {
+		t.Errorf("Check(safe child of resolved caches) = %v, want allowed", err)
+	}
+}
+
 func TestPathGuardSymlinkedHome(t *testing.T) {
 	base := t.TempDir()
 	realHome := filepath.Join(base, "real-home")

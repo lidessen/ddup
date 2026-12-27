@@ -19,7 +19,11 @@ var (
 	ErrProtectedPath    = errors.New("safety: protected path")
 	ErrInvalidExtra     = errors.New("safety: invalid extra protected path")
 	ErrPathUnresolvable = errors.New("safety: unable to resolve path")
+	ErrSymlinkLoop      = errors.New("safety: too many levels of symbolic links")
 )
+
+// maxSymlinkHops bounds symlink chasing, matching common OS limits.
+const maxSymlinkHops = 40
 
 // Assessment describes the outcome of evaluating a path against a PathGuard.
 type Assessment struct {
@@ -114,7 +118,7 @@ func NewPathGuard(opts Options) (*PathGuard, error) {
 			filepath.Join(v, "Library", "Application Support"),
 		)
 	}
-	g.exact = dedupeClean(exactRoots)
+	g.exact = dedupeClean(expandSymlinkVariants(exactRoots))
 
 	// Subtree-protected zones: the root and all descendants are blocked.
 	subtreeRoots := []string{
@@ -140,6 +144,7 @@ func NewPathGuard(opts Options) (*PathGuard, error) {
 			filepath.Join(v, "Music"),
 		)
 	}
+	subtreeRoots = expandSymlinkVariants(subtreeRoots)
 
 	for _, raw := range opts.ExtraProtectedPaths {
 		if strings.TrimSpace(raw) == "" {
@@ -199,7 +204,7 @@ func (g *PathGuard) Assess(path string) (Assessment, error) {
 	}
 	resolved, err := resolvePath(expanded)
 	if err != nil {
-		return Assessment{Requested: path, Expanded: expanded}, fmt.Errorf("%w: %q: %v", ErrPathUnresolvable, path, err)
+		return Assessment{Requested: path, Expanded: expanded}, fmt.Errorf("%w: %q: %w", ErrPathUnresolvable, path, err)
 	}
 	a := Assessment{
 		Requested: path,
@@ -262,51 +267,81 @@ func expandPath(path, home string) (string, error) {
 	return filepath.Clean(p), nil
 }
 
-// resolvePath resolves symlinks for path. When path does not exist yet, the
-// nearest existing ancestor is resolved and the remaining components are
-// re-appended. This blocks symlink escapes for not-yet-created leaves and
-// catches symlinked parent directories.
+// resolvePath resolves symlinks component by component. Unlike
+// filepath.EvalSymlinks, it follows symlinks even when the final target does
+// not exist yet: a dangling symlink pointing into a protected zone resolves to
+// that protected target instead of being treated as an opaque filename.
+// Non-existent components below the first missing one are appended lexically.
 func resolvePath(path string) (string, error) {
-	resolved, err := filepath.EvalSymlinks(path)
-	if err == nil {
-		return filepath.Clean(resolved), nil
-	}
-	if !isNotExist(err) {
-		return "", err
-	}
-
-	cur := path
-	var suffix []string
-	for {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			// Reached the filesystem root without finding an existing ancestor.
-			return filepath.Clean(path), nil
-		}
-		suffix = append([]string{filepath.Base(cur)}, suffix...)
-		cur = parent
-		resolved, err = filepath.EvalSymlinks(cur)
-		if err == nil {
-			parts := append([]string{resolved}, suffix...)
-			return filepath.Clean(filepath.Join(parts...)), nil
-		}
-		if !isNotExist(err) {
-			return "", err
-		}
-	}
+	return resolvePathHops(filepath.Clean(path), 0)
 }
 
-func isNotExist(err error) bool {
-	return os.IsNotExist(err)
+func resolvePathHops(path string, hops int) (string, error) {
+	if hops > maxSymlinkHops {
+		return "", fmt.Errorf("%w: exceeded %d hops resolving %q", ErrSymlinkLoop, maxSymlinkHops, path)
+	}
+	path = filepath.Clean(path)
+	volume := filepath.VolumeName(path)
+	sep := string(filepath.Separator)
+	resolved := volume + sep
+	rest := strings.TrimPrefix(path[len(volume):], sep)
+	if rest == "" {
+		return resolved, nil
+	}
+
+	parts := strings.Split(rest, sep)
+	for i, part := range parts {
+		switch part {
+		case "", ".":
+			continue
+		case "..":
+			resolved = filepath.Dir(resolved)
+			continue
+		}
+		candidate := filepath.Join(resolved, part)
+		info, err := os.Lstat(candidate)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				// Nothing below a missing component can exist, so the rest of
+				// the path is necessarily lexical.
+				tail := append([]string{candidate}, parts[i+1:]...)
+				return filepath.Clean(filepath.Join(tail...)), nil
+			}
+			return "", fmt.Errorf("safety: lstat %q: %w", candidate, err)
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			resolved = candidate
+			continue
+		}
+		target, err := os.Readlink(candidate)
+		if err != nil {
+			return "", fmt.Errorf("safety: readlink %q: %w", candidate, err)
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(resolved, target)
+		}
+		next := append([]string{target}, parts[i+1:]...)
+		return resolvePathHops(filepath.Join(next...), hops+1)
+	}
+	return filepath.Clean(resolved), nil
 }
 
 // pathVariants returns both the lexical path and, when resolvable, its
-// symlink-resolved form so protection lists cover symlinked homes (e.g.
-// /var -> /private/var on macOS).
+// symlink-resolved form so protection lists cover symlinked locations (e.g.
+// /var -> /private/var on macOS, or ~/Documents symlinked to another volume).
 func pathVariants(p string) []string {
 	out := []string{p}
 	if resolved, err := resolvePath(p); err == nil && resolved != p {
 		out = append(out, resolved)
+	}
+	return out
+}
+
+// expandSymlinkVariants returns each path together with its resolved variants.
+func expandSymlinkVariants(paths []string) []string {
+	out := make([]string, 0, len(paths)*2)
+	for _, p := range paths {
+		out = append(out, pathVariants(p)...)
 	}
 	return out
 }

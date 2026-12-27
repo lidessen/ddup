@@ -394,6 +394,61 @@ func TestScanCacheValidation(t *testing.T) {
 	}
 }
 
+func TestGetScanCacheExpiredReadDoesNotDeleteRefreshedEntry(t *testing.T) {
+	base := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	cur := base
+	var hook func()
+	var s *Store
+	now := func() time.Time {
+		tNow := cur
+		if hook != nil {
+			h := hook
+			hook = nil
+			h()
+		}
+		return tNow
+	}
+
+	var err error
+	s, err = Open(filepath.Join(t.TempDir(), "state.db"), WithNow(now))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	if err := s.PutScanCache(ctx, "k", []byte(`{"v":1}`), time.Hour); err != nil {
+		t.Fatalf("PutScanCache: %v", err)
+	}
+	cur = base.Add(2 * time.Hour) // original entry is now expired
+
+	// GetScanCache calls now() after reading the row and before cleaning it
+	// up. Use that instant to simulate a concurrent refresh landing between
+	// the read and the DELETE.
+	hook = func() {
+		if err := s.PutScanCache(ctx, "k", []byte(`{"v":2}`), 2*time.Hour); err != nil {
+			t.Errorf("concurrent PutScanCache: %v", err)
+		}
+	}
+	if _, err := s.GetScanCache(ctx, "k"); !errors.Is(err, ErrCacheExpired) {
+		t.Fatalf("GetScanCache(stale read) = %v, want ErrCacheExpired", err)
+	}
+	if hook != nil {
+		t.Fatal("test hook did not run; GetScanCache no longer calls now() between read and cleanup")
+	}
+
+	entry, err := s.GetScanCache(ctx, "k")
+	if err != nil {
+		t.Fatalf("fresh entry was deleted by stale expiry cleanup: %v", err)
+	}
+	if string(entry.Payload) != `{"v":2}` {
+		t.Errorf("payload = %q, want fresh payload", entry.Payload)
+	}
+	if !entry.ExpiresAt.Equal(cur.Add(2 * time.Hour)) {
+		t.Errorf("ExpiresAt = %v, want %v", entry.ExpiresAt, cur.Add(2*time.Hour))
+	}
+}
+
 func TestConcurrentStoreWrites(t *testing.T) {
 	s, _ := openTestStore(t, nil)
 	ctx := context.Background()
