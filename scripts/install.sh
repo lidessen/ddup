@@ -358,19 +358,66 @@ build_cli() {
   )
 }
 
+# web_has_external_file_deps reports whether web/package.json contains a local
+# relative file: dependency that points outside web/ (which would break in an
+# isolated copy of web/).
+web_has_external_file_deps() {
+  local pkg="$WEB_DIR/package.json"
+  local refs ref rel
+  refs="$(grep -o '"file:[^"]*"' "$pkg" 2>/dev/null || true)"
+  if [[ -z "$refs" ]]; then
+    return 1
+  fi
+  while IFS= read -r ref; do
+    [[ -n "$ref" ]] || continue
+    rel="${ref#\"file:}"
+    rel="${rel%\"}"
+    while [[ "$rel" == ./* ]]; do
+      rel="${rel#./}"
+    done
+    case "$rel" in
+      "" | ".")
+        ;;
+      /* | ../* | ..)
+        return 0
+        ;;
+      *)
+        case "/$rel/" in
+          */../*)
+            return 0
+            ;;
+        esac
+        ;;
+    esac
+  done <<< "$refs"
+  return 1
+}
+
 build_frontend() {
   local dist_dir="$1"
+  [[ -f "$WEB_DIR/package.json" ]] || die "missing $WEB_DIR/package.json"
+  rm -rf "$dist_dir"
+  local web_build_dir="$WEB_DIR"
+  local external_file_deps=0
+  if web_has_external_file_deps; then
+    external_file_deps=1
+  fi
   if [[ ! -d "$WEB_DIR/node_modules" ]]; then
-    info "Installing web dependencies with bun"
-    if [[ -f "$WEB_DIR/bun.lock" || -f "$WEB_DIR/bun.lockb" ]]; then
-      (cd "$WEB_DIR" && bun install --frozen-lockfile --no-save)
-    else
-      (cd "$WEB_DIR" && bun install --no-save)
+    if [[ "$external_file_deps" == "1" ]]; then
+      die "cannot build web frontend in an isolated workspace: $WEB_DIR/package.json has a local file: dependency outside web/; install web/node_modules first (cd web && bun install) or replace the external file: dependency"
     fi
+    ensure_tmp_root
+    web_build_dir="$TMP_ROOT/web"
+    rm -rf "$web_build_dir"
+    mkdir -p "$web_build_dir" || die "cannot create temporary web workspace $web_build_dir"
+    info "Staging web sources into temporary workspace for dependency install"
+    cp -R "$WEB_DIR/." "$web_build_dir/" || die "failed to copy web sources into $web_build_dir"
+    rm -rf "$web_build_dir/node_modules" "$web_build_dir/dist"
+    info "Installing web dependencies with bun (frozen lockfile)"
+    (cd "$web_build_dir" && bun install --frozen-lockfile)
   fi
   info "Building web frontend into staged dist"
-  rm -rf "$dist_dir"
-  (cd "$WEB_DIR" && bun x vite build --outDir "$dist_dir" --emptyOutDir)
+  (cd "$web_build_dir" && bun x vite build --outDir "$dist_dir" --emptyOutDir)
   [[ -s "$dist_dir/index.html" ]] || die "frontend build did not produce $dist_dir/index.html"
 }
 
@@ -520,18 +567,13 @@ publish_file() {
   APP_STAGING_COPY=""
 }
 
+# Caller must hold the app install lock for the target directory.
 publish_app() {
   local src="$1"
   local dst="$2"
   local dir
   dir="$(dirname "$dst")"
   mkdir -p "$dir" || die "cannot create staging directory $dir"
-  local lock_dir="$dir/.$APP_BUNDLE_NAME.install.lock"
-  if ! mkdir "$lock_dir"; then
-    die "another $APP_BUNDLE_NAME publish or install appears to be in progress (lock: $lock_dir); wait for it to finish or remove the stale lock directory"
-  fi
-  APP_LOCK_DIR="$lock_dir"
-  APP_LOCK_SUDO=0
   local tmp="$dir/.$APP_BUNDLE_NAME.publish.$$"
   local tmp_name
   tmp_name="$(basename "$tmp")"
@@ -582,7 +624,6 @@ publish_app() {
   fi
   APP_DEST_PATH=""
   APP_SUDO=0
-  release_app_lock 0 "$lock_dir"
 }
 
 # build_workspace builds all requested artifacts inside the private temporary
@@ -618,6 +659,8 @@ publish_artifacts() {
   if [[ -d "$staging/ddup" && ! -L "$staging/ddup" ]]; then
     die "refusing to overwrite directory $staging/ddup with the ddup binary; remove it or choose another --staging-dir"
   fi
+  mkdir -p "$staging" || die "cannot create staging directory $staging"
+  acquire_app_lock 0 "$staging"
   info "Publishing build artifacts to $staging"
   publish_file "$built_cli" "$staging/ddup"
   if [[ "$need_app" == "1" ]]; then
@@ -625,6 +668,7 @@ publish_artifacts() {
     [[ -d "$built_app" ]] || die "build workspace does not contain $APP_BUNDLE_NAME"
     publish_app "$built_app" "$staging/$APP_BUNDLE_NAME"
   fi
+  release_app_lock 0 "$APP_LOCK_DIR"
 }
 
 stop_running_app() {
@@ -698,6 +742,17 @@ install_cli() {
   fi
 }
 
+acquire_app_lock() {
+  local use_sudo="$1"
+  local dir="$2"
+  local lock_dir="$dir/.$APP_BUNDLE_NAME.install.lock"
+  if ! run_maybe_sudo "$use_sudo" mkdir "$lock_dir"; then
+    die "another $APP_BUNDLE_NAME publish or install appears to be in progress (lock: $lock_dir); wait for it to finish or remove the stale lock directory"
+  fi
+  APP_LOCK_DIR="$lock_dir"
+  APP_LOCK_SUDO="$use_sudo"
+}
+
 release_app_lock() {
   local use_sudo="$1"
   local lock_dir="$2"
@@ -733,6 +788,7 @@ restore_app_backup() {
   return 1
 }
 
+# Caller must hold the app install lock for APP_DIR.
 install_app() {
   local src_app="$1"
   local dest="$APP_DIR/$APP_BUNDLE_NAME"
@@ -740,13 +796,6 @@ install_app() {
   prepare_writable_dir "$APP_DIR"
   local use_sudo="$DIR_SUDO"
   require_sudo_if_needed "$use_sudo"
-
-  local lock_dir="$APP_DIR/.$APP_BUNDLE_NAME.install.lock"
-  if ! run_maybe_sudo "$use_sudo" mkdir "$lock_dir"; then
-    die "another $APP_BUNDLE_NAME install appears to be in progress (lock: $lock_dir); wait for it to finish or remove the stale lock directory"
-  fi
-  APP_LOCK_DIR="$lock_dir"
-  APP_LOCK_SUDO="$use_sudo"
 
   local staging_copy="$APP_DIR/.$APP_BUNDLE_NAME.staging.$$"
   local staging_name
@@ -822,7 +871,6 @@ install_app() {
   fi
   APP_DEST_PATH=""
   APP_SUDO=0
-  release_app_lock "$use_sudo" "$lock_dir"
 }
 
 remove_path() {
@@ -1090,12 +1138,19 @@ main() {
   build_workspace "$WANT_APP"
 
   if [[ "$WANT_APP" == "1" ]]; then
+    # Hold the APP_DIR lock before stopping the running app and before
+    # replacing the CLI so concurrent installs cannot interleave those steps.
+    prepare_writable_dir "$APP_DIR"
+    local app_install_sudo="$DIR_SUDO"
+    require_sudo_if_needed "$app_install_sudo"
+    acquire_app_lock "$app_install_sudo" "$APP_DIR"
     stop_running_app
   fi
 
   install_cli "$BUILD_WORKSPACE/ddup"
   if [[ "$WANT_APP" == "1" ]]; then
     install_app "$BUILD_WORKSPACE/$APP_BUNDLE_NAME"
+    release_app_lock "$APP_LOCK_SUDO" "$APP_LOCK_DIR"
   fi
 
   warn_if_not_on_path "$CLI_DIR"
