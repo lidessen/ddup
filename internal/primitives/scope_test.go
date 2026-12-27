@@ -83,9 +83,13 @@ func TestScopeContainmentUsesSameInodeForCaseDifferences(t *testing.T) {
 	if _, err := os.Stat(missingRoot); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("fixture %q unexpectedly exists: %v", missingRoot, err)
 	}
+	missingAssessment, err := guard.Assess(missingRoot)
+	if err != nil {
+		t.Fatalf("Assess missing root: %v", err)
+	}
 	synthetic := pathScope{
 		guard:       guard,
-		roots:       []scopeRoot{{resolved: missingRoot, lexical: missingRoot}},
+		roots:       []scopeRoot{{resolved: missingAssessment.Resolved, lexical: missingRoot}},
 		descendants: true,
 	}
 	if !synthetic.contains(filepath.Join(home, "missing", "Workspaces", "wt")) {
