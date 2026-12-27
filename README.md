@@ -40,7 +40,9 @@ Command Line Tools (`sips`, `iconutil`, `codesign`, `xattr`, `plutil`,
   (`--app-dir DIR`).
 - **`--build-only`** produces `<staging>/ddup` and `<staging>/DDUP.app` and
   installs nothing; running apps are not stopped or restarted. Without
-  `--staging-dir` it keeps artifacts in `<repo>/dist`.
+  `--staging-dir` it keeps artifacts in `<repo>/dist`. Builds stage
+  `cmd/ddup-app` sources and the Vite frontend in a temporary directory under
+  `cmd/`, so the tracked `cmd/ddup-app/dist` is never modified.
 - **Normal install** asks a running `DDUP.app` to quit, stages the new bundle
   next to the target, backs up the previous bundle, and restores it if the
   swap fails. It uses `sudo` only when the target directory is not writable and
@@ -69,9 +71,12 @@ ddup awake [on | off | status] [--for 1h] [--display]
 ddup tui
 ```
 
-Every subcommand accepts the persistent `--json` (single JSON document, or
-NDJSON for `monitor --watch`) and `--config FILE` flags. Running `ddup` without
-a subcommand launches the TUI in a terminal and prints a summary otherwise.
+Non-interactive subcommands accept the persistent `--json` flag (single JSON
+document, or NDJSON for `monitor --watch`); the interactive `ddup tui` command
+rejects `--json` with an explicit error. All subcommands accept the persistent
+`--config FILE` flag. Running `ddup` without a subcommand launches the TUI in a
+terminal and prints a summary otherwise (`ddup --json` prints the root summary
+as JSON).
 
 - `scan` is strictly read-only and surfaces degraded permissions/capabilities
   as explicit diagnostics.

@@ -16,7 +16,7 @@ M6/#2277 and M5/#2267).
 | `cmd/ddup-app/assets` | Embedded app icon (`icon.png`) and monochrome menu bar template (`trayTemplate.png`). |
 | `cmd/ddup-app/dist` | Prebuilt Vite frontend bundle embedded with `//go:embed`; generated from `web/` and checked in so `go build` works without Bun. |
 | `web/` | meowjsx/meowtail frontend (Vite + TypeScript) in the Crabbro Pearl style: Overview, Cleanup, Upgrades, Registry, History, Settings, and Popover views, stores, typed bridge client, and preview fallback for browser/tests. |
-| `scripts/install.sh` | One-command build/install (`--build-only`, `--staging-dir`, `--cli-only`/`--no-app`, `--cli-dir`, `--prefix`, `--app-dir`, `--dry-run`, `--uninstall`): builds web frontend + CLI + `DDUP.app` (Info.plist from `mygo.json`, `.icns` via `sips`/`iconutil`, ad-hoc `codesign`, quarantine cleanup), atomic app replacement with backup/restore, sudo only when needed. |
+| `scripts/install.sh` | One-command build/install (`--build-only`, `--staging-dir`, `--cli-only`/`--no-app`, `--cli-dir`, `--prefix`, `--app-dir`, `--dry-run`, `--uninstall`): builds web frontend + CLI + `DDUP.app` in a private staged copy under `cmd/.ddup-app-build.XXXXXX` (never mutating tracked `cmd/ddup-app/dist`), publishes artifacts only after a successful build, writes Info.plist from `mygo.json`, renders `.icns` via `sips`/`iconutil`, ad-hoc `codesign` + quarantine cleanup, atomic locked app replacement with rollback/backup restore, and sudo only when needed. |
 
 ## M1 — Foundation (implemented)
 

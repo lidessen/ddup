@@ -8,9 +8,12 @@
 #   App version:        0.2.0 (also injected via -X main.appVersion)
 #   Minimum macOS:      13.0 (MyGo/Go 1.27 minimum)
 #   Icon:               cmd/ddup-app/assets/icon.png (mygo.json "assets/icon.png")
-#   Frontend:           web/ built with Bun into cmd/ddup-app/dist
+#   Frontend:           web/ built with Bun; staged into the app build dir
 #   CLI:                ./cmd/ddup (version injected via -X main.version)
 #   Desktop app:        ./cmd/ddup-app (MyGo production build flags)
+#
+# App builds stage sources and the Vite bundle into a private directory under
+# cmd/.ddup-app-build.XXXXXX, so the tracked cmd/ddup-app/dist is never touched.
 #
 set -euo pipefail
 
@@ -55,12 +58,15 @@ MIN_MACOS="$FALLBACK_MIN_MACOS"
 VERSION=""
 COMMIT=""
 
-# Cleanup state shared with the EXIT trap.
+# Cleanup/rollback state shared with the EXIT/HUP/INT/TERM traps.
 TMP_ROOT=""
+APP_BUILD_STAGE=""
 APP_STAGING_COPY=""
 APP_BACKUP_PATH=""
 APP_DEST_PATH=""
 APP_SUDO=0
+APP_LOCK_DIR=""
+APP_LOCK_SUDO=0
 DIR_SUDO=0
 
 info() {
@@ -102,6 +108,8 @@ Options:
                      kept for inspection and defaults to <repo>/dist. In install
                      mode, DIR stages the build outputs and is kept when given;
                      otherwise a temporary directory is used and removed on exit.
+                     Existing staging outputs are replaced only after a
+                     successful build.
   --cli-only         Build/install only the ddup CLI; skip the web frontend and
                      DDUP.app. Alias: --no-app.
   --no-app           Alias for --cli-only.
@@ -138,10 +146,20 @@ cleanup() {
     run_maybe_sudo "${APP_SUDO:-0}" rm -rf "$APP_STAGING_COPY" 2>/dev/null || true
   fi
   if [[ -n "${APP_BACKUP_PATH:-}" && -e "$APP_BACKUP_PATH" ]]; then
-    if [[ -n "${APP_DEST_PATH:-}" && ! -e "$APP_DEST_PATH" ]]; then
+    if [[ -n "${APP_DEST_PATH:-}" && ! -e "$APP_DEST_PATH" && ! -L "$APP_DEST_PATH" ]]; then
       printf 'warning: restoring previous %s from backup\n' "$APP_BUNDLE_NAME" >&2
-      run_maybe_sudo "${APP_SUDO:-0}" mv "$APP_BACKUP_PATH" "$APP_DEST_PATH" 2>/dev/null || true
+      if ! run_maybe_sudo "${APP_SUDO:-0}" mv -n "$APP_BACKUP_PATH" "$APP_DEST_PATH" 2>/dev/null; then
+        printf 'warning: could not restore %s automatically; backup remains at %s\n' "$APP_BUNDLE_NAME" "$APP_BACKUP_PATH" >&2
+      fi
+    elif [[ -n "${APP_DEST_PATH:-}" ]]; then
+      printf 'warning: previous %s backup remains at %s\n' "$APP_BUNDLE_NAME" "$APP_BACKUP_PATH" >&2
     fi
+  fi
+  if [[ -n "${APP_BUILD_STAGE:-}" && -d "${APP_BUILD_STAGE:-}" ]]; then
+    rm -rf "$APP_BUILD_STAGE" 2>/dev/null || true
+  fi
+  if [[ -n "${APP_LOCK_DIR:-}" && -d "${APP_LOCK_DIR:-}" ]]; then
+    run_maybe_sudo "${APP_LOCK_SUDO:-0}" rmdir "$APP_LOCK_DIR" 2>/dev/null || true
   fi
   if [[ -n "${TMP_ROOT:-}" && -d "$TMP_ROOT" ]]; then
     rm -rf "$TMP_ROOT" 2>/dev/null || true
@@ -341,7 +359,7 @@ build_cli() {
 }
 
 build_frontend() {
-  local dist_dir="$ROOT/$APP_SRC_REL/dist"
+  local dist_dir="$1"
   if [[ ! -d "$WEB_DIR/node_modules" ]]; then
     info "Installing web dependencies with bun"
     if [[ -f "$WEB_DIR/bun.lock" || -f "$WEB_DIR/bun.lockb" ]]; then
@@ -350,8 +368,9 @@ build_frontend() {
       (cd "$WEB_DIR" && bun install --no-save)
     fi
   fi
-  info "Building web frontend into cmd/ddup-app/dist"
-  (cd "$WEB_DIR" && bun run build)
+  info "Building web frontend into staged dist"
+  rm -rf "$dist_dir"
+  (cd "$WEB_DIR" && bun x vite build --outDir "$dist_dir" --emptyOutDir)
   [[ -s "$dist_dir/index.html" ]] || die "frontend build did not produce $dist_dir/index.html"
 }
 
@@ -419,16 +438,29 @@ build_app() {
   local app="$1"
   local cli_bin="$2"
   local contents="$app/Contents"
-  rm -rf "$app"
-  mkdir -p "$contents/MacOS" "$contents/Resources"
+  mkdir -p "$contents/MacOS" "$contents/Resources" || die "cannot create $app"
+
+  APP_BUILD_STAGE="$(mktemp -d "$ROOT/cmd/.ddup-app-build.XXXXXX")" || die "cannot create temporary app build stage under $ROOT/cmd"
+  local stage="$APP_BUILD_STAGE"
+  info "Staging cmd/ddup-app sources for build"
+  cp -R "$ROOT/$APP_SRC_REL/." "$stage/" || die "failed to stage $APP_SRC_REL sources in $stage"
+  rm -rf "$stage/dist" "$stage/build" "$stage/.mygo"
+  build_frontend "$stage/dist"
 
   info "Building $APP_BUNDLE_NAME executable ($APP_VERSION)"
-  (
+  local stage_rel="./cmd/$(basename "$stage")"
+  if ! (
     cd "$ROOT"
     CGO_ENABLED=0 go build -trimpath -tags mygo_nodownload,mygo_noinspector \
       -ldflags "-s -w -X github.com/egoist/mygo.production=1 -X github.com/egoist/mygo.packageName=$APP_NAME -X github.com/egoist/mygo.packageVersion=$APP_VERSION -X github.com/egoist/mygo.packageIdentifier=$APP_IDENTIFIER -X main.appVersion=$APP_VERSION" \
-      -o "$contents/MacOS/$APP_EXECUTABLE" "./$APP_SRC_REL"
-  )
+      -o "$contents/MacOS/$APP_EXECUTABLE" "$stage_rel"
+  ); then
+    die "failed to build $APP_BUNDLE_NAME executable"
+  fi
+
+  if rm -rf "$stage" 2>/dev/null; then
+    APP_BUILD_STAGE=""
+  fi
 
   if [[ -x "$cli_bin" ]]; then
     cp "$cli_bin" "$contents/MacOS/ddup"
@@ -447,6 +479,105 @@ build_app() {
   fi
 }
 
+publish_file() {
+  local src="$1"
+  local dst="$2"
+  if [[ -d "$dst" && ! -L "$dst" ]]; then
+    die "refusing to overwrite directory $dst with the ddup binary; remove it or choose another --staging-dir"
+  fi
+  local dir
+  dir="$(dirname "$dst")"
+  mkdir -p "$dir" || die "cannot create staging directory $dir"
+  local tmp="$dst.tmp.$$"
+  local tmp_name
+  tmp_name="$(basename "$tmp")"
+  if [[ -e "$tmp" || -L "$tmp" ]]; then
+    die "temporary staging path already exists: $tmp"
+  fi
+  APP_SUDO=0
+  APP_STAGING_COPY="$tmp"
+  if ! cp "$src" "$tmp"; then
+    die "failed to copy ddup binary into $dir"
+  fi
+  if ! chmod 0755 "$tmp"; then
+    die "failed to make $tmp executable"
+  fi
+  if [[ -L "$dst" ]]; then
+    if ! rm -f "$dst"; then
+      die "failed to remove existing symlink $dst"
+    fi
+  fi
+  if ! mv -f "$tmp" "$dst"; then
+    die "failed to publish ddup binary to $dst"
+  fi
+  if [[ -L "$dst" || ! -f "$dst" || -e "$dst/$tmp_name" || -L "$dst/$tmp_name" ]]; then
+    if [[ -d "$dst" && ! -L "$dst" && (-e "$dst/$tmp_name" || -L "$dst/$tmp_name") ]]; then
+      rm -f "$dst/$tmp_name" || true
+    fi
+    APP_STAGING_COPY=""
+    die "failed to publish ddup binary to $dst (destination is not a regular file)"
+  fi
+  APP_STAGING_COPY=""
+}
+
+publish_app() {
+  local src="$1"
+  local dst="$2"
+  local dir
+  dir="$(dirname "$dst")"
+  mkdir -p "$dir" || die "cannot create staging directory $dir"
+  local tmp="$dir/.$APP_BUNDLE_NAME.publish.$$"
+  local tmp_name
+  tmp_name="$(basename "$tmp")"
+  local backup="$dir/.$APP_BUNDLE_NAME.publish-backup.$$"
+  if [[ -e "$tmp" || -L "$tmp" || -e "$backup" || -L "$backup" ]]; then
+    die "temporary publish paths already exist in $dir"
+  fi
+  APP_SUDO=0
+  APP_DEST_PATH="$dst"
+  APP_STAGING_COPY="$tmp"
+  if ! ditto "$src" "$tmp"; then
+    die "failed to copy $APP_BUNDLE_NAME into $dir"
+  fi
+  local had_previous=0
+  if [[ -e "$dst" || -L "$dst" ]]; then
+    had_previous=1
+    APP_BACKUP_PATH="$backup"
+    if ! mv "$dst" "$backup"; then
+      die "failed to move existing $dst aside"
+    fi
+  fi
+  local publish_ok=0
+  if [[ ! -e "$dst" && ! -L "$dst" ]] && mv -n "$tmp" "$dst"; then
+    if [[ ! -e "$tmp" && -d "$dst" && -f "$dst/Contents/Info.plist" && ! -e "$dst/$tmp_name" && ! -L "$dst/$tmp_name" ]]; then
+      publish_ok=1
+    fi
+  fi
+  if [[ "$publish_ok" != "1" ]]; then
+    local nested="$dst/$tmp_name"
+    if [[ -e "$nested" || -L "$nested" ]]; then
+      rm -rf "$nested" || true
+    fi
+    restore_app_backup 0 "$dst" "$backup" "$had_previous" || true
+    if [[ -e "$tmp" || -L "$tmp" ]]; then
+      rm -rf "$tmp" || true
+    fi
+    if [[ ! -e "$tmp" && ! -L "$tmp" ]]; then
+      APP_STAGING_COPY=""
+    fi
+    die "failed to publish $APP_BUNDLE_NAME to $dst"
+  fi
+  APP_STAGING_COPY=""
+  if [[ "$had_previous" == "1" ]]; then
+    if ! rm -rf "$backup"; then
+      warn "published $APP_BUNDLE_NAME, but could not remove staging backup $backup"
+    fi
+    APP_BACKUP_PATH=""
+  fi
+  APP_DEST_PATH=""
+  APP_SUDO=0
+}
+
 build_artifacts() {
   local staging="$1"
   local need_app="$2"
@@ -454,13 +585,28 @@ build_artifacts() {
   if [[ "$need_app" == "1" ]]; then
     [[ -d "$ROOT/$APP_SRC_REL" ]] || die "missing $ROOT/$APP_SRC_REL"
   fi
-  mkdir -p "$staging" || die "cannot create staging directory $staging"
-  rm -rf "$staging/ddup" "$staging/$APP_BUNDLE_NAME"
+  if [[ -e "$staging" && ! -d "$staging" ]]; then
+    die "staging path $staging exists and is not a directory"
+  fi
+  if [[ -d "$staging/ddup" && ! -L "$staging/ddup" ]]; then
+    die "refusing to overwrite directory $staging/ddup with the ddup binary; remove it or choose another --staging-dir"
+  fi
+
   ensure_tmp_root
-  build_cli "$staging/ddup"
+  local work="$TMP_ROOT/build"
+  mkdir -p "$work" || die "cannot create build workspace $work"
+  local built_cli="$work/ddup"
+  local built_app=""
+  build_cli "$built_cli"
   if [[ "$need_app" == "1" ]]; then
-    build_frontend
-    build_app "$staging/$APP_BUNDLE_NAME" "$staging/ddup"
+    built_app="$work/$APP_BUNDLE_NAME"
+    build_app "$built_app" "$built_cli"
+  fi
+
+  info "Publishing build artifacts to $staging"
+  publish_file "$built_cli" "$staging/ddup"
+  if [[ "$need_app" == "1" ]]; then
+    publish_app "$built_app" "$staging/$APP_BUNDLE_NAME"
   fi
 }
 
@@ -498,11 +644,17 @@ stop_running_app() {
 install_cli() {
   local src="$1"
   local target="$CLI_DIR/ddup"
+  if [[ -d "$target" && ! -L "$target" ]]; then
+    die "refusing to install ddup CLI over existing directory $target; remove it or choose another --cli-dir/--prefix"
+  fi
   info "Installing ddup CLI to $target"
   prepare_writable_dir "$CLI_DIR"
   local use_sudo="$DIR_SUDO"
   require_sudo_if_needed "$use_sudo"
   local tmp="$CLI_DIR/.ddup.tmp.$$"
+  if [[ -e "$tmp" || -L "$tmp" ]]; then
+    die "temporary CLI staging path already exists: $tmp"
+  fi
   if ! run_maybe_sudo "$use_sudo" cp "$src" "$tmp"; then
     die "failed to copy CLI binary to $tmp"
   fi
@@ -510,10 +662,58 @@ install_cli() {
     run_maybe_sudo "$use_sudo" rm -f "$tmp" || true
     die "failed to make $tmp executable"
   fi
+  if [[ -L "$target" ]]; then
+    if ! run_maybe_sudo "$use_sudo" rm -f "$target"; then
+      run_maybe_sudo "$use_sudo" rm -f "$tmp" || true
+      die "failed to remove existing symlink $target"
+    fi
+  fi
   if ! run_maybe_sudo "$use_sudo" mv -f "$tmp" "$target"; then
     run_maybe_sudo "$use_sudo" rm -f "$tmp" || true
     die "failed to install CLI binary to $target"
   fi
+  if [[ -L "$target" || ! -f "$target" ]]; then
+    local nested="$target/$(basename "$tmp")"
+    if [[ -e "$nested" || -L "$nested" ]]; then
+      run_maybe_sudo "$use_sudo" rm -f "$nested" || true
+    fi
+    die "refusing to install ddup CLI over existing directory or non-file $target"
+  fi
+}
+
+release_app_lock() {
+  local use_sudo="$1"
+  local lock_dir="$2"
+  if ! run_maybe_sudo "$use_sudo" rmdir "$lock_dir" 2>/dev/null; then
+    warn "could not release install lock $lock_dir"
+  fi
+  APP_LOCK_DIR=""
+  APP_LOCK_SUDO=0
+}
+
+restore_app_backup() {
+  local use_sudo="$1"
+  local dest="$2"
+  local backup="$3"
+  local had_previous="$4"
+  if [[ "$had_previous" != "1" ]]; then
+    return 0
+  fi
+  if [[ ! -e "$backup" && ! -L "$backup" ]]; then
+    warn "previous backup $backup is missing; cannot restore $dest"
+    return 1
+  fi
+  if [[ -e "$dest" || -L "$dest" ]]; then
+    warn "not restoring $backup automatically because $dest exists; restore it manually if needed"
+    return 1
+  fi
+  if run_maybe_sudo "$use_sudo" mv -n "$backup" "$dest"; then
+    APP_BACKUP_PATH=""
+    warn "previous $APP_BUNDLE_NAME restored"
+    return 0
+  fi
+  warn "could not restore $backup automatically; restore it manually to $dest"
+  return 1
 }
 
 install_app() {
@@ -524,13 +724,27 @@ install_app() {
   local use_sudo="$DIR_SUDO"
   require_sudo_if_needed "$use_sudo"
 
-  local staging_copy="$APP_DIR/.$APP_BUNDLE_NAME.staging.$$"
-  local backup="$APP_DIR/.$APP_BUNDLE_NAME.backup.$$"
-  APP_SUDO="$use_sudo"
-  APP_STAGING_COPY="$staging_copy"
-  APP_DEST_PATH="$dest"
+  local lock_dir="$APP_DIR/.$APP_BUNDLE_NAME.install.lock"
+  if ! run_maybe_sudo "$use_sudo" mkdir "$lock_dir"; then
+    die "another $APP_BUNDLE_NAME install appears to be in progress (lock: $lock_dir); wait for it to finish or remove the stale lock directory"
+  fi
+  APP_LOCK_DIR="$lock_dir"
+  APP_LOCK_SUDO="$use_sudo"
 
-  run_maybe_sudo "$use_sudo" rm -rf "$staging_copy" || true
+  local staging_copy="$APP_DIR/.$APP_BUNDLE_NAME.staging.$$"
+  local staging_name
+  staging_name="$(basename "$staging_copy")"
+  local backup="$APP_DIR/.$APP_BUNDLE_NAME.backup.$$"
+  if [[ -e "$staging_copy" || -L "$staging_copy" ]]; then
+    die "temporary staging path already exists: $staging_copy"
+  fi
+  if [[ -e "$backup" || -L "$backup" ]]; then
+    die "temporary backup path already exists: $backup"
+  fi
+  APP_SUDO="$use_sudo"
+  APP_DEST_PATH="$dest"
+  APP_STAGING_COPY="$staging_copy"
+
   info "Copying $APP_BUNDLE_NAME into $APP_DIR"
   if ! run_maybe_sudo "$use_sudo" ditto "$src_app" "$staging_copy"; then
     die "failed to stage $APP_BUNDLE_NAME in $APP_DIR"
@@ -539,22 +753,43 @@ install_app() {
   local had_previous=0
   if [[ -e "$dest" || -L "$dest" ]]; then
     had_previous=1
+    # Record rollback state BEFORE moving the existing bundle so EXIT/HUP/INT/TERM
+    # traps can restore it even if the move or a later step is interrupted.
+    APP_BACKUP_PATH="$backup"
     info "Backing up existing $dest"
     if ! run_maybe_sudo "$use_sudo" mv "$dest" "$backup"; then
       die "failed to move existing $dest aside; nothing was replaced"
     fi
-    APP_BACKUP_PATH="$backup"
   fi
 
-  if ! run_maybe_sudo "$use_sudo" mv "$staging_copy" "$dest"; then
+  if [[ "$had_previous" == "1" && ! -e "$backup" && ! -L "$backup" ]]; then
+    die "expected backup $backup to exist after moving $dest aside"
+  fi
+  if [[ -e "$dest" || -L "$dest" ]]; then
+    warn "destination $dest unexpectedly exists; refusing to overwrite it"
+    restore_app_backup "$use_sudo" "$dest" "$backup" "$had_previous" || true
+    die "failed to install $APP_BUNDLE_NAME to $dest"
+  fi
+
+  info "Replacing $dest"
+  local move_ok=0
+  if run_maybe_sudo "$use_sudo" mv -n "$staging_copy" "$dest"; then
+    if [[ ! -e "$staging_copy" && ! -L "$staging_copy" && -d "$dest" && -f "$dest/Contents/Info.plist" && ! -e "$dest/$staging_name" && ! -L "$dest/$staging_name" ]]; then
+      move_ok=1
+    fi
+  fi
+  if [[ "$move_ok" != "1" ]]; then
     warn "replacing $dest failed; restoring the previous bundle"
-    if [[ "$had_previous" == "1" ]]; then
-      if run_maybe_sudo "$use_sudo" mv "$backup" "$dest"; then
-        APP_BACKUP_PATH=""
-        warn "previous $APP_BUNDLE_NAME restored"
-      else
-        warn "could not restore $backup automatically; restore it manually to $dest"
-      fi
+    local nested="$dest/$staging_name"
+    if [[ -e "$nested" || -L "$nested" ]]; then
+      run_maybe_sudo "$use_sudo" rm -rf "$nested" || true
+    fi
+    restore_app_backup "$use_sudo" "$dest" "$backup" "$had_previous" || true
+    if [[ -e "$staging_copy" || -L "$staging_copy" ]]; then
+      run_maybe_sudo "$use_sudo" rm -rf "$staging_copy" || true
+    fi
+    if [[ ! -e "$staging_copy" && ! -L "$staging_copy" ]]; then
+      APP_STAGING_COPY=""
     fi
     die "failed to install $APP_BUNDLE_NAME to $dest"
   fi
@@ -570,6 +805,7 @@ install_app() {
   fi
   APP_DEST_PATH=""
   APP_SUDO=0
+  release_app_lock "$use_sudo" "$lock_dir"
 }
 
 remove_path() {
@@ -581,12 +817,23 @@ remove_path() {
   run_maybe_sudo "$use_sudo" rm -rf "$path"
 }
 
+remove_installed_file() {
+  local path="$1"
+  local dir="$2"
+  prepare_writable_dir "$dir"
+  local use_sudo="$DIR_SUDO"
+  require_sudo_if_needed "$use_sudo"
+  run_maybe_sudo "$use_sudo" rm -f "$path"
+}
+
 print_dry_run() {
   local mode="$1"
   printf 'DDUP %s (commit %s)\n' "$VERSION" "$COMMIT"
   if [[ "$mode" == "uninstall" ]]; then
     local cli_target="$CLI_DIR/ddup"
-    if [[ -e "$cli_target" || -L "$cli_target" ]]; then
+    if [[ -d "$cli_target" && ! -L "$cli_target" ]]; then
+      printf '  would refuse to remove directory at %s (expected the ddup CLI file)\n' "$cli_target"
+    elif [[ -f "$cli_target" || -L "$cli_target" ]]; then
       printf '  would remove CLI: %s\n' "$cli_target"
     else
       printf '  CLI not installed at %s (nothing to remove)\n' "$cli_target"
@@ -860,9 +1107,11 @@ main() {
 
 run_uninstall() {
   local cli_target="$CLI_DIR/ddup"
-  if [[ -e "$cli_target" || -L "$cli_target" ]]; then
+  if [[ -d "$cli_target" && ! -L "$cli_target" ]]; then
+    warn "refusing to remove directory at $cli_target (expected the ddup CLI file)"
+  elif [[ -f "$cli_target" || -L "$cli_target" ]]; then
     info "Removing $cli_target"
-    remove_path "$cli_target" "$CLI_DIR"
+    remove_installed_file "$cli_target" "$CLI_DIR"
   else
     info "CLI not installed at $cli_target; skipping"
   fi
@@ -882,6 +1131,7 @@ run_uninstall() {
 }
 
 trap cleanup EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT TERM
 
 main "$@"
