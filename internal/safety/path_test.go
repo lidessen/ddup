@@ -299,14 +299,17 @@ func TestPathGuardDotDotAfterSymlinkInInput(t *testing.T) {
 	mustSymlink(t, filepath.Join(docs, "sub"), link)
 
 	// ".." after a symlink applies to the symlink target's parent, not to the
-	// lexical parent directory, so these escape into ~/Documents.
+	// lexical parent directory, so these escape into ~/Documents. The bare
+	// ".../link/.." path also cleans lexically to the exact-protected caches
+	// root, so it is blocked by an exact root before the resolved subtree.
 	cases := []struct {
-		path string
-		want string
+		path       string
+		want       string
+		wantReason string
 	}{
-		{link + "/..", docs},
-		{link + "/../secret", filepath.Join(docs, "secret")},
-		{link + "/../not-yet-created/leaf", filepath.Join(docs, "not-yet-created", "leaf")},
+		{link + "/..", docs, "exact"},
+		{link + "/../secret", filepath.Join(docs, "secret"), "subtree"},
+		{link + "/../not-yet-created/leaf", filepath.Join(docs, "not-yet-created", "leaf"), "subtree"},
 	}
 	for _, tc := range cases {
 		a, err := g.Assess(tc.path)
@@ -316,8 +319,8 @@ func TestPathGuardDotDotAfterSymlinkInInput(t *testing.T) {
 		if a.Allowed {
 			t.Errorf("Assess(%q) allowed (resolved=%q), want blocked", tc.path, a.Resolved)
 		}
-		if a.Reason != "subtree" {
-			t.Errorf("Assess(%q).Reason = %q, want subtree", tc.path, a.Reason)
+		if a.Reason != tc.wantReason {
+			t.Errorf("Assess(%q).Reason = %q, want %q", tc.path, a.Reason, tc.wantReason)
 		}
 		if a.Resolved != tc.want {
 			t.Errorf("Assess(%q).Resolved = %q, want %q", tc.path, a.Resolved, tc.want)
@@ -332,18 +335,19 @@ func TestPathGuardDotDotAfterSymlinkInInput(t *testing.T) {
 	dangling := filepath.Join(caches, "link-to-missing-sub")
 	mustSymlink(t, filepath.Join(docs, "missing-sub"), dangling)
 	for _, tc := range []struct {
-		path string
-		want string
+		path       string
+		want       string
+		wantReason string
 	}{
-		{dangling + "/..", docs},
-		{dangling + "/../secret", filepath.Join(docs, "secret")},
+		{dangling + "/..", docs, "exact"},
+		{dangling + "/../secret", filepath.Join(docs, "secret"), "subtree"},
 	} {
 		a, err := g.Assess(tc.path)
 		if err != nil {
 			t.Fatalf("Assess(%q) error: %v", tc.path, err)
 		}
-		if a.Allowed || a.Reason != "subtree" {
-			t.Errorf("Assess(%q) = (%+v), want blocked subtree", tc.path, a)
+		if a.Allowed || a.Reason != tc.wantReason {
+			t.Errorf("Assess(%q) = (%+v), want blocked %s", tc.path, a, tc.wantReason)
 		}
 		if a.Resolved != tc.want {
 			t.Errorf("Assess(%q).Resolved = %q, want %q", tc.path, a.Resolved, tc.want)
@@ -351,6 +355,53 @@ func TestPathGuardDotDotAfterSymlinkInInput(t *testing.T) {
 		if err := g.Check(tc.path); !errors.Is(err, ErrProtectedPath) {
 			t.Errorf("Check(%q) = %v, want ErrProtectedPath", tc.path, err)
 		}
+	}
+}
+
+func TestPathGuardExpandedCleanedWhileSymlinkEscapeBlocked(t *testing.T) {
+	g, home := newTestGuard(t)
+	caches := filepath.Join(home, "Library", "Caches")
+	docs := filepath.Join(home, "Documents")
+	mustMkdirAll(t, caches)
+	mustMkdirAll(t, filepath.Join(docs, "sub"))
+
+	// Documents is a normal directory, so ".." from it lands back at $HOME and
+	// the raw path is cleaned for Assessment.Expanded and lexical matching.
+	allowedPath := docs + "/../Library/Caches/safe-app"
+	a, err := g.Assess(allowedPath)
+	if err != nil {
+		t.Fatalf("Assess(%q) error: %v", allowedPath, err)
+	}
+	wantCleaned := filepath.Join(home, "Library", "Caches", "safe-app")
+	if !a.Allowed {
+		t.Errorf("Assess(%q) blocked by %s %q, want allowed", allowedPath, a.Reason, a.Matched)
+	}
+	if a.Expanded != wantCleaned {
+		t.Errorf("Assess(%q).Expanded = %q, want cleaned %q", allowedPath, a.Expanded, wantCleaned)
+	}
+	if a.Resolved != wantCleaned {
+		t.Errorf("Assess(%q).Resolved = %q, want %q", allowedPath, a.Resolved, wantCleaned)
+	}
+	if err := g.Check(allowedPath); err != nil {
+		t.Errorf("Check(%q) = %v, want nil", allowedPath, err)
+	}
+
+	// Symlink-based ".." must still resolve through the target and stay blocked.
+	link := filepath.Join(caches, "link_to_docs_sub")
+	mustSymlink(t, filepath.Join(docs, "sub"), link)
+	escapePath := link + "/../secret"
+	a, err = g.Assess(escapePath)
+	if err != nil {
+		t.Fatalf("Assess(%q) error: %v", escapePath, err)
+	}
+	if a.Allowed || a.Reason != "subtree" {
+		t.Errorf("Assess(%q) = (%+v), want blocked subtree", escapePath, a)
+	}
+	if want := filepath.Join(docs, "secret"); a.Resolved != want {
+		t.Errorf("Assess(%q).Resolved = %q, want %q", escapePath, a.Resolved, want)
+	}
+	if err := g.Check(escapePath); !errors.Is(err, ErrProtectedPath) {
+		t.Errorf("Check(%q) = %v, want ErrProtectedPath", escapePath, err)
 	}
 }
 

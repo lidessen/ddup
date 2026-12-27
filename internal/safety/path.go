@@ -150,12 +150,13 @@ func NewPathGuard(opts Options) (*PathGuard, error) {
 		if strings.TrimSpace(raw) == "" {
 			return nil, fmt.Errorf("%w: empty entry", ErrInvalidExtra)
 		}
-		expanded, err := expandPathRaw(raw, home)
+		rawExpanded, err := expandPathRaw(raw, home)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %q: %v", ErrInvalidExtra, raw, err)
 		}
-		variants := []string{expanded}
-		resolved, err := resolvePath(expanded)
+		cleaned := filepath.Clean(rawExpanded)
+		variants := []string{cleaned}
+		resolved, err := resolvePath(rawExpanded)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %q: %v", ErrInvalidExtra, raw, err)
 		}
@@ -198,21 +199,22 @@ func (g *PathGuard) Assess(path string) (Assessment, error) {
 	if strings.ContainsRune(path, 0) {
 		return Assessment{Requested: path}, fmt.Errorf("%w: contains NUL byte", ErrRelativePath)
 	}
-	expanded, err := expandPathRaw(path, g.home)
+	rawExpanded, err := expandPathRaw(path, g.home)
 	if err != nil {
 		return Assessment{Requested: path}, err
 	}
-	resolved, err := resolvePath(expanded)
+	cleaned := filepath.Clean(rawExpanded)
+	resolved, err := resolvePath(rawExpanded)
 	if err != nil {
-		return Assessment{Requested: path, Expanded: expanded}, fmt.Errorf("%w: %q: %w", ErrPathUnresolvable, path, err)
+		return Assessment{Requested: path, Expanded: cleaned}, fmt.Errorf("%w: %q: %w", ErrPathUnresolvable, path, err)
 	}
 	a := Assessment{
 		Requested: path,
-		Expanded:  expanded,
+		Expanded:  cleaned,
 		Resolved:  resolved,
 		Allowed:   true,
 	}
-	for _, candidate := range uniqueFold(expanded, resolved) {
+	for _, candidate := range uniqueFold(cleaned, resolved) {
 		if root, ok := matchExact(candidate, g.exact); ok {
 			a.Allowed = false
 			a.Matched = root
