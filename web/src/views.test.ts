@@ -18,13 +18,33 @@ import {
   ensureRegistryLoaded,
   loadConfig,
   patchRegistryFilter,
+  registry,
+  registryError,
   resetRegistryState,
   setRegistryTab,
   setSafetyDraft,
 } from "./registry-store";
 import { loadHistory, resetHistoryState } from "./history-store";
-import { resetCleanupState } from "./cleanup-store";
-import { planUpgrades, resetUpgradesState, scanUpgrades } from "./upgrades-store";
+import {
+  cleanupPlan,
+  cleanupSelectableIds,
+  cleanupSelectedIds,
+  cleanupScan,
+  planCleanup,
+  resetCleanupState,
+  scanCleanup,
+} from "./cleanup-store";
+import {
+  planUpgrades,
+  resetUpgradesState,
+  scanUpgrades,
+  setUpgradeEntrySelected,
+  toggleUpgradeItem,
+  upgradesPlan,
+  upgradesReport,
+  upgradesScan,
+  upgradesSelectedCount,
+} from "./upgrades-store";
 import { resetSettingsState, setInterfaceFont, setThemeMode } from "./settings-store";
 import { applySnapshot, refreshTelemetry, resetTelemetryState, snapshot } from "./telemetry-store";
 import { resetOperationsState } from "./operations-store";
@@ -45,6 +65,218 @@ beforeEach(() => {
 });
 
 const countOccurrences = (text: string, needle: string): number => text.split(needle).length - 1;
+
+interface VNodeLike {
+  type: unknown;
+  props?: Record<string, unknown>;
+}
+
+function collectVNodes(node: unknown, out: VNodeLike[] = []): VNodeLike[] {
+  if (node === null || node === undefined) return out;
+  if (Array.isArray(node)) {
+    for (const child of node) collectVNodes(child, out);
+    return out;
+  }
+  if (typeof node === "object") {
+    if ("value" in node && typeof (node as { subscribe?: unknown }).subscribe === "function") {
+      collectVNodes((node as { value: unknown }).value, out);
+      return out;
+    }
+    const vnode = node as VNodeLike;
+    if (vnode.type) {
+      out.push(vnode);
+      if (typeof vnode.type === "function") {
+        collectVNodes((vnode.type as (props: Record<string, unknown>) => unknown)(vnode.props ?? {}), out);
+      } else if (vnode.props && vnode.props.children !== undefined) {
+        collectVNodes(vnode.props.children, out);
+      }
+    }
+  }
+  return out;
+}
+
+function findVNodeByProp(node: unknown, prop: string, value: unknown): VNodeLike | undefined {
+  return collectVNodes(node).find(candidate => candidate.props && candidate.props[prop] === value);
+}
+
+describe("scan scope and plan return", () => {
+  test("cleanup scan scope lists only enabled cleanup rules grouped by category before the scan", async () => {
+    await ensureRegistryLoaded();
+    await refreshTelemetry();
+    const html = renderToHtml(h(CleanupView, null));
+    expect(html).toContain('class="scan-scope"');
+    expect(html).toContain("Run a scan to find reclaimable space");
+    expect(html).toContain('class="storage-line"');
+    expect(html).toContain("Storage");
+    expect(html).toContain("212 GB free");
+    expect(html).toContain("Package managers");
+    expect(html).toContain("Bun Package Cache, Homebrew Cache, npm Cache");
+    expect(html).toContain("3 rules");
+    expect(html).toContain("Xcode Derived Data");
+    expect(html).toContain("1 rule");
+    expect(html).toContain("Build caches");
+    expect(html).toContain("Developer tools");
+    expect(html).toContain("iOS devices");
+    expect(html).toContain("Logs");
+    expect(html).toContain("Full Disk Access");
+    expect(countOccurrences(html, "Full Disk Access")).toBe(2);
+    expect(html).toContain('data-risk="destructive"');
+    expect(html).toContain("Scanning is read-only. Choose what to clean afterwards.");
+    // Upgrade rules must not leak into the cleanup scope.
+    expect(html).not.toContain("Homebrew Formulae");
+    expect(html).not.toContain("Bun CLI");
+    expect(html).not.toContain("Mac App Store Apps");
+
+    await scanCleanup();
+    const afterScan = renderToHtml(h(CleanupView, null));
+    expect(afterScan).not.toContain('class="scan-scope"');
+    expect(afterScan).toContain('class="cleanup-list"');
+    expect(afterScan).toContain('data-entry="homebrew-cache"');
+  });
+
+  test("upgrade scan scope lists only enabled upgrade rules and disappears after the scan", async () => {
+    await ensureRegistryLoaded();
+    await refreshTelemetry();
+    const html = renderToHtml(h(UpgradesView, null));
+    expect(html).toContain('class="scan-scope"');
+    expect(html).toContain("Scan for available software updates");
+    expect(html).not.toContain('class="storage-line"');
+    expect(html).toContain("Package managers");
+    expect(html).toContain("Homebrew Formulae");
+    expect(html).toContain("3 rules");
+    expect(html).toContain("Applications");
+    expect(html).toContain("Mac App Store Apps");
+    expect(html).toContain("2 rules");
+    expect(html).toContain("Toolchains");
+    expect(html).toContain("Bun CLI");
+    expect(html).toContain("4 rules");
+    expect(html).not.toContain("Full Disk Access");
+    expect(html).toContain("Scanning is read-only. Choose what to upgrade afterwards.");
+    // Cleanup rules must not leak into the upgrade scope.
+    expect(html).not.toContain("Homebrew Cache");
+    expect(html).not.toContain("npm Cache");
+    expect(html).not.toContain("Xcode Derived Data");
+
+    await scanUpgrades();
+    const afterScan = renderToHtml(h(UpgradesView, null));
+    expect(afterScan).not.toContain('class="scan-scope"');
+    expect(afterScan).toContain('data-group="homebrew"');
+  });
+
+  test("scan scope honors disabled rules, reports registry errors, and shows the empty state", async () => {
+    await ensureRegistryLoaded();
+    const base = registry.value!;
+    const disabledCleanup = base.entries.map(entry =>
+      entry.id === "homebrew-cache" ? { ...entry, enabled: false } : entry,
+    );
+    registry.value = { ...base, entries: disabledCleanup };
+
+    const filtered = renderToHtml(h(CleanupView, null));
+    expect(filtered).toContain('class="scan-scope"');
+    expect(filtered).not.toContain("Homebrew Cache");
+    expect(filtered).toContain("2 rules");
+    // Disabling a cleanup rule leaves the upgrade scope untouched.
+    const upgrades = renderToHtml(h(UpgradesView, null));
+    expect(upgrades).toContain("Homebrew Formulae");
+
+    registry.value = {
+      ...base,
+      entries: base.entries.map(entry => (entry.kind === "cleanup" ? { ...entry, enabled: false } : entry)),
+    };
+    const empty = renderToHtml(h(CleanupView, null));
+    expect(empty).toContain("No enabled rules.");
+    expect(empty).toContain('href="#registry"');
+    expect(empty).not.toContain("scope-group");
+
+    registry.value = null;
+    registryError.value = "registry unavailable";
+    const errored = renderToHtml(h(CleanupView, null));
+    expect(errored).toContain('role="alert"');
+    expect(errored).toContain("registry unavailable");
+    expect(errored).not.toContain("scope-group");
+  });
+
+  test("cleanup plan preview returns a dry-run plan and Edit selection returns to the scan list", async () => {
+    await scanCleanup();
+    const plan = await planCleanup();
+    expect(plan).not.toBeNull();
+    expect(plan!.dryRun).toBe(true);
+    expect(plan!.scanId).toBe(cleanupScan.value!.scanId);
+    expect(plan!.entries.length).toBeGreaterThan(0);
+    expect(plan!.entries.every(entry => entry.kind === "cleanup")).toBe(true);
+    expect(plan!.summary.totalEntries).toBe(plan!.entries.length);
+    expect(plan!.summary.executableEntries).toBe(
+      plan!.entries.filter(entry => entry.allowed && entry.items.some(item => item.executable)).length,
+    );
+
+    const html = renderToHtml(h(CleanupView, null));
+    expect(html).toContain('id="cleanup-plan-panel"');
+    expect(html).toContain('tabindex="-1"');
+    expect(html).toContain("Dry-Run Plan Preview");
+    expect(html).toContain(`title="${plan!.planId}"`);
+    expect(html).toContain("Edit selection");
+    const planHtml = html.slice(html.indexOf('id="cleanup-plan-panel"'));
+    for (const entry of plan!.entries) {
+      expect(planHtml).toContain(entry.entryName);
+    }
+
+    const editButton = findVNodeByProp(CleanupView(), "title", plan!.planId);
+    expect(typeof editButton?.props?.onClick).toBe("function");
+    (editButton?.props?.onClick as () => void)();
+
+    expect(cleanupPlan.value).toBeNull();
+    const afterEdit = renderToHtml(h(CleanupView, null));
+    expect(afterEdit).not.toContain('id="cleanup-plan-panel"');
+    expect(afterEdit).toContain('class="cleanup-list"');
+    expect(afterEdit).toContain('data-entry="homebrew-cache"');
+    expect(afterEdit).toContain(`${cleanupSelectableIds.value.length} of ${cleanupSelectableIds.value.length} selected`);
+    expect(cleanupSelectedIds.value.size).toBe(cleanupSelectableIds.value.length);
+  });
+
+  test("upgrade plan preview returns only selected items and Edit selection returns to the scan list", async () => {
+    await scanUpgrades();
+    setUpgradeEntrySelected("brew-casks", false);
+    toggleUpgradeItem("brew-formulae", "brew-formulae:jq", false);
+    const selectedCount = upgradesSelectedCount.value;
+
+    const plan = await planUpgrades();
+    expect(plan).not.toBeNull();
+    expect(plan!.dryRun).toBe(true);
+    expect(plan!.scanId).toBe(upgradesScan.value!.scanId);
+    expect(plan!.entries.every(entry => entry.kind === "upgrade")).toBe(true);
+    expect(plan!.entries.map(entry => entry.entryId)).not.toContain("brew-casks");
+    const brew = plan!.entries.find(entry => entry.entryId === "brew-formulae");
+    expect(brew).toBeDefined();
+    const jq = brew!.items.find(item => item.item.id === "brew-formulae:jq");
+    expect(jq?.selected).toBe(false);
+    expect(jq?.executable).toBe(false);
+    expect(plan!.summary.totalItems).toBe(selectedCount);
+    expect(plan!.summary.executableItems).toBe(selectedCount);
+    expect(plan!.summary.executableEntries).toBe(plan!.entries.length);
+
+    const html = renderToHtml(h(UpgradesView, null));
+    expect(html).toContain('id="upgrades-plan-panel"');
+    expect(html).toContain('tabindex="-1"');
+    expect(html).toContain("Upgrade Plan Preview");
+    expect(html).toContain(`title="${plan!.planId}"`);
+    expect(html).toContain("Edit selection");
+    const planHtml = html.slice(html.indexOf('id="upgrades-plan-panel"'));
+    expect(planHtml).toContain("Homebrew Formulae");
+    expect(planHtml).not.toContain("Homebrew Casks");
+
+    const editButton = findVNodeByProp(UpgradesView(), "title", plan!.planId);
+    expect(typeof editButton?.props?.onClick).toBe("function");
+    (editButton?.props?.onClick as () => void)();
+
+    expect(upgradesPlan.value).toBeNull();
+    expect(upgradesReport.value).toBeNull();
+    const afterEdit = renderToHtml(h(UpgradesView, null));
+    expect(afterEdit).not.toContain('id="upgrades-plan-panel"');
+    expect(afterEdit).toContain('data-group="homebrew"');
+    expect(afterEdit).toContain("Homebrew Formulae");
+    expect(upgradesSelectedCount.value).toBe(selectedCount);
+  });
+});
 
 describe("upgrades view", () => {
   test("renders grouped upgrades, version diffs, and action buttons", async () => {

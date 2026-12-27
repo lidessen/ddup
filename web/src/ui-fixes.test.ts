@@ -421,7 +421,8 @@ describe("topbar appearance and Keep Awake controls", () => {
       expect(nightHtml).toContain('data-appearance="night"');
       expect(nightHtml).toContain('id="ddup-appearance-toggle"');
       expect(nightHtml).toContain('data-current="night"');
-      expect(nightHtml).toContain(">Day<");
+      expect(nightHtml).toContain('aria-label="Switch to day appearance"');
+      expect(nightHtml).toContain('href="#ddup-ico-sun"');
 
       toggleAppearance();
       expect(appearance.value).toBe("day");

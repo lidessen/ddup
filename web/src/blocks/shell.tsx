@@ -1,5 +1,5 @@
 import { mapSignal } from "meowjsx/signal";
-import { activeView, MAIN_VIEWS, navigateTo, type View } from "../navigation";
+import { activeView, MAIN_VIEWS, navigateTo, type MainView, type View } from "../navigation";
 import { appearance, toggleAppearance } from "../settings-store";
 import { CleanupView } from "./cleanup-view";
 import { HistoryView } from "./history-view";
@@ -30,7 +30,7 @@ export function MainViewSwitch({ view }: { view: View }) {
   }
 }
 
-const sidebarOrder: View[] = ["cleanup", "upgrades", "overview", "registry", "history", "settings"];
+const sidebarOrder: MainView[] = ["cleanup", "upgrades", "overview", "registry", "history", "settings"];
 const sidebarViews = sidebarOrder.map(id => {
   const view = MAIN_VIEWS.find(item => item.id === id)!;
   return { id, label: id === "overview" ? "Monitor" : view.label };
