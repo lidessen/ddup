@@ -288,6 +288,154 @@ func TestPathGuardSymlinkLoop(t *testing.T) {
 	}
 }
 
+func TestPathGuardDotDotAfterSymlinkInInput(t *testing.T) {
+	g, home := newTestGuard(t)
+	caches := filepath.Join(home, "Library", "Caches")
+	docs := filepath.Join(home, "Documents")
+	mustMkdirAll(t, caches)
+	mustMkdirAll(t, filepath.Join(docs, "sub"))
+
+	link := filepath.Join(caches, "link-to-docs-sub")
+	mustSymlink(t, filepath.Join(docs, "sub"), link)
+
+	// ".." after a symlink applies to the symlink target's parent, not to the
+	// lexical parent directory, so these escape into ~/Documents.
+	cases := []struct {
+		path string
+		want string
+	}{
+		{link + "/..", docs},
+		{link + "/../secret", filepath.Join(docs, "secret")},
+		{link + "/../not-yet-created/leaf", filepath.Join(docs, "not-yet-created", "leaf")},
+	}
+	for _, tc := range cases {
+		a, err := g.Assess(tc.path)
+		if err != nil {
+			t.Fatalf("Assess(%q) error: %v", tc.path, err)
+		}
+		if a.Allowed {
+			t.Errorf("Assess(%q) allowed (resolved=%q), want blocked", tc.path, a.Resolved)
+		}
+		if a.Reason != "subtree" {
+			t.Errorf("Assess(%q).Reason = %q, want subtree", tc.path, a.Reason)
+		}
+		if a.Resolved != tc.want {
+			t.Errorf("Assess(%q).Resolved = %q, want %q", tc.path, a.Resolved, tc.want)
+		}
+		if err := g.Check(tc.path); !errors.Is(err, ErrProtectedPath) {
+			t.Errorf("Check(%q) = %v, want ErrProtectedPath", tc.path, err)
+		}
+	}
+
+	// Dangling target: the subdirectory does not exist yet, but ".." must
+	// still resolve through the symlink target into ~/Documents.
+	dangling := filepath.Join(caches, "link-to-missing-sub")
+	mustSymlink(t, filepath.Join(docs, "missing-sub"), dangling)
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{dangling + "/..", docs},
+		{dangling + "/../secret", filepath.Join(docs, "secret")},
+	} {
+		a, err := g.Assess(tc.path)
+		if err != nil {
+			t.Fatalf("Assess(%q) error: %v", tc.path, err)
+		}
+		if a.Allowed || a.Reason != "subtree" {
+			t.Errorf("Assess(%q) = (%+v), want blocked subtree", tc.path, a)
+		}
+		if a.Resolved != tc.want {
+			t.Errorf("Assess(%q).Resolved = %q, want %q", tc.path, a.Resolved, tc.want)
+		}
+		if err := g.Check(tc.path); !errors.Is(err, ErrProtectedPath) {
+			t.Errorf("Check(%q) = %v, want ErrProtectedPath", tc.path, err)
+		}
+	}
+}
+
+func TestPathGuardDotDotInsideSymlinkTarget(t *testing.T) {
+	g, home := newTestGuard(t)
+	caches := filepath.Join(home, "Library", "Caches")
+	docs := filepath.Join(home, "Documents")
+	data := filepath.Join(home, "data")
+	mustMkdirAll(t, caches)
+	mustMkdirAll(t, filepath.Join(docs, "sub"))
+	mustMkdirAll(t, filepath.Join(data, "sub"))
+
+	// other_link points into a protected subtree. POSIX follows other_link
+	// before applying the following "..", so the parent of its target is
+	// ~/Documents rather than the directory containing tricky.
+	other := filepath.Join(caches, "other_link")
+	mustSymlink(t, filepath.Join(docs, "sub"), other)
+	tricky := filepath.Join(caches, "tricky")
+	mustSymlink(t, "other_link/../secret", tricky)
+
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{tricky, filepath.Join(docs, "secret")},
+		{tricky + "/new-leaf", filepath.Join(docs, "secret", "new-leaf")},
+	} {
+		a, err := g.Assess(tc.path)
+		if err != nil {
+			t.Fatalf("Assess(%q) error: %v", tc.path, err)
+		}
+		if a.Allowed {
+			t.Errorf("Assess(%q) allowed (resolved=%q), want blocked", tc.path, a.Resolved)
+		}
+		if a.Reason != "subtree" {
+			t.Errorf("Assess(%q).Reason = %q, want subtree", tc.path, a.Reason)
+		}
+		if a.Resolved != tc.want {
+			t.Errorf("Assess(%q).Resolved = %q, want %q", tc.path, a.Resolved, tc.want)
+		}
+		if err := g.Check(tc.path); !errors.Is(err, ErrProtectedPath) {
+			t.Errorf("Check(%q) = %v, want ErrProtectedPath", tc.path, err)
+		}
+	}
+
+	// Dangling variant: other_missing points at a non-existent path inside
+	// ~/Documents; ".." must still pop that target component and land in
+	// ~/Documents, where the non-existent leaf is blocked.
+	otherMissing := filepath.Join(caches, "other_missing")
+	mustSymlink(t, filepath.Join(docs, "missing-sub"), otherMissing)
+	trickyMissing := filepath.Join(caches, "tricky_missing")
+	mustSymlink(t, "other_missing/../secret", trickyMissing)
+
+	a, err := g.Assess(trickyMissing)
+	if err != nil {
+		t.Fatalf("Assess(tricky_missing) error: %v", err)
+	}
+	if a.Allowed || a.Reason != "subtree" {
+		t.Errorf("Assess(tricky_missing) = (%+v), want blocked subtree", a)
+	}
+	if want := filepath.Join(docs, "secret"); a.Resolved != want {
+		t.Errorf("Assess(tricky_missing).Resolved = %q, want %q", a.Resolved, want)
+	}
+	if err := g.Check(trickyMissing); !errors.Is(err, ErrProtectedPath) {
+		t.Errorf("Check(tricky_missing) = %v, want ErrProtectedPath", err)
+	}
+
+	// Control: the same construct resolving through an allowed symlink stays
+	// allowed and lands on the expected canonical path.
+	dataLink := filepath.Join(caches, "data_link")
+	mustSymlink(t, filepath.Join(data, "sub"), dataLink)
+	allowedLink := filepath.Join(caches, "allowed_tricky")
+	mustSymlink(t, "data_link/../keep.txt", allowedLink)
+	a, err = g.Assess(allowedLink)
+	if err != nil {
+		t.Fatalf("Assess(allowed_tricky) error: %v", err)
+	}
+	if !a.Allowed {
+		t.Errorf("Assess(allowed_tricky) blocked by %s %q, want allowed", a.Reason, a.Matched)
+	}
+	if want := filepath.Join(data, "keep.txt"); a.Resolved != want {
+		t.Errorf("Assess(allowed_tricky).Resolved = %q, want %q", a.Resolved, want)
+	}
+}
+
 func TestPathGuardSymlinkedProtectedDirectory(t *testing.T) {
 	base := t.TempDir()
 	home := filepath.Join(base, "home")

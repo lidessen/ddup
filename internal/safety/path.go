@@ -150,7 +150,7 @@ func NewPathGuard(opts Options) (*PathGuard, error) {
 		if strings.TrimSpace(raw) == "" {
 			return nil, fmt.Errorf("%w: empty entry", ErrInvalidExtra)
 		}
-		expanded, err := expandPath(raw, home)
+		expanded, err := expandPathRaw(raw, home)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %q: %v", ErrInvalidExtra, raw, err)
 		}
@@ -198,7 +198,7 @@ func (g *PathGuard) Assess(path string) (Assessment, error) {
 	if strings.ContainsRune(path, 0) {
 		return Assessment{Requested: path}, fmt.Errorf("%w: contains NUL byte", ErrRelativePath)
 	}
-	expanded, err := expandPath(path, g.home)
+	expanded, err := expandPathRaw(path, g.home)
 	if err != nil {
 		return Assessment{Requested: path}, err
 	}
@@ -242,70 +242,105 @@ func (g *PathGuard) Check(path string) error {
 	return nil
 }
 
-func expandPath(path, home string) (string, error) {
+// expandPathRaw expands ~ / $HOME and returns an absolute path without lexical
+// cleaning. ".." segments are preserved so resolvePath can apply POSIX symlink
+// semantics: a ".." after a symlink refers to the symlink target's parent, not
+// the lexical parent.
+func expandPathRaw(path, home string) (string, error) {
 	p := strings.TrimSpace(path)
 	if p == "" {
 		return "", ErrEmptyPath
 	}
+	var expanded string
 	switch {
-	case p == "~":
-		p = home
+	case p == "~" || p == "$HOME" || p == "${HOME}":
+		expanded = home
 	case strings.HasPrefix(p, "~/"):
-		p = filepath.Join(home, p[2:])
-	case p == "$HOME" || p == "${HOME}":
-		p = home
+		expanded = joinRaw(home, p[2:])
 	case strings.HasPrefix(p, "$HOME/"):
-		p = filepath.Join(home, p[len("$HOME/"):])
+		expanded = joinRaw(home, p[len("$HOME/"):])
 	case strings.HasPrefix(p, "${HOME}/"):
-		p = filepath.Join(home, p[len("${HOME}/"):])
-	case !filepath.IsAbs(p):
+		expanded = joinRaw(home, p[len("${HOME}/"):])
+	default:
+		if !filepath.IsAbs(p) {
+			return "", fmt.Errorf("%w: %q", ErrRelativePath, path)
+		}
+		expanded = p
+	}
+	if !filepath.IsAbs(expanded) {
 		return "", fmt.Errorf("%w: %q", ErrRelativePath, path)
 	}
-	if !filepath.IsAbs(p) {
-		return "", fmt.Errorf("%w: %q", ErrRelativePath, path)
-	}
-	return filepath.Clean(p), nil
+	return expanded, nil
 }
 
-// resolvePath resolves symlinks component by component. Unlike
-// filepath.EvalSymlinks, it follows symlinks even when the final target does
-// not exist yet: a dangling symlink pointing into a protected zone resolves to
-// that protected target instead of being treated as an opaque filename.
-// Non-existent components below the first missing one are appended lexically.
-func resolvePath(path string) (string, error) {
-	return resolvePathHops(filepath.Clean(path), 0)
+// expandPath expands and lexically cleans a path for display/consumers that
+// do not need symlink semantics. Guard evaluation uses expandPathRaw.
+func expandPath(path, home string) (string, error) {
+	expanded, err := expandPathRaw(path, home)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Clean(expanded), nil
 }
 
-func resolvePathHops(path string, hops int) (string, error) {
-	if hops > maxSymlinkHops {
-		return "", fmt.Errorf("%w: exceeded %d hops resolving %q", ErrSymlinkLoop, maxSymlinkHops, path)
-	}
-	path = filepath.Clean(path)
-	volume := filepath.VolumeName(path)
-	sep := string(filepath.Separator)
-	resolved := volume + sep
-	rest := strings.TrimPrefix(path[len(volume):], sep)
+// joinRaw joins prefix and rest with a single separator without cleaning rest.
+func joinRaw(prefix, rest string) string {
 	if rest == "" {
-		return resolved, nil
+		return prefix
 	}
+	if strings.HasSuffix(prefix, string(filepath.Separator)) {
+		return prefix + rest
+	}
+	return prefix + string(filepath.Separator) + rest
+}
 
-	parts := strings.Split(rest, sep)
-	for i, part := range parts {
-		switch part {
+// resolvePath resolves symlinks using strict POSIX component semantics. It
+// walks a queue of raw path segments and follows symlinks via os.Lstat and
+// os.Readlink without ever lexically collapsing ".." ahead of a symlink:
+//
+//   - resolved is always a symlink-free canonical prefix.
+//   - ".." pops one component from resolved (clamped at the root), which is
+//     correct because resolved contains no symlinks.
+//   - A symlink target is split raw and prepended to the queue. Absolute
+//     targets reset resolved to the root; relative targets keep the already
+//     resolved parent directory.
+//
+// Resolution continues through components that do not exist on disk (e.g.
+// dangling symlink targets or not-yet-created leaves), and loops are rejected
+// after maxSymlinkHops reads.
+func resolvePath(path string) (string, error) {
+	if !filepath.IsAbs(path) {
+		return "", fmt.Errorf("%w: %q", ErrRelativePath, path)
+	}
+	sep := string(filepath.Separator)
+	volume := filepath.VolumeName(path)
+	root := volume + sep
+	resolved := root
+
+	queue := strings.Split(strings.TrimPrefix(path[len(volume):], sep), sep)
+	hops := 0
+
+	for len(queue) > 0 {
+		segment := queue[0]
+		queue = queue[1:]
+		switch segment {
 		case "", ".":
 			continue
 		case "..":
-			resolved = filepath.Dir(resolved)
+			if resolved != root {
+				resolved = filepath.Dir(resolved)
+			}
 			continue
 		}
-		candidate := filepath.Join(resolved, part)
+
+		candidate := joinRaw(resolved, segment)
 		info, err := os.Lstat(candidate)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				// Nothing below a missing component can exist, so the rest of
-				// the path is necessarily lexical.
-				tail := append([]string{candidate}, parts[i+1:]...)
-				return filepath.Clean(filepath.Join(tail...)), nil
+				// Missing components cannot be symlinks; continue lexically so
+				// later ".." segments still pop this component correctly.
+				resolved = candidate
+				continue
 			}
 			return "", fmt.Errorf("safety: lstat %q: %w", candidate, err)
 		}
@@ -313,17 +348,25 @@ func resolvePathHops(path string, hops int) (string, error) {
 			resolved = candidate
 			continue
 		}
+
+		hops++
+		if hops > maxSymlinkHops {
+			return "", fmt.Errorf("%w: exceeded %d hops resolving %q", ErrSymlinkLoop, maxSymlinkHops, path)
+		}
 		target, err := os.Readlink(candidate)
 		if err != nil {
 			return "", fmt.Errorf("safety: readlink %q: %w", candidate, err)
 		}
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(resolved, target)
+		targetVolume := filepath.VolumeName(target)
+		if filepath.IsAbs(target) || targetVolume != "" {
+			resolved = targetVolume + sep
+			queue = append(strings.Split(strings.TrimPrefix(target[len(targetVolume):], sep), sep), queue...)
+			continue
 		}
-		next := append([]string{target}, parts[i+1:]...)
-		return resolvePathHops(filepath.Join(next...), hops+1)
+		// Relative target: stay in the already-resolved parent directory.
+		queue = append(strings.Split(target, sep), queue...)
 	}
-	return filepath.Clean(resolved), nil
+	return resolved, nil
 }
 
 // pathVariants returns both the lexical path and, when resolvable, its
