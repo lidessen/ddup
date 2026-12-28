@@ -19,8 +19,11 @@ import (
 
 // commandOrder is the stable list of CLI commands reported by root summaries.
 var commandOrder = []string{
+	"analyze",
+	"apps",
 	"scan",
 	"clean",
+	"uninstall",
 	"upgrade",
 	"registry",
 	"history",
@@ -146,8 +149,11 @@ Trash-first by default, and all executions are audited in ~/.ddup/state.db.`,
 		"Write machine-readable JSON output to stdout")
 
 	root.AddCommand(
+		newAnalyzeCommand(st),
+		newAppsCommand(st),
 		newScanCommand(st),
 		newCleanCommand(st),
+		newUninstallCommand(st),
 		newUpgradeCommand(st),
 		newRegistryCommand(st),
 		newHistoryCommand(st),
@@ -227,7 +233,7 @@ func runRootSummary(st *cliState, asJSON bool) error {
 	}
 	writeLine(w, "state:   %s", summary.StorePath)
 	writeLine(w, "entries: %d (%d cleanup, %d upgrade)", summary.EntryCount, summary.CleanupEntries, summary.UpgradeEntries)
-	writeLine(w, "commands: scan, clean, upgrade, registry, history, migrate, monitor, awake, tui")
+	writeLine(w, "commands: analyze, apps, scan, clean, uninstall, upgrade, registry, history, migrate, monitor, awake, tui")
 	writeLine(w, "run `ddup <command> --help` for details, or `ddup --json` for machine-readable output")
 	return nil
 }

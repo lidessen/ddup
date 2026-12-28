@@ -33,13 +33,15 @@ M6/#2277 and M5/#2267).
 | --- | --- |
 | `internal/primitives` | Implementations of the five generic primitives: `fs`, `git.worktree`, `cmd`, `app.bundle`, `http.release`; Trash-first deletion helpers, bundle/plist inspection, scoped path checks, and diagnostics. |
 | `internal/engine` | Scan → Plan → Execute orchestration, entry selection/filtering, concurrency limits, dry-run planning, risk/confirmation gating, Trash-first execution, audit emission, and TTL scan cache with invalidation. |
-| `internal/registry/embedded` | Built-in Registry YAML descriptors compiled into the binary: 42 entries total — 28 cleanup (`cleanup_system.yaml`, `cleanup_dev.yaml`, `cleanup_containers_ios.yaml`) and 14 upgrades (`upgrades.yaml`). |
+| `internal/registry/embedded` | Built-in Registry YAML descriptors compiled into the binary: 84 entries total — 70 cleanup (`cleanup_system.yaml`, `cleanup_dev.yaml`, `cleanup_containers_ios.yaml`, `cleanup_apps_ai.yaml`) and 14 upgrades (`upgrades.yaml`). |
+| `internal/analyze` | Strictly read-only, mount-safe, APFS/sparse-aware disk usage analyzer with overview hotspots, large-file tracking, project artifact detection, and cleanup registry cross-referencing. |
+| `internal/apps` | Multi-source software inventory, inspection, and safe-by-default uninstaller covering macOS apps (+ leftover discovery), Homebrew casks/formulae (+ reverse deps), developer toolchains (mise, rustup, CoreSimulator runtimes, Android SDK), and CLI tools (npm, uv, pipx, gh, local/go/cargo bins). |
 
 ## M3 — CLI & TUI (implemented)
 
 | Path | Responsibility |
 | --- | --- |
-| `internal/cli` | Cobra + Fang command surface: `scan`, `clean`, `upgrade`, `registry` (`list`, `show`, `validate`, `config-path`, `init`), `history`, `migrate`, `monitor`, `awake`, `tui`; persistent `--json` and `--config`; dry-run-by-default mutation previews; JSON error envelopes. |
+| `internal/cli` | Cobra + Fang command surface: `analyze`, `apps` (`list`, `info`, `uninstall`), `scan`, `clean`, `uninstall`, `upgrade`, `registry` (`list`, `show`, `validate`, `config-path`, `init`), `history`, `migrate`, `monitor`, `awake`, `tui`; persistent `--json` and `--config`; dry-run-by-default mutation previews; JSON error envelopes. |
 | `internal/tui` | Bubble Tea v2 terminal workbench: Overview, Cleanup, Upgrades, Registry, and History tabs; live telemetry, modal confirmation/detail dialogs, fuzzy search, and shared-core integration. |
 
 ## M4 — MyGo macOS App (implemented)
