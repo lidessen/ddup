@@ -13,7 +13,7 @@ import (
 )
 
 func newScanCommand(st *cliState) *cobra.Command {
-	var cleanup, upgrade bool
+	var cleanup, upgrade, showAll, verbose bool
 	var categories, ids []string
 
 	cmd := &cobra.Command{
@@ -65,7 +65,7 @@ permissions are surfaced as explicit diagnostics.`,
 					return err
 				}
 			} else {
-				writeScanHuman(st.out(), out)
+				writeScanHuman(st.out(), out, showAll || len(ids) > 0, verbose)
 			}
 			if scanErr != nil {
 				return reportErr(scanErr)
@@ -78,6 +78,8 @@ permissions are surfaced as explicit diagnostics.`,
 	cmd.Flags().BoolVar(&upgrade, "upgrade", false, "Only scan upgrade entries")
 	cmd.Flags().StringSliceVar(&categories, "category", nil, "Only scan entries in these categories (repeatable or comma-separated)")
 	cmd.Flags().StringSliceVar(&ids, "id", nil, "Only scan these entry IDs (repeatable or comma-separated)")
+	cmd.Flags().BoolVar(&showAll, "all", false, "Include skipped and empty entries in human output")
+	cmd.Flags().BoolVar(&verbose, "verbose", false, "Show every matched file/item without collapsing long lists")
 	return cmd
 }
 
@@ -147,14 +149,14 @@ func filterScanByRisk(report *engine.ScanReport, max safety.Risk) *engine.ScanRe
 	return out
 }
 
-func writeScanHuman(out io.Writer, res scanOutput) {
+const maxCompactItems = 5
+
+func writeScanHuman(out io.Writer, res scanOutput, showAll, verbose bool) {
 	writeLine(out, "scan (%s): %d entries, %d items, %s",
 		res.OS, res.TotalEntries, res.TotalItems, formatBytes(res.TotalBytes))
 	sorted := make([]scanEntryOutput, len(res.Entries))
 	copy(sorted, res.Entries)
 	sort.SliceStable(sorted, func(i, j int) bool {
-		// Scanned entries with reclaimed bytes first, descending by size;
-		// then remaining scanned entries; then skipped/failed.
 		iScanned := sorted[i].Status == engine.ScanStatusScanned
 		jScanned := sorted[j].Status == engine.ScanStatusScanned
 		if iScanned != jScanned {
@@ -165,23 +167,40 @@ func writeScanHuman(out io.Writer, res scanOutput) {
 		}
 		return sorted[i].ID < sorted[j].ID
 	})
+	hiddenSkipped := 0
+	hiddenEmpty := 0
 	for _, e := range sorted {
 		switch e.Status {
 		case engine.ScanStatusScanned:
+			if !showAll && len(e.Items) == 0 && len(e.Diagnostics) == 0 {
+				hiddenEmpty++
+				continue
+			}
 			fda := ""
 			if e.RequiresFDA {
 				fda = ", requires FDA"
 			}
 			writeLine(out, "  [%s] %s — %s (%s/%s/%s%s) %d items, %s",
 				e.Status, e.ID, e.Name, e.Kind, e.Category, e.Risk, fda, len(e.Items), formatBytes(e.TotalBytes))
-			for _, it := range e.Items {
+			limit := len(e.Items)
+			if !verbose && limit > maxCompactItems {
+				limit = maxCompactItems
+			}
+			for _, it := range e.Items[:limit] {
 				versions := ""
 				if it.CurrentVersion != "" || it.LatestVersion != "" {
 					versions = fmt.Sprintf(" (%s -> %s)", it.CurrentVersion, it.LatestVersion)
 				}
 				writeLine(out, "      - %s%s [%s]", it.Target, versions, formatBytes(it.Bytes))
 			}
+			if limit < len(e.Items) {
+				writeLine(out, "      ... and %d more items (pass --verbose to list all)", len(e.Items)-limit)
+			}
 		case engine.ScanStatusSkipped:
+			if !showAll && len(e.Diagnostics) == 0 {
+				hiddenSkipped++
+				continue
+			}
 			writeLine(out, "  [%s] %s — %s: %s", e.Status, e.ID, e.Name, e.SkipReason)
 		default:
 			writeLine(out, "  [%s] %s — %s: %s", e.Status, e.ID, e.Name, e.Error)
@@ -189,6 +208,9 @@ func writeScanHuman(out io.Writer, res scanOutput) {
 		for _, d := range e.Diagnostics {
 			writeLine(out, "      ! [%s] %s: %s", d.Level, d.Code, d.Message)
 		}
+	}
+	if hiddenSkipped > 0 || hiddenEmpty > 0 {
+		writeLine(out, "hidden: %d skipped, %d empty (pass --all to show all)", hiddenSkipped, hiddenEmpty)
 	}
 	if res.Degraded {
 		writeLine(out, "degraded: one or more entries reported diagnostics; see diagnostics above")

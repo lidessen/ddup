@@ -67,6 +67,7 @@ type mutationTab struct {
 
 	categories   []string
 	categoryIdx  int
+	sortMode     int // 0: default (ID), 1: size desc, 2: name, 3: risk
 	searchActive bool
 	searchQuery  string
 
@@ -134,7 +135,7 @@ func (t *mutationTab) KeyHints() string {
 	if t.kind == registry.KindUpgrade {
 		return "space select · a available · enter execute · d info · / search · c category · r scan · ↑↓ move"
 	}
-	return "space select · a safe · enter execute · d info · / search · c category · r scan · p preview · ↑↓ move"
+	return "space select · a safe · enter execute · d info · / search · c category · o sort · r scan · p preview · ↑↓ move"
 }
 
 func (t *mutationTab) setStatus(text string, isErr bool) {
@@ -276,8 +277,43 @@ func (t *mutationTab) visibleEntries() []registry.Entry {
 			}
 			return out[i].ID < out[j].ID
 		})
+	} else {
+		switch t.sortMode {
+		case 1: // size descending
+			sort.SliceStable(out, func(i, j int) bool {
+				bi := t.scannedBytes(out[i].ID)
+				bj := t.scannedBytes(out[j].ID)
+				if bi != bj {
+					return bi > bj
+				}
+				return out[i].ID < out[j].ID
+			})
+		case 2: // alphabetical by name
+			sort.SliceStable(out, func(i, j int) bool {
+				li, lj := strings.ToLower(out[i].Name), strings.ToLower(out[j].Name)
+				if li != lj {
+					return li < lj
+				}
+				return out[i].ID < out[j].ID
+			})
+		case 3: // risk tier ascending (safe -> caution -> destructive)
+			sort.SliceStable(out, func(i, j int) bool {
+				if out[i].Risk.Severity() != out[j].Risk.Severity() {
+					return out[i].Risk.Severity() < out[j].Risk.Severity()
+				}
+				return out[i].ID < out[j].ID
+			})
+		}
 	}
 	return out
+}
+
+func (t *mutationTab) scannedBytes(id string) int64 {
+	es, ok := t.scanFor(id)
+	if !ok || es.Result == nil {
+		return 0
+	}
+	return es.Result.TotalBytes
 }
 
 func (t *mutationTab) entryAtCursor() (registry.Entry, bool) {
@@ -847,6 +883,14 @@ func (t *mutationTab) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 		return nil
 	case "a":
 		t.selectAll()
+		return nil
+	case "o":
+		if t.kind == registry.KindCleanup {
+			t.sortMode = (t.sortMode + 1) % 4
+			labels := []string{"default", "size", "name", "risk"}
+			t.setStatus("Sort order: "+labels[t.sortMode], false)
+			t.resetFilterPosition()
+		}
 		return nil
 	case "enter", "x":
 		return t.beginPlan(false)

@@ -14,14 +14,15 @@ import (
 )
 
 type appsListFlags struct {
-	kinds         []string
-	managers      []string
-	sortBy        string
-	unusedDays    int
-	query         string
-	includeDeps   bool
-	withData      bool
-	topN          int
+	kinds       []string
+	managers    []string
+	sortBy      string
+	unusedDays  int
+	query       string
+	includeDeps bool
+	withData    bool
+	inactive    bool
+	topN        int
 }
 
 type appsUninstallFlags struct {
@@ -72,6 +73,7 @@ func bindAppsListFlags(cmd *cobra.Command, f *appsListFlags) {
 	cmd.Flags().StringVarP(&f.query, "query", "q", "", "Filter items by substring match on name, ID, or bundle ID")
 	cmd.Flags().BoolVar(&f.includeDeps, "all", false, "Include transitive Homebrew dependency formulae")
 	cmd.Flags().BoolVar(&f.withData, "with-data", false, "Include associated ~/Library leftover data sizes for apps and casks")
+	cmd.Flags().BoolVar(&f.inactive, "inactive", false, "Only show inactive/non-running items (useful for spotting old runtimes and unused apps)")
 	cmd.Flags().IntVar(&f.topN, "top", 0, "Maximum number of items to display (0 for all)")
 }
 
@@ -219,6 +221,10 @@ func runAppsList(cmd *cobra.Command, st *cliState, f appsListFlags) error {
 	if err != nil {
 		return err
 	}
+	discoverTop := f.topN
+	if f.inactive {
+		discoverTop = 0
+	}
 	inv, err := apps.Discover(cmd.Context(), apps.DiscoverOptions{
 		HomeDir:       home,
 		Kinds:         kinds,
@@ -228,12 +234,31 @@ func runAppsList(cmd *cobra.Command, st *cliState, f appsListFlags) error {
 		UnusedDays:    f.unusedDays,
 		WithLeftovers: f.withData,
 		SortBy:        f.sortBy,
-		TopN:          f.topN,
+		TopN:          discoverTop,
 		Now:           st.opts.Now,
 		Guard:         guard,
 	})
 	if err != nil {
 		return err
+	}
+	if f.inactive {
+		filtered := make([]apps.SoftwareItem, 0, len(inv.Items))
+		for _, it := range inv.Items {
+			if it.Active || it.Running {
+				continue
+			}
+			filtered = append(filtered, it)
+		}
+		if f.topN > 0 && len(filtered) > f.topN {
+			filtered = filtered[:f.topN]
+		}
+		var totalBytes int64
+		for _, it := range filtered {
+			totalBytes += it.TotalBytes
+		}
+		inv.Items = filtered
+		inv.TotalItems = len(filtered)
+		inv.TotalBytes = totalBytes
 	}
 	if st.jsonOutput {
 		return writeJSON(st.out(), inv)
@@ -310,6 +335,19 @@ func writeAppsListHuman(out io.Writer, inv *apps.Inventory, nowFn func() time.Ti
 	if len(inv.Items) == 0 {
 		writeLine(out, "  (no matching items)")
 		return
+	}
+	counts := make(map[apps.Kind]int)
+	for _, it := range inv.Items {
+		counts[it.Kind]++
+	}
+	var breakdown []string
+	for _, k := range apps.AllKinds {
+		if n := counts[k]; n > 0 {
+			breakdown = append(breakdown, fmt.Sprintf("%d %s", n, k))
+		}
+	}
+	if len(breakdown) > 1 {
+		writeLine(out, "breakdown: %s", strings.Join(breakdown, " · "))
 	}
 	writeLine(out, "")
 	writeLine(out, "  %10s  %-9s  %-12s  %-11s  %-14s  %s",

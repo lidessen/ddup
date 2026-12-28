@@ -58,10 +58,18 @@ Matched cleanup entries from DDUP's registry are surfaced directly.`,
 				}
 			}
 
+			effTop := topN
+			if cmd.Flags().Changed("top") && topN == 0 {
+				effTop = -1
+			}
+			effLarge := largeN
+			if cmd.Flags().Changed("large") && largeN == 0 {
+				effLarge = -1
+			}
 			opts := analyze.Options{
 				HomeDir:         home,
-				TopN:            topN,
-				LargeFileLimit:  largeN,
+				TopN:            effTop,
+				LargeFileLimit:  effLarge,
 				MinBytes:        minBytes,
 				Timeout:         timeout,
 				RegistryEntries: entries,

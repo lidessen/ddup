@@ -50,6 +50,15 @@ func TestAnalyzePathJSONAndHuman(t *testing.T) {
 			t.Errorf("human analyze output missing %q:\n%s", want, human.stdout)
 		}
 	}
+
+	// --large 0 must genuinely suppress the Largest Files section.
+	noLarge := runCLI(t, env.opts("analyze", "--large", "0", root))
+	if noLarge.err != nil {
+		t.Fatalf("analyze --large 0: %v", noLarge.err)
+	}
+	if strings.Contains(noLarge.stdout, "Largest Files:") {
+		t.Errorf("analyze --large 0 still printed Largest Files:\n%s", noLarge.stdout)
+	}
 }
 
 func TestAnalyzeOverviewJSON(t *testing.T) {

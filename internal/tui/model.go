@@ -21,6 +21,8 @@ const (
 	tabUpgrades
 	tabRegistry
 	tabHistory
+	tabDisk
+	tabApps
 	tabCount
 )
 
@@ -30,6 +32,8 @@ var tabTitles = [tabCount]string{
 	"Upgrades",
 	"Registry",
 	"History",
+	"Disk",
+	"Apps",
 }
 
 const (
@@ -89,6 +93,8 @@ func NewModel(ctx context.Context, opts Options) *Model {
 	m.tabs[tabUpgrades] = newMutationTab(ctx, opts, registry.KindUpgrade, exec)
 	m.tabs[tabRegistry] = newRegistryTab(opts)
 	m.tabs[tabHistory] = newHistoryTab(ctx, opts)
+	m.tabs[tabDisk] = newDiskTab(ctx, opts)
+	m.tabs[tabApps] = newAppsTab(ctx, opts, exec)
 	return m
 }
 
@@ -187,6 +193,10 @@ func (m *Model) handleOverviewTick(msg overviewTickMsg) tea.Cmd {
 	return tea.Batch(sample, next)
 }
 
+type activatableTab interface {
+	onActivate() tea.Cmd
+}
+
 func (m *Model) setActiveTab(idx tabID) tea.Cmd {
 	if idx < 0 || idx >= tabCount {
 		return nil
@@ -197,11 +207,19 @@ func (m *Model) setActiveTab(idx tabID) tea.Cmd {
 		m.overviewTickGen++
 		m.overviewTickScheduled = false
 	}
+	var cmds []tea.Cmd
 	if idx == tabOverview && !m.quitting && m.opts.Monitor != nil && !m.overviewTickScheduled {
 		m.overviewTickScheduled = true
-		return m.scheduleOverviewTick()
+		if c := m.scheduleOverviewTick(); c != nil {
+			cmds = append(cmds, c)
+		}
 	}
-	return nil
+	if at, ok := m.tabs[idx].(activatableTab); ok {
+		if c := at.onActivate(); c != nil {
+			cmds = append(cmds, c)
+		}
+	}
+	return tea.Batch(cmds...)
 }
 
 func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
@@ -238,7 +256,7 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, m.setActiveTab((m.activeTab + 1) % tabCount)
 	case "shift+tab":
 		return m, m.setActiveTab((m.activeTab + tabCount - 1) % tabCount)
-	case "1", "2", "3", "4", "5":
+	case "1", "2", "3", "4", "5", "6", "7":
 		idx := tabID(int(key[0] - '1'))
 		if idx >= 0 && idx < tabCount {
 			return m, m.setActiveTab(idx)
@@ -374,7 +392,7 @@ func (m *Model) draw() {
 		if m.dialog != nil {
 			hints = m.dialog.Hints() + " · ctrl+c: quit"
 		} else if m.activeTab >= 0 && int(m.activeTab) < len(m.tabs) && m.tabs[m.activeTab] != nil {
-			hints = m.tabs[m.activeTab].KeyHints() + " · tab/1-5: switch · q: quit"
+			hints = m.tabs[m.activeTab].KeyHints() + " · tab/1-7: switch · q: quit"
 		}
 		drawLine(m.scr, 0, m.height-1, m.width, m.th.muted.Render(truncate(hints, m.width)))
 	}

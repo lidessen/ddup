@@ -19,6 +19,7 @@ type mutationFlags struct {
 	riskRaw    string
 	apply      bool
 	permanent  bool
+	verbose    bool
 }
 
 func newCleanCommand(st *cliState) *cobra.Command {
@@ -42,6 +43,7 @@ Deletions are Trash-first unless --permanent is set.`,
 	cmd.Flags().StringVar(&flags.riskRaw, "risk", "", "Limit planning to entries at or below this risk tier (safe|caution|destructive)")
 	cmd.Flags().BoolVar(&flags.apply, "apply", false, "Execute the plan (default is a dry-run preview with zero mutation)")
 	cmd.Flags().BoolVar(&flags.permanent, "permanent", false, "Disable Trash-first and remove targets permanently")
+	cmd.Flags().BoolVar(&flags.verbose, "verbose", false, "Show every matched item without collapsing long lists")
 	return cmd
 }
 
@@ -64,6 +66,7 @@ audit rows in the state store.`,
 	cmd.Flags().StringSliceVar(&flags.categories, "category", nil, "Only plan entries in these categories (repeatable or comma-separated)")
 	cmd.Flags().StringSliceVar(&flags.ids, "id", nil, "Only plan these entry IDs (repeatable or comma-separated)")
 	cmd.Flags().BoolVar(&flags.apply, "apply", false, "Execute the plan (default is a dry-run preview with zero mutation)")
+	cmd.Flags().BoolVar(&flags.verbose, "verbose", false, "Show every matched item without collapsing long lists")
 	return cmd
 }
 
@@ -140,7 +143,7 @@ func runMutation(ctx context.Context, st *cliState, mode string, kind registry.K
 		if st.jsonOutput {
 			return writeJSON(st.out(), out)
 		}
-		writePlanHuman(st.out(), out)
+		writePlanHuman(st.out(), out, flags.verbose)
 		return nil
 	}
 
@@ -166,7 +169,7 @@ func runMutation(ctx context.Context, st *cliState, mode string, kind registry.K
 	return nil
 }
 
-func writePlanHuman(out io.Writer, res planOutput) {
+func writePlanHuman(out io.Writer, res planOutput, verbose bool) {
 	writeLine(out, "Dry run preview (%s) — no changes have been made.", res.Mode)
 	writeLine(out, "deletion mode: %s | entries: %d executable, %d blocked | items: %d executable, %d blocked | estimated: %s",
 		res.DeletionMode, res.Summary.ExecutableEntries, res.Summary.BlockedEntries,
@@ -188,7 +191,11 @@ func writePlanHuman(out io.Writer, res planOutput) {
 		}
 		writeLine(out, "  [%s] %s — %s (%s, %s, %s, %s, %s)",
 			e.Risk, e.ID, e.Name, e.Kind, e.Category, e.DeletionMode, state, formatBytes(e.EstimatedBytes))
-		for _, it := range e.Items {
+		limit := len(e.Items)
+		if !verbose && limit > maxCompactItems {
+			limit = maxCompactItems
+		}
+		for _, it := range e.Items[:limit] {
 			versions := ""
 			if it.CurrentVersion != "" || it.LatestVersion != "" {
 				versions = fmt.Sprintf(" (%s -> %s)", it.CurrentVersion, it.LatestVersion)
@@ -201,6 +208,9 @@ func writePlanHuman(out io.Writer, res planOutput) {
 			}
 			writeLine(out, "      - %s%s [%s] — %s", it.Target, versions, formatBytes(it.Bytes), flag)
 		}
+		if limit < len(e.Items) {
+			writeLine(out, "      ... and %d more items (pass --verbose to list all)", len(e.Items)-limit)
+		}
 		for _, d := range e.Diagnostics {
 			writeLine(out, "      ! [%s] %s: %s", d.Level, d.Code, d.Message)
 		}
@@ -208,7 +218,11 @@ func writePlanHuman(out io.Writer, res planOutput) {
 	if res.Degraded {
 		writeLine(out, "degraded: one or more entries reported diagnostics")
 	}
-	writeLine(out, "Run with --apply to execute this plan.")
+	if res.Mode == "clean" && res.TrashFirst {
+		writeLine(out, "Run with --apply to execute (Trash-first), or add --permanent to free disk space immediately.")
+	} else {
+		writeLine(out, "Run with --apply to execute this plan.")
+	}
 }
 
 func writeMutationHuman(out io.Writer, res mutationOutput) {

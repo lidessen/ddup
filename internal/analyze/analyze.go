@@ -576,9 +576,13 @@ func normalizeOptions(opts Options) Options {
 	}
 	if opts.TopN == 0 {
 		opts.TopN = defaultTopN
+	} else if opts.TopN < 0 {
+		opts.TopN = 0 // explicitly unlimited
 	}
 	if opts.LargeFileLimit == 0 {
 		opts.LargeFileLimit = defaultLargeFileLimit
+	} else if opts.LargeFileLimit < 0 {
+		opts.LargeFileLimit = 0 // explicitly disabled
 	}
 	if opts.Timeout == 0 {
 		opts.Timeout = defaultTimeout

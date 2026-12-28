@@ -134,7 +134,7 @@ func (d registryDiagnostics) lines() []string {
 func (t *registryTab) Init() tea.Cmd { return nil }
 
 func (t *registryTab) KeyHints() string {
-	return "↑↓ move · enter details · f filter · tab/1-5 switch · q quit"
+	return "↑↓ move · enter details · f filter"
 }
 
 func (t *registryTab) filtered() []registry.Entry {

@@ -58,7 +58,7 @@ func (t *historyTab) loadCmd() tea.Cmd {
 }
 
 func (t *historyTab) KeyHints() string {
-	return "↑↓ move · enter details · r refresh · tab/1-5 switch · q quit"
+	return "↑↓ move · enter details · r refresh"
 }
 
 func (t *historyTab) clamp() {

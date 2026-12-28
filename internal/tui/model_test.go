@@ -17,7 +17,7 @@ import (
 func TestModelRendersFiveTabsAndSwitches(t *testing.T) {
 	m := newTestModel(t, Options{Entries: sampleEntries()})
 	view := plainView(m)
-	for _, tab := range []string{"Overview", "Cleanup", "Upgrades", "Registry", "History"} {
+	for _, tab := range []string{"Overview", "Cleanup", "Upgrades", "Registry", "History", "Disk", "Apps"} {
 		if !strings.Contains(view, tab) {
 			t.Fatalf("view missing tab %q:\n%s", tab, view)
 		}
@@ -65,6 +65,14 @@ func TestModelRendersFiveTabsAndSwitches(t *testing.T) {
 	press(m, "5")
 	if m.activeTab != tabHistory {
 		t.Fatalf("5 -> %v, want History", m.activeTab)
+	}
+	press(m, "6")
+	if m.activeTab != tabDisk {
+		t.Fatalf("6 -> %v, want Disk", m.activeTab)
+	}
+	press(m, "7")
+	if m.activeTab != tabApps {
+		t.Fatalf("7 -> %v, want Apps", m.activeTab)
 	}
 	press(m, "1")
 	if m.activeTab != tabOverview {
@@ -375,7 +383,7 @@ func TestModelDialogRouting(t *testing.T) {
 func TestModelKeyHintsFollowActiveTabAndDialog(t *testing.T) {
 	m := newTestModel(t, Options{Entries: sampleEntries()})
 	overview := plainView(m)
-	if !strings.Contains(overview, "keep awake") || !strings.Contains(overview, "tab/1-5: switch") {
+	if !strings.Contains(overview, "keep awake") || !strings.Contains(overview, "tab/1-7: switch") {
 		t.Fatalf("overview hints missing:\n%s", overview)
 	}
 	press(m, "2")
