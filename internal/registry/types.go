@@ -184,6 +184,12 @@ type CmdProbeSpec struct {
 	LatestField string `yaml:"latest_field,omitempty" toml:"latest_field,omitempty"`
 	// SizeField is the optional size field reported by the probe.
 	SizeField string `yaml:"size_field,omitempty" toml:"size_field,omitempty"`
+	// FilterField and FilterValue optionally filter JSON probe records so only
+	// objects where FilterField equals FilterValue (case-insensitively) are kept.
+	FilterField string `yaml:"filter_field,omitempty" toml:"filter_field,omitempty"`
+	FilterValue string `yaml:"filter_value,omitempty" toml:"filter_value,omitempty"`
+	// SkipZeroSize omits parsed records whose reported size is 0 bytes.
+	SkipZeroSize bool `yaml:"skip_zero_size,omitempty" toml:"skip_zero_size,omitempty"`
 	// AllowNonZeroExit accepts non-zero exit codes from tools that use them
 	// to report "outdated found" (for example npm outdated).
 	AllowNonZeroExit bool `yaml:"allow_non_zero_exit,omitempty" toml:"allow_non_zero_exit,omitempty"`

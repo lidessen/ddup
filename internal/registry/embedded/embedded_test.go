@@ -488,7 +488,7 @@ func TestBuiltinCleanupSemantics(t *testing.T) {
 		{"yarn-cache", []string{"~/Library/Caches/Yarn"}, nil, registry.RiskSafe, false, false, true},
 		{"cargo-cache", []string{"~/.cargo/registry/cache", "~/.cargo/git/checkouts"}, nil, registry.RiskSafe, false, false, true},
 		{"pip-cache", []string{"~/Library/Caches/pip"}, nil, registry.RiskSafe, false, false, true},
-		{"uv-cache", []string{"~/Library/Caches/uv"}, nil, registry.RiskSafe, false, false, true},
+		{"uv-cache", []string{"~/Library/Caches/uv", "~/.cache/uv"}, nil, registry.RiskSafe, false, false, true},
 		{"cocoapods-cache", []string{"~/Library/Caches/CocoaPods"}, nil, registry.RiskSafe, false, false, true},
 		{"gradle-cache", []string{"~/.gradle/caches"}, nil, registry.RiskCaution, false, false, true},
 		{"xcode-derived-data", []string{"~/Library/Developer/Xcode/DerivedData"}, nil, registry.RiskSafe, true, false, true},
@@ -539,6 +539,9 @@ func TestBuiltinCleanupSemantics(t *testing.T) {
 	}{
 		{"docker-build-cache", registry.RiskCaution, "docker", []string{"system", "df", "--format", "{{json .}}"}, "json", "docker", []string{"builder", "prune", "-f"}},
 		{"docker-dangling-images", registry.RiskSafe, "docker", []string{"images", "-f", "dangling=true", "--format", "{{json .}}"}, "json", "docker", []string{"image", "prune", "-f"}},
+		{"docker-stopped-containers", registry.RiskCaution, "docker", []string{"system", "df", "--format", "{{json .}}"}, "json", "docker", []string{"container", "prune", "-f"}},
+		{"docker-unused-images", registry.RiskCaution, "docker", []string{"system", "df", "--format", "{{json .}}"}, "json", "docker", []string{"image", "prune", "-a", "-f"}},
+		{"docker-unused-volumes", registry.RiskDestructive, "docker", []string{"system", "df", "--format", "{{json .}}"}, "json", "docker", []string{"volume", "prune", "-a", "-f"}},
 		{"podman-prune", registry.RiskCaution, "podman", []string{"system", "df", "--format", "json"}, "json", "podman", []string{"system", "prune", "-f"}},
 		{"coresimulator-unavailable", registry.RiskSafe, "xcrun", []string{"simctl", "list", "devices", "unavailable", "-j"}, "json", "xcrun", []string{"simctl", "delete", "unavailable"}},
 	}

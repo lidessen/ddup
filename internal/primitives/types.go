@@ -150,6 +150,7 @@ type Command struct {
 	Name string
 	Args []string
 	Dir  string
+	Env  []string
 }
 
 // ExecOutput captures a finished command's output and exit code.

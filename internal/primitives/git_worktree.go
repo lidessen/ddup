@@ -591,11 +591,17 @@ func (p *gitWorktreePrimitive) Scan(ctx context.Context, entry registry.Entry) (
 				})
 			}
 
+			var wtBytes int64
+			if !prunable && inspectErr == nil {
+				wtBytes = worktreeDirSize(ctx, wt.Path)
+			}
+
 			res.Items = append(res.Items, Item{
 				ID:          wt.Path,
 				Title:       filepath.Base(wt.Path),
 				Target:      wt.Path,
 				Kind:        entry.Kind,
+				Bytes:       wtBytes,
 				ModTime:     modTime,
 				Reason:      strings.Join(reasons, ","),
 				Blocked:     blocked,
@@ -625,6 +631,35 @@ func sameCleanPath(a, b string) bool {
 		return false
 	}
 	return filepath.Clean(a) == filepath.Clean(b)
+}
+
+// worktreeDirSize estimates the recursive byte size of a linked worktree
+// checkout without following symlinks.
+func worktreeDirSize(ctx context.Context, root string) int64 {
+	var total int64
+	_ = filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			if d != nil && d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		info, infoErr := d.Info()
+		if infoErr != nil {
+			return nil
+		}
+		if info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
 }
 
 func (p *gitWorktreePrimitive) resolveRepoForWorktree(ctx context.Context, wtPath string) (string, error) {

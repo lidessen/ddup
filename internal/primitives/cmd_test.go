@@ -930,3 +930,71 @@ func TestCmdExecuteCancellationReturnsCompletedResults(t *testing.T) {
 		t.Errorf("runner calls = %d, want 1", got)
 	}
 }
+
+func TestCmdProbeFilterFieldAndSkipZeroSize(t *testing.T) {
+	ndjson := strings.Join([]string{
+		`{"Type":"Images","Size":"5.781GB","Reclaimable":"5.756GB (99%)"}`,
+		`{"Type":"Containers","Size":"98.86MB","Reclaimable":"0B"}`,
+		`{"Type":"Local Volumes","Size":"98.17GB","Reclaimable":"37.14GB (37%)"}`,
+		`{"Type":"Build Cache","Size":"8.009GB","Reclaimable":"8.009GB"}`,
+	}, "\n")
+
+	runner := &fakeRunner{
+		run: func(_ context.Context, _ Command) (ExecOutput, error) {
+			return ExecOutput{Stdout: []byte(ndjson)}, nil
+		},
+	}
+	set, err := NewSet(Dependencies{HomeDir: t.TempDir(), ExecRunner: runner})
+	if err != nil {
+		t.Fatalf("NewSet: %v", err)
+	}
+	prim, err := set.Get(registry.PrimitiveCmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	buildEntry := registry.Entry{
+		ID:   "docker-build-cache",
+		Name: "Docker Build Cache",
+		Kind: registry.KindCleanup,
+		Primitive: registry.PrimitiveSpec{
+			Type: registry.PrimitiveCmd,
+			Cmd: &registry.CmdSpec{
+				Probe: &registry.CmdProbeSpec{
+					Command:      "docker",
+					Args:         []string{"system", "df", "--format", "{{json .}}"},
+					Parser:       "json",
+					SizeField:    "Reclaimable",
+					FilterField:  "Type",
+					FilterValue:  "Build Cache",
+					SkipZeroSize: true,
+				},
+				Run: &registry.CmdRunSpec{
+					Command: "docker",
+					Args:    []string{"builder", "prune", "-f"},
+				},
+			},
+		},
+	}
+	res, err := prim.Scan(context.Background(), buildEntry)
+	if err != nil {
+		t.Fatalf("Scan(build-cache): %v", err)
+	}
+	if len(res.Items) != 1 || res.Items[0].ID != "Build Cache" || res.TotalBytes != 8_009_000_000 {
+		t.Fatalf("unexpected build-cache scan: %+v", res)
+	}
+
+	// Containers row has Reclaimable "0B" and SkipZeroSize=true -> 0 items.
+	zeroEntry := buildEntry
+	zeroEntry.ID = "docker-stopped-containers"
+	zeroProbe := *buildEntry.Primitive.Cmd.Probe
+	zeroProbe.FilterValue = "Containers"
+	zeroEntry.Primitive.Cmd = &registry.CmdSpec{Probe: &zeroProbe, Run: buildEntry.Primitive.Cmd.Run}
+	zeroRes, err := prim.Scan(context.Background(), zeroEntry)
+	if err != nil {
+		t.Fatalf("Scan(containers): %v", err)
+	}
+	if len(zeroRes.Items) != 0 || zeroRes.TotalBytes != 0 {
+		t.Fatalf("expected 0 items when Reclaimable is 0B, got %+v", zeroRes)
+	}
+}

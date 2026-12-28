@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"sort"
 
 	"github.com/spf13/cobra"
 
@@ -167,18 +168,26 @@ func runMutation(ctx context.Context, st *cliState, mode string, kind registry.K
 
 func writePlanHuman(out io.Writer, res planOutput) {
 	writeLine(out, "Dry run preview (%s) — no changes have been made.", res.Mode)
-	writeLine(out, "deletion mode: %s | entries: %d executable, %d blocked | items: %d executable, %d blocked | estimated: %d bytes",
+	writeLine(out, "deletion mode: %s | entries: %d executable, %d blocked | items: %d executable, %d blocked | estimated: %s",
 		res.DeletionMode, res.Summary.ExecutableEntries, res.Summary.BlockedEntries,
-		res.Summary.ExecutableItems, res.Summary.BlockedItems, res.Summary.EstimatedBytes)
-	for _, e := range res.Entries {
+		res.Summary.ExecutableItems, res.Summary.BlockedItems, formatBytes(res.Summary.EstimatedBytes))
+	sorted := make([]planEntryOutput, len(res.Entries))
+	copy(sorted, res.Entries)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		if sorted[i].EstimatedBytes != sorted[j].EstimatedBytes {
+			return sorted[i].EstimatedBytes > sorted[j].EstimatedBytes
+		}
+		return sorted[i].ID < sorted[j].ID
+	})
+	for _, e := range sorted {
 		state := "allowed"
 		if !e.Allowed {
 			state = "blocked: " + e.BlockedReason
 		} else if e.RequiresConfirmation && !e.Confirmed {
 			state = "allowed (requires confirmation)"
 		}
-		writeLine(out, "  [%s] %s — %s (%s, %s, %s, %s)",
-			e.Risk, e.ID, e.Name, e.Kind, e.Category, e.DeletionMode, state)
+		writeLine(out, "  [%s] %s — %s (%s, %s, %s, %s, %s)",
+			e.Risk, e.ID, e.Name, e.Kind, e.Category, e.DeletionMode, state, formatBytes(e.EstimatedBytes))
 		for _, it := range e.Items {
 			versions := ""
 			if it.CurrentVersion != "" || it.LatestVersion != "" {
@@ -190,7 +199,7 @@ func writePlanHuman(out io.Writer, res planOutput) {
 			} else if it.Blocked {
 				flag = "blocked: " + it.BlockReason
 			}
-			writeLine(out, "      - %s%s [%d bytes] — %s", it.Target, versions, it.Bytes, flag)
+			writeLine(out, "      - %s%s [%s] — %s", it.Target, versions, formatBytes(it.Bytes), flag)
 		}
 		for _, d := range e.Diagnostics {
 			writeLine(out, "      ! [%s] %s: %s", d.Level, d.Code, d.Message)
@@ -203,8 +212,8 @@ func writePlanHuman(out io.Writer, res planOutput) {
 }
 
 func writeMutationHuman(out io.Writer, res mutationOutput) {
-	writeLine(out, "Executed %s: %d entries, %d audit records, %d bytes reclaimed (deletion mode: %s).",
-		res.Mode, len(res.Entries), res.AuditRecords, res.BytesReclaimed, res.DeletionMode)
+	writeLine(out, "Executed %s: %d entries, %d audit records, %s reclaimed (deletion mode: %s).",
+		res.Mode, len(res.Entries), res.AuditRecords, formatBytes(res.BytesReclaimed), res.DeletionMode)
 	for _, e := range res.Entries {
 		writeLine(out, "  [%s] %s — %s: %s", e.Risk, e.ID, e.Name, e.Status)
 		if e.Reason != "" {
@@ -216,7 +225,7 @@ func writeMutationHuman(out io.Writer, res mutationOutput) {
 		for _, r := range e.Results {
 			line := fmt.Sprintf("      - %s: %s %s", r.Target, r.Action, r.Status)
 			if r.BytesReclaimed > 0 {
-				line += fmt.Sprintf(" (%d bytes)", r.BytesReclaimed)
+				line += fmt.Sprintf(" (%s)", formatBytes(r.BytesReclaimed))
 			}
 			if r.TrashPath != "" {
 				line += " -> " + r.TrashPath

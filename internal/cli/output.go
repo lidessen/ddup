@@ -543,6 +543,9 @@ type cmdProbeSpecOutput struct {
 	CurrentField     string   `json:"current_field,omitempty"`
 	LatestField      string   `json:"latest_field,omitempty"`
 	SizeField        string   `json:"size_field,omitempty"`
+	FilterField      string   `json:"filter_field,omitempty"`
+	FilterValue      string   `json:"filter_value,omitempty"`
+	SkipZeroSize     bool     `json:"skip_zero_size,omitempty"`
 	AllowNonZeroExit bool     `json:"allow_non_zero_exit"`
 }
 
@@ -687,6 +690,9 @@ func toPrimitiveSpecOutput(p registry.PrimitiveSpec) primitiveSpecOutput {
 				CurrentField:     s.Probe.CurrentField,
 				LatestField:      s.Probe.LatestField,
 				SizeField:        s.Probe.SizeField,
+				FilterField:      s.Probe.FilterField,
+				FilterValue:      s.Probe.FilterValue,
+				SkipZeroSize:     s.Probe.SkipZeroSize,
 				AllowNonZeroExit: s.Probe.AllowNonZeroExit,
 			}
 		}

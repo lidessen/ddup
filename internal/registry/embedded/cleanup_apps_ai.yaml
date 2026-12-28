@@ -1,0 +1,355 @@
+# Built-in browser, desktop app, and AI coding tool cleanup descriptors.
+# Inspired by real-world macOS developer disk hogs (Mole + community reports).
+version: 1
+entries:
+  - id: chrome-cache
+    name: Google Chrome Cache
+    description: Trash Google Chrome HTTP and media caches in ~/Library/Caches/Google/Chrome.
+    kind: cleanup
+    category: browsers
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin]
+    tags: [chrome, browser, cache]
+    requires_fda: false
+    notes: Preserves profiles, cookies, bookmarks, and extensions; clears regenerable cache only.
+    detect:
+      paths: [~/Library/Caches/Google/Chrome]
+    primitive:
+      type: fs
+      fs:
+        paths: [~/Library/Caches/Google/Chrome]
+        action: trash
+
+  - id: chrome-on-device-ai-model
+    name: Chrome On-Device AI Model Weights
+    description: Trash Chrome's OptGuideOnDeviceModel weights (~4 GB) in Application Support.
+    kind: cleanup
+    category: browsers
+    risk: caution
+    enabled_by_default: false
+    platforms: [darwin]
+    tags: [chrome, browser, ai, model]
+    requires_fda: false
+    notes: Chrome downloads a multi-gigabyte local Gemini Nano model here; Chrome may re-download it if on-device AI features remain enabled.
+    detect:
+      paths: [~/Library/Application Support/Google/Chrome/OptGuideOnDeviceModel]
+    primitive:
+      type: fs
+      fs:
+        paths: [~/Library/Application Support/Google/Chrome/OptGuideOnDeviceModel]
+        action: trash
+        include_dirs: true
+
+  - id: firefox-cache
+    name: Firefox Cache
+    description: Trash Mozilla Firefox caches in ~/Library/Caches/Firefox.
+    kind: cleanup
+    category: browsers
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin]
+    tags: [firefox, browser, cache]
+    requires_fda: false
+    notes: Preserves profiles, bookmarks, and cookies.
+    detect:
+      paths: [~/Library/Caches/Firefox]
+    primitive:
+      type: fs
+      fs:
+        paths: [~/Library/Caches/Firefox]
+        action: trash
+
+  - id: arc-browser-cache
+    name: Arc Browser Cache
+    description: Trash Arc browser caches in ~/Library/Caches/company.thebrowser.Browser.
+    kind: cleanup
+    category: browsers
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin]
+    tags: [arc, browser, cache]
+    requires_fda: false
+    notes: Preserves spaces, tabs, and profiles.
+    detect:
+      paths: [~/Library/Caches/company.thebrowser.Browser]
+    primitive:
+      type: fs
+      fs:
+        paths: [~/Library/Caches/company.thebrowser.Browser]
+        action: trash
+
+  - id: zoom-cache
+    name: Zoom Cache
+    description: Trash Zoom desktop caches in ~/Library/Caches/us.zoom.xos.
+    kind: cleanup
+    category: apps
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin]
+    tags: [zoom, app, cache]
+    requires_fda: false
+    notes: Regenerated automatically by Zoom.
+    detect:
+      paths: [~/Library/Caches/us.zoom.xos]
+    primitive:
+      type: fs
+      fs:
+        paths: [~/Library/Caches/us.zoom.xos]
+        action: trash
+
+  - id: cursor-cached-data
+    name: Cursor Editor Caches
+    description: Trash Cursor Electron V8, GPU, and web caches (preserves settings and extensions).
+    kind: cleanup
+    category: ai-tools
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin]
+    tags: [cursor, ide, ai, cache]
+    requires_fda: false
+    notes: Clears CachedData, Cache, Code Cache, and GPUCache while leaving User settings, sessions, and extensions untouched.
+    detect:
+      paths:
+        - ~/Library/Application Support/Cursor/CachedData
+        - ~/Library/Application Support/Cursor/Cache
+        - ~/Library/Application Support/Cursor/Code Cache
+        - ~/Library/Application Support/Cursor/GPUCache
+    primitive:
+      type: fs
+      fs:
+        paths:
+          - ~/Library/Application Support/Cursor/CachedData
+          - ~/Library/Application Support/Cursor/Cache
+          - ~/Library/Application Support/Cursor/Code Cache
+          - ~/Library/Application Support/Cursor/GPUCache
+        action: trash
+
+  - id: cursor-codebase-snapshots
+    name: Cursor Codebase Snapshots
+    description: Trash Cursor's local Git/codebase indexing snapshots in Application Support.
+    kind: cleanup
+    category: ai-tools
+    risk: caution
+    enabled_by_default: false
+    platforms: [darwin]
+    tags: [cursor, ide, ai, snapshots]
+    requires_fda: false
+    notes: Can accumulate multi-gigabyte staging packfiles; Cursor rebuilds codebase indexes on demand.
+    detect:
+      paths: [~/Library/Application Support/Cursor/snapshots/codebases]
+    primitive:
+      type: fs
+      fs:
+        paths: [~/Library/Application Support/Cursor/snapshots/codebases]
+        action: trash
+        include_dirs: true
+
+  - id: vscode-cached-data
+    name: VS Code Caches
+    description: Trash VS Code Electron V8, GPU, and web caches (preserves settings and extensions).
+    kind: cleanup
+    category: dev-caches
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin]
+    tags: [vscode, ide, cache]
+    requires_fda: false
+    notes: Clears CachedData, Cache, Code Cache, and GPUCache.
+    detect:
+      paths:
+        - ~/Library/Application Support/Code/CachedData
+        - ~/Library/Application Support/Code/Cache
+        - ~/Library/Application Support/Code/Code Cache
+        - ~/Library/Application Support/Code/GPUCache
+    primitive:
+      type: fs
+      fs:
+        paths:
+          - ~/Library/Application Support/Code/CachedData
+          - ~/Library/Application Support/Code/Cache
+          - ~/Library/Application Support/Code/Code Cache
+          - ~/Library/Application Support/Code/GPUCache
+        action: trash
+
+  - id: codex-cache
+    name: Codex Caches & Temp Files
+    description: Trash Codex desktop/CLI caches and temporary files (preserves sessions and history).
+    kind: cleanup
+    category: ai-tools
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin]
+    tags: [codex, ai, cache]
+    requires_fda: false
+    notes: Preserves ~/.codex/sessions and SQLite history; clears ~/Library/Caches/Codex, ~/.codex/cache, and ~/.codex/.tmp.
+    detect:
+      paths:
+        - ~/Library/Caches/Codex
+        - ~/.codex/cache
+        - ~/.codex/.tmp
+    primitive:
+      type: fs
+      fs:
+        paths:
+          - ~/Library/Caches/Codex
+          - ~/.codex/cache
+          - ~/.codex/.tmp
+        action: trash
+
+  - id: codex-runtimes-cache
+    name: Codex Runtimes Cache
+    description: Trash cached Codex runtime images in ~/.cache/codex-runtimes.
+    kind: cleanup
+    category: ai-tools
+    risk: caution
+    enabled_by_default: false
+    platforms: [darwin, linux]
+    tags: [codex, ai, runtimes, cache]
+    requires_fda: false
+    notes: Re-downloaded by Codex on demand when needed.
+    detect:
+      paths: [~/.cache/codex-runtimes]
+    primitive:
+      type: fs
+      fs:
+        paths: [~/.cache/codex-runtimes]
+        action: trash
+
+  - id: claude-desktop-cache
+    name: Claude Desktop Caches
+    description: Trash Claude Desktop Electron and web caches.
+    kind: cleanup
+    category: ai-tools
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin]
+    tags: [claude, ai, cache]
+    requires_fda: false
+    notes: Preserves login state and settings; clears regenerable Electron caches only.
+    detect:
+      paths:
+        - ~/Library/Caches/com.anthropic.claudefordesktop
+        - ~/Library/Application Support/Claude/Cache
+        - ~/Library/Application Support/Claude/Code Cache
+        - ~/Library/Application Support/Claude/GPUCache
+    primitive:
+      type: fs
+      fs:
+        paths:
+          - ~/Library/Caches/com.anthropic.claudefordesktop
+          - ~/Library/Application Support/Claude/Cache
+          - ~/Library/Application Support/Claude/Code Cache
+          - ~/Library/Application Support/Claude/GPUCache
+        action: trash
+
+  - id: slack-cache
+    name: Slack Desktop Caches
+    description: Trash Slack Electron web, code, and service worker caches.
+    kind: cleanup
+    category: apps
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin]
+    tags: [slack, app, cache]
+    requires_fda: false
+    notes: Preserves workspaces and authentication.
+    detect:
+      paths:
+        - ~/Library/Application Support/Slack/Cache
+        - ~/Library/Application Support/Slack/Code Cache
+        - ~/Library/Application Support/Slack/Service Worker/CacheStorage
+    primitive:
+      type: fs
+      fs:
+        paths:
+          - ~/Library/Application Support/Slack/Cache
+          - ~/Library/Application Support/Slack/Code Cache
+          - ~/Library/Application Support/Slack/Service Worker/CacheStorage
+        action: trash
+
+  - id: discord-cache
+    name: Discord Caches
+    description: Trash Discord Electron web, code, and GPU caches.
+    kind: cleanup
+    category: apps
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin]
+    tags: [discord, app, cache]
+    requires_fda: false
+    notes: Preserves account login and preferences.
+    detect:
+      paths:
+        - ~/Library/Application Support/discord/Cache
+        - ~/Library/Application Support/discord/Code Cache
+        - ~/Library/Application Support/discord/GPUCache
+    primitive:
+      type: fs
+      fs:
+        paths:
+          - ~/Library/Application Support/discord/Cache
+          - ~/Library/Application Support/discord/Code Cache
+          - ~/Library/Application Support/discord/GPUCache
+        action: trash
+
+  - id: spotify-cache
+    name: Spotify Audio & App Cache
+    description: Trash Spotify persistent audio and HTTP caches.
+    kind: cleanup
+    category: apps
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin]
+    tags: [spotify, app, cache]
+    requires_fda: false
+    notes: Streaming caches regenerate automatically.
+    detect:
+      paths:
+        - ~/Library/Application Support/Spotify/PersistentCache
+        - ~/Library/Caches/com.spotify.client
+    primitive:
+      type: fs
+      fs:
+        paths:
+          - ~/Library/Application Support/Spotify/PersistentCache
+          - ~/Library/Caches/com.spotify.client
+        action: trash
+
+  - id: figma-cache
+    name: Figma Desktop Cache
+    description: Trash Figma Desktop caches in ~/Library/Caches/com.figma.Desktop.
+    kind: cleanup
+    category: apps
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin]
+    tags: [figma, design, app, cache]
+    requires_fda: false
+    notes: Preserves Figma login and settings.
+    detect:
+      paths: [~/Library/Caches/com.figma.Desktop]
+    primitive:
+      type: fs
+      fs:
+        paths: [~/Library/Caches/com.figma.Desktop]
+        action: trash
+
+  - id: zed-cache
+    name: Zed Editor Cache
+    description: Trash Zed editor caches in ~/Library/Caches/dev.zed.Zed.
+    kind: cleanup
+    category: dev-caches
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin]
+    tags: [zed, ide, cache]
+    requires_fda: false
+    notes: Regenerated automatically by Zed.
+    detect:
+      paths: [~/Library/Caches/dev.zed.Zed]
+    primitive:
+      type: fs
+      fs:
+        paths: [~/Library/Caches/dev.zed.Zed]
+        action: trash

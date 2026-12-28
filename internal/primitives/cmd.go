@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -199,7 +201,7 @@ func (p *cmdPrimitive) scanProbe(ctx context.Context, entry registry.Entry, spec
 
 	tctx, cancel := withTimeout(ctx, probe.TimeoutSeconds, defaultProbeTimeout)
 	defer cancel()
-	out, runErr := runDirect(tctx, p.deps.ExecRunner, Command{Name: probe.Command, Args: probe.Args, Dir: workdir})
+	out, runErr := runWithXcrunFallback(tctx, p.deps.ExecRunner, Command{Name: probe.Command, Args: probe.Args, Dir: workdir})
 	if runErr != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -234,6 +236,29 @@ func (p *cmdPrimitive) scanProbe(ctx context.Context, entry registry.Entry, spec
 	res.Items = items
 	res.TotalBytes = totalItemBytes(items)
 	return res, nil
+}
+
+// runWithXcrunFallback runs cmd directly and, on macOS when `xcrun simctl ...`
+// fails because xcode-select points to Command Line Tools instead of Xcode.app,
+// retries once with DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer.
+func runWithXcrunFallback(ctx context.Context, runner ExecRunner, cmd Command) (ExecOutput, error) {
+	out, err := runDirect(ctx, runner, cmd)
+	if err == nil || runtime.GOOS != "darwin" {
+		return out, err
+	}
+	if filepath.Base(cmd.Name) != "xcrun" || len(cmd.Args) == 0 || cmd.Args[0] != "simctl" {
+		return out, err
+	}
+	if os.Getenv("DEVELOPER_DIR") != "" {
+		return out, err
+	}
+	const xcodeDevDir = "/Applications/Xcode.app/Contents/Developer"
+	if _, statErr := os.Stat(filepath.Join(xcodeDevDir, "usr", "bin", "simctl")); statErr != nil {
+		return out, err
+	}
+	retry := cmd
+	retry.Env = append(append([]string(nil), cmd.Env...), "DEVELOPER_DIR="+xcodeDevDir)
+	return runDirect(ctx, runner, retry)
 }
 
 func probeTimeout(seconds int) string {
@@ -534,7 +559,16 @@ func recordsFromJSONValue(v any, probe *registry.CmdProbeSpec, fallbackName stri
 		return out, nil
 	case map[string]any:
 		if isSingleJSONRecord(tv, probe) {
-			return []probeRecord{recordFromJSONMap(tv, probe, fallbackName)}, nil
+			if probe.FilterField != "" {
+				if !strings.EqualFold(jsonFieldString(tv, probe.FilterField), probe.FilterValue) {
+					return nil, nil
+				}
+			}
+			rec := recordFromJSONMap(tv, probe, fallbackName)
+			if probe.SkipZeroSize && rec.Size <= 0 {
+				return nil, nil
+			}
+			return []probeRecord{rec}, nil
 		}
 		var out []probeRecord
 		for _, k := range sortedKeys(tv) {
@@ -904,12 +938,12 @@ func (p *cmdPrimitive) Execute(ctx context.Context, entry registry.Entry, items 
 	}
 
 	if plan.perItem {
-		return p.executePerItem(ctx, plan, items, opts, res, addDiag)
+		return p.executePerItem(ctx, entry, plan, items, opts, res, addDiag)
 	}
-	return p.executeBatch(ctx, plan, items, opts, res, addDiag)
+	return p.executeBatch(ctx, entry, plan, items, opts, res, addDiag)
 }
 
-func (p *cmdPrimitive) executePerItem(ctx context.Context, plan cmdRunPlan, items []Item, opts ExecuteOptions, res *ExecuteResult, addDiag func(Diagnostic)) (*ExecuteResult, error) {
+func (p *cmdPrimitive) executePerItem(ctx context.Context, entry registry.Entry, plan cmdRunPlan, items []Item, opts ExecuteOptions, res *ExecuteResult, addDiag func(Diagnostic)) (*ExecuteResult, error) {
 	for _, it := range items {
 		if err := ctx.Err(); err != nil {
 			// Completed runs are never discarded: return them with the
@@ -940,14 +974,14 @@ func (p *cmdPrimitive) executePerItem(ctx context.Context, plan cmdRunPlan, item
 			})
 			continue
 		}
-		r := p.runOnce(ctx, plan, args, it, addDiag)
+		r := p.runOnce(ctx, entry, plan, args, it, addDiag)
 		res.Results = append(res.Results, r)
 		res.BytesReclaimed += r.BytesReclaimed
 	}
 	return res, nil
 }
 
-func (p *cmdPrimitive) executeBatch(ctx context.Context, plan cmdRunPlan, items []Item, opts ExecuteOptions, res *ExecuteResult, addDiag func(Diagnostic)) (*ExecuteResult, error) {
+func (p *cmdPrimitive) executeBatch(ctx context.Context, entry registry.Entry, plan cmdRunPlan, items []Item, opts ExecuteOptions, res *ExecuteResult, addDiag func(Diagnostic)) (*ExecuteResult, error) {
 	selected := false
 	for _, it := range items {
 		if isSelected(it, opts) {
@@ -980,7 +1014,7 @@ func (p *cmdPrimitive) executeBatch(ctx context.Context, plan cmdRunPlan, items 
 
 	tctx, cancel := withTimeout(ctx, plan.timeoutSeconds, 0)
 	defer cancel()
-	out, runErr := runDirect(tctx, p.deps.ExecRunner, Command{Name: plan.command, Args: plan.args, Dir: plan.workdir})
+	out, runErr := runWithXcrunFallback(tctx, p.deps.ExecRunner, Command{Name: plan.command, Args: plan.args, Dir: plan.workdir})
 	status := StatusOK
 	errMsg := ""
 	output := combineOutput(out)
@@ -1004,12 +1038,18 @@ func (p *cmdPrimitive) executeBatch(ctx context.Context, plan cmdRunPlan, items 
 			res.Results = append(res.Results, skippedResult(it, ActionRun))
 			continue
 		}
+		var reclaimed int64
+		if status == StatusOK && entry.Kind == registry.KindCleanup && it.Bytes > 0 {
+			reclaimed = it.Bytes
+			res.BytesReclaimed += reclaimed
+		}
 		res.Results = append(res.Results, ItemResult{
-			Item:   it,
-			Action: ActionRun,
-			Status: status,
-			Output: output,
-			Error:  errMsg,
+			Item:           it,
+			Action:         ActionRun,
+			Status:         status,
+			BytesReclaimed: reclaimed,
+			Output:         output,
+			Error:          errMsg,
 		})
 	}
 	return res, nil
@@ -1022,14 +1062,17 @@ func planTimeout(seconds int) string {
 	return "deadline"
 }
 
-func (p *cmdPrimitive) runOnce(ctx context.Context, plan cmdRunPlan, args []string, it Item, addDiag func(Diagnostic)) ItemResult {
+func (p *cmdPrimitive) runOnce(ctx context.Context, entry registry.Entry, plan cmdRunPlan, args []string, it Item, addDiag func(Diagnostic)) ItemResult {
 	r := ItemResult{Item: it, Action: ActionRun}
 	tctx, cancel := withTimeout(ctx, plan.timeoutSeconds, 0)
 	defer cancel()
-	out, runErr := runDirect(tctx, p.deps.ExecRunner, Command{Name: plan.command, Args: args, Dir: plan.workdir})
+	out, runErr := runWithXcrunFallback(tctx, p.deps.ExecRunner, Command{Name: plan.command, Args: args, Dir: plan.workdir})
 	r.Output = combineOutput(out)
 	if runErr == nil {
 		r.Status = StatusOK
+		if entry.Kind == registry.KindCleanup && it.Bytes > 0 {
+			r.BytesReclaimed = it.Bytes
+		}
 		return r
 	}
 	r.Status = StatusFailed

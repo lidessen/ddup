@@ -1606,8 +1606,8 @@ func TestNewDefaultsWiring(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuiltinEntries: %v", err)
 	}
-	if len(builtins) != 42 {
-		t.Fatalf("embedded built-ins = %d, want 42", len(builtins))
+	if len(builtins) != 84 {
+		t.Fatalf("embedded built-ins = %d, want 84", len(builtins))
 	}
 	builtinIDs := map[string]bool{}
 	for _, b := range builtins {

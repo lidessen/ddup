@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 	"io"
+	"sort"
 
 	"github.com/spf13/cobra"
 
@@ -147,23 +148,38 @@ func filterScanByRisk(report *engine.ScanReport, max safety.Risk) *engine.ScanRe
 }
 
 func writeScanHuman(out io.Writer, res scanOutput) {
-	writeLine(out, "scan (%s): %d entries, %d items, %d bytes",
-		res.OS, res.TotalEntries, res.TotalItems, res.TotalBytes)
-	for _, e := range res.Entries {
+	writeLine(out, "scan (%s): %d entries, %d items, %s",
+		res.OS, res.TotalEntries, res.TotalItems, formatBytes(res.TotalBytes))
+	sorted := make([]scanEntryOutput, len(res.Entries))
+	copy(sorted, res.Entries)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		// Scanned entries with reclaimed bytes first, descending by size;
+		// then remaining scanned entries; then skipped/failed.
+		iScanned := sorted[i].Status == engine.ScanStatusScanned
+		jScanned := sorted[j].Status == engine.ScanStatusScanned
+		if iScanned != jScanned {
+			return iScanned
+		}
+		if sorted[i].TotalBytes != sorted[j].TotalBytes {
+			return sorted[i].TotalBytes > sorted[j].TotalBytes
+		}
+		return sorted[i].ID < sorted[j].ID
+	})
+	for _, e := range sorted {
 		switch e.Status {
 		case engine.ScanStatusScanned:
 			fda := ""
 			if e.RequiresFDA {
 				fda = ", requires FDA"
 			}
-			writeLine(out, "  [%s] %s — %s (%s/%s/%s%s) %d items, %d bytes",
-				e.Status, e.ID, e.Name, e.Kind, e.Category, e.Risk, fda, len(e.Items), e.TotalBytes)
+			writeLine(out, "  [%s] %s — %s (%s/%s/%s%s) %d items, %s",
+				e.Status, e.ID, e.Name, e.Kind, e.Category, e.Risk, fda, len(e.Items), formatBytes(e.TotalBytes))
 			for _, it := range e.Items {
 				versions := ""
 				if it.CurrentVersion != "" || it.LatestVersion != "" {
 					versions = fmt.Sprintf(" (%s -> %s)", it.CurrentVersion, it.LatestVersion)
 				}
-				writeLine(out, "      - %s%s [%d bytes]", it.Target, versions, it.Bytes)
+				writeLine(out, "      - %s%s [%s]", it.Target, versions, formatBytes(it.Bytes))
 			}
 		case engine.ScanStatusSkipped:
 			writeLine(out, "  [%s] %s — %s: %s", e.Status, e.ID, e.Name, e.SkipReason)

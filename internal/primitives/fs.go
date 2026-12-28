@@ -347,10 +347,11 @@ func (p *fsPrimitive) expandGlob(entry registry.Entry, pattern string, addDiag f
 	volume := filepath.VolumeName(pattern)
 	components := strings.Split(strings.TrimPrefix(pattern[len(volume):], sep), sep)
 	matches := []string{volume + sep}
-	for _, component := range components {
+	for i, component := range components {
 		if component == "" || component == "." {
 			continue
 		}
+		hasMore := i < len(components)-1
 		if !hasGlobMeta(component) {
 			next := make([]string, 0, len(matches))
 			for _, m := range matches {
@@ -379,9 +380,13 @@ func (p *fsPrimitive) expandGlob(entry registry.Entry, pattern string, addDiag f
 					addDiag(Diagnostic{Level: LevelError, Code: CodeInvalidPath, Message: matchErr.Error(), Target: pattern})
 					return nil
 				}
-				if ok {
-					next = append(next, filepath.Join(dir, de.Name()))
+				if !ok {
+					continue
 				}
+				if hasMore && !de.IsDir() && de.Type()&fs.ModeSymlink == 0 {
+					continue
+				}
+				next = append(next, filepath.Join(dir, de.Name()))
 			}
 		}
 		matches = next

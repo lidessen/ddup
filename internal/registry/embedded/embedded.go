@@ -12,7 +12,7 @@ import (
 	"github.com/lidessen/ddup/internal/registry"
 )
 
-//go:embed upgrades.yaml cleanup_system.yaml cleanup_dev.yaml cleanup_containers_ios.yaml
+//go:embed upgrades.yaml cleanup_system.yaml cleanup_dev.yaml cleanup_containers_ios.yaml cleanup_apps_ai.yaml
 var builtinFS embed.FS
 
 // builtinFiles lists the embedded descriptor documents in stable load order.
@@ -21,6 +21,7 @@ var builtinFiles = []string{
 	"cleanup_system.yaml",
 	"cleanup_dev.yaml",
 	"cleanup_containers_ios.yaml",
+	"cleanup_apps_ai.yaml",
 }
 
 // LoadBuiltins parses, merges, validates, and deterministically sorts all

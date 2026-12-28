@@ -12,7 +12,7 @@ entries:
     platforms: [darwin]
     tags: [docker, build, cache]
     requires_fda: false
-    notes: Builder cache entries are rebuilt on demand; active builds may slow down.
+    notes: Builder cache entries are rebuilt on demand; probes only the reclaimable Build Cache row from docker system df.
     detect:
       binaries: [docker]
     primitive:
@@ -23,6 +23,10 @@ entries:
           args: ["system", "df", "--format", "{{json .}}"]
           timeout_seconds: 60
           parser: json
+          size_field: Reclaimable
+          filter_field: Type
+          filter_value: Build Cache
+          skip_zero_size: true
         run:
           command: docker
           args: ["builder", "prune", "-f"]
@@ -52,6 +56,96 @@ entries:
         run:
           command: docker
           args: ["image", "prune", "-f"]
+          timeout_seconds: 600
+
+  - id: docker-stopped-containers
+    name: Docker Stopped Containers
+    description: Prune stopped Docker containers.
+    kind: cleanup
+    category: containers
+    risk: caution
+    enabled_by_default: true
+    platforms: [darwin, linux]
+    tags: [docker, containers]
+    requires_fda: false
+    notes: Removes exited containers (and releases their links to local volumes); running containers are untouched.
+    detect:
+      binaries: [docker]
+    primitive:
+      type: cmd
+      cmd:
+        probe:
+          command: docker
+          args: ["system", "df", "--format", "{{json .}}"]
+          timeout_seconds: 60
+          parser: json
+          size_field: Reclaimable
+          filter_field: Type
+          filter_value: Containers
+          skip_zero_size: true
+        run:
+          command: docker
+          args: ["container", "prune", "-f"]
+          timeout_seconds: 600
+
+  - id: docker-unused-images
+    name: Docker Unused Images
+    description: Prune all Docker images not referenced by any container.
+    kind: cleanup
+    category: containers
+    risk: caution
+    enabled_by_default: false
+    platforms: [darwin, linux]
+    tags: [docker, images]
+    requires_fda: false
+    notes: Removes tagged images with zero containers; disabled by default because pulling large base images again takes time.
+    detect:
+      binaries: [docker]
+    primitive:
+      type: cmd
+      cmd:
+        probe:
+          command: docker
+          args: ["system", "df", "--format", "{{json .}}"]
+          timeout_seconds: 60
+          parser: json
+          size_field: Reclaimable
+          filter_field: Type
+          filter_value: Images
+          skip_zero_size: true
+        run:
+          command: docker
+          args: ["image", "prune", "-a", "-f"]
+          timeout_seconds: 600
+
+  - id: docker-unused-volumes
+    name: Docker Unused Local Volumes
+    description: Prune all Docker local volumes not used by any container.
+    kind: cleanup
+    category: containers
+    risk: destructive
+    enabled_by_default: false
+    platforms: [darwin, linux]
+    tags: [docker, volumes]
+    requires_fda: false
+    notes: Removes unlinked anonymous and named volumes (`docker volume prune -a -f`); disabled by default because named volumes may hold stateful data.
+    detect:
+      binaries: [docker]
+    primitive:
+      type: cmd
+      cmd:
+        probe:
+          command: docker
+          args: ["system", "df", "--format", "{{json .}}"]
+          timeout_seconds: 60
+          parser: json
+          size_field: Reclaimable
+          filter_field: Type
+          filter_value: Local Volumes
+          skip_zero_size: true
+        run:
+          command: docker
+          args: ["volume", "prune", "-a", "-f"]
           timeout_seconds: 600
 
   - id: orbstack-cache
@@ -113,7 +207,7 @@ entries:
     platforms: [darwin]
     tags: [xcode, simulator, ios]
     requires_fda: false
-    notes: Only simulators marked unavailable by simctl are deleted.
+    notes: Only simulators marked unavailable by simctl are deleted; automatically falls back to /Applications/Xcode.app when xcode-select points to CommandLineTools.
     detect:
       binaries: [xcrun]
     primitive:
@@ -124,6 +218,8 @@ entries:
           args: ["simctl", "list", "devices", "unavailable", "-j"]
           timeout_seconds: 60
           parser: json
+          json_path: devices
+          size_field: dataPathSize
         run:
           command: xcrun
           args: ["simctl", "delete", "unavailable"]

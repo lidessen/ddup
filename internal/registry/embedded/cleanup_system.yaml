@@ -25,7 +25,7 @@ entries:
 
   - id: macos-user-logs
     name: macOS User Logs
-    description: Trash user log files older than seven days in ~/Library/Logs.
+    description: Trash user log files older than seven days in ~/Library/Logs (excluding DiagnosticReports).
     kind: cleanup
     category: logs
     risk: safe
@@ -33,13 +33,14 @@ entries:
     platforms: [darwin]
     tags: [macos, logs]
     requires_fda: false
-    notes: Keeps recent logs for diagnostics while clearing older entries.
+    notes: Keeps recent logs for diagnostics and excludes DiagnosticReports to avoid double-counting crash reports.
     detect:
       paths: [~/Library/Logs]
     primitive:
       type: fs
       fs:
         paths: [~/Library/Logs]
+        exclude: ["DiagnosticReports", "DiagnosticReports/*"]
         action: trash
         min_age_days: 7
 
@@ -82,3 +83,119 @@ entries:
         paths: [/Library/Logs/DiagnosticReports]
         action: trash
         min_age_days: 14
+
+  - id: macos-saved-app-state
+    name: macOS Saved Application State
+    description: Trash stale window-restoration state older than seven days in ~/Library/Saved Application State.
+    kind: cleanup
+    category: system
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin]
+    tags: [macos, system, state]
+    requires_fda: false
+    notes: Only clears saved state bundles untouched for at least seven days.
+    detect:
+      paths: [~/Library/Saved Application State]
+    primitive:
+      type: fs
+      fs:
+        paths: [~/Library/Saved Application State]
+        action: trash
+        min_age_days: 7
+        include_dirs: true
+
+  - id: macos-geoservices-cache
+    name: macOS Maps & GeoServices Cache
+    description: Trash cached Apple Maps and GeoServices map tiles.
+    kind: cleanup
+    category: system
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin]
+    tags: [macos, maps, cache]
+    requires_fda: false
+    notes: Map tiles are re-fetched automatically by macOS Maps.
+    detect:
+      paths: [~/Library/Caches/GeoServices]
+    primitive:
+      type: fs
+      fs:
+        paths: [~/Library/Caches/GeoServices]
+        action: trash
+
+  - id: macos-helpd-cache
+    name: macOS Help System Cache
+    description: Trash cached macOS Help index data in ~/Library/Caches/com.apple.helpd.
+    kind: cleanup
+    category: system
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin]
+    tags: [macos, helpd, cache]
+    requires_fda: false
+    notes: Rebuilt automatically when Help Viewer is opened.
+    detect:
+      paths: [~/Library/Caches/com.apple.helpd]
+    primitive:
+      type: fs
+      fs:
+        paths: [~/Library/Caches/com.apple.helpd]
+        action: trash
+
+  - id: macos-quicklook-cache
+    name: macOS QuickLook Thumbnail Cache
+    description: Trash QuickLook thumbnail caches in ~/Library/Caches/com.apple.QuickLook.thumbnailcache.
+    kind: cleanup
+    category: system
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin]
+    tags: [macos, quicklook, cache]
+    requires_fda: false
+    notes: Finder regenerates thumbnails on demand.
+    detect:
+      paths: [~/Library/Caches/com.apple.QuickLook.thumbnailcache]
+    primitive:
+      type: fs
+      fs:
+        paths: [~/Library/Caches/com.apple.QuickLook.thumbnailcache]
+        action: trash
+
+  - id: macos-aerial-wallpapers
+    name: macOS Aerial Wallpaper Videos
+    description: Trash downloaded macOS Aerial wallpaper/screensaver video assets.
+    kind: cleanup
+    category: system
+    risk: caution
+    enabled_by_default: false
+    platforms: [darwin]
+    tags: [macos, wallpaper, media]
+    requires_fda: false
+    notes: Large 4K video files; macOS re-downloads them if an Aerial wallpaper is active.
+    detect:
+      paths: [~/Library/Application Support/com.apple.wallpaper/aerials/videos]
+    primitive:
+      type: fs
+      fs:
+        paths: [~/Library/Application Support/com.apple.wallpaper/aerials/videos]
+        action: trash
+
+  - id: zsh-compdump
+    name: Zsh Completion Cache
+    description: Trash generated ~/.zcompdump completion cache files.
+    kind: cleanup
+    category: system
+    risk: safe
+    enabled_by_default: true
+    platforms: [darwin, linux]
+    tags: [zsh, shell, cache]
+    requires_fda: false
+    notes: Regenerated automatically on the next interactive zsh startup.
+    detect:
+      binaries: [zsh]
+    primitive:
+      type: fs
+      fs:
+        paths: [~/.zcompdump*]
+        action: trash
