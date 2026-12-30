@@ -998,3 +998,35 @@ func TestCmdProbeFilterFieldAndSkipZeroSize(t *testing.T) {
 		t.Fatalf("expected 0 items when Reclaimable is 0B, got %+v", zeroRes)
 	}
 }
+
+func TestCmdProbeEmptyJSONObjectProducesNoItems(t *testing.T) {
+	runner := &fakeRunner{
+		run: func(_ context.Context, _ Command) (ExecOutput, error) {
+			return ExecOutput{Stdout: []byte("{}\n")}, nil
+		},
+	}
+	set, _, _ := newTestSet(t, withRunner(runner))
+	entry := cmdEntry("npm-global", "npm Global Packages", &registry.CmdSpec{
+		Probe: &registry.CmdProbeSpec{
+			Command:          "npm",
+			Args:             []string{"outdated", "-g", "--json"},
+			Parser:           "json",
+			NameField:        "name",
+			CurrentField:     "current",
+			LatestField:      "latest",
+			AllowNonZeroExit: true,
+		},
+		Run: &registry.CmdRunSpec{
+			Command: "npm",
+			Args:    []string{"install", "-g", "{{name}}"},
+			PerItem: true,
+		},
+	})
+	res, err := set.cmd.Scan(context.Background(), entry)
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if len(res.Items) != 0 {
+		t.Fatalf("empty JSON object {} should produce 0 items, got %+v", res.Items)
+	}
+}

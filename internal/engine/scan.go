@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -204,6 +205,11 @@ func (e *Engine) scanEntry(ctx context.Context, entry registry.Entry, osName str
 	if !ok {
 		return skip(reason)
 	}
+	if len(req.EntryIDs) == 0 {
+		if managedReason := e.managedUpgradeSkipReason(entry); managedReason != "" {
+			return skip(managedReason)
+		}
+	}
 
 	key := e.scanCacheKey(entry, osName)
 	useCache := e.store != nil && req.UseCache
@@ -330,6 +336,39 @@ func (e *Engine) detect(ctx context.Context, entry registry.Entry) (reason strin
 	}
 
 	return "", true, diags, nil
+}
+
+// managedUpgradeSkipReason reports when a standalone semver-probed CLI upgrade
+// entry (e.g. claude-cli or codex-cli) targets a binary already owned by
+// Homebrew or mise, avoiding redundant or conflicting upgrades when scanning
+// all upgrade entries. Explicit --id selections bypass this check.
+func (e *Engine) managedUpgradeSkipReason(entry registry.Entry) string {
+	if entry.Kind != registry.KindUpgrade || entry.Primitive.Type != registry.PrimitiveCmd ||
+		entry.Primitive.Cmd == nil || entry.Primitive.Cmd.Probe == nil ||
+		entry.Primitive.Cmd.Probe.Parser != "semver" {
+		return ""
+	}
+	cmdName := strings.TrimSpace(entry.Primitive.Cmd.Probe.Command)
+	if cmdName == "" {
+		return ""
+	}
+	binPath, err := e.lookPath(cmdName)
+	if err != nil || binPath == "" {
+		return ""
+	}
+	candidates := []string{filepath.ToSlash(binPath)}
+	if resolved, rerr := filepath.EvalSymlinks(binPath); rerr == nil && resolved != "" {
+		candidates = append(candidates, filepath.ToSlash(resolved))
+	}
+	for _, p := range candidates {
+		if strings.Contains(p, "/Caskroom/") || strings.Contains(p, "/Cellar/") {
+			return fmt.Sprintf("binary %q is managed by Homebrew; upgrade via brew-casks or brew-formulae", cmdName)
+		}
+		if strings.Contains(p, "/mise/shims/") || strings.Contains(p, "/mise/installs/") {
+			return fmt.Sprintf("binary %q is managed by mise; upgrade via mise-tools", cmdName)
+		}
+	}
+	return ""
 }
 
 // detectBundles reports whether at least one of the entry's detect bundles is

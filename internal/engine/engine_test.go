@@ -2832,3 +2832,87 @@ func TestScanRefusesStaleCacheUnderPendingMarkerAfterCrash(t *testing.T) {
 		t.Fatalf("pending marker = %+v, %v, want it preserved", marker, err)
 	}
 }
+
+func TestScanSkipsStandaloneCLIManagedByHomebrewOrMise(t *testing.T) {
+	home := t.TempDir()
+	caskBin := filepath.Join(home, "homebrew", "Caskroom", "claude-code", "2.0.0", "claude")
+	miseShim := filepath.Join(home, ".local", "share", "mise", "shims", "codex")
+	standalone := filepath.Join(home, ".local", "bin", "custom-cli")
+	for _, p := range []string{caskBin, miseShim, standalone} {
+		writeFile(t, p, 1)
+	}
+
+	makeSemverEntry := func(id, bin string) registry.Entry {
+		return registry.Entry{
+			ID:               id,
+			Name:             id,
+			Kind:             registry.KindUpgrade,
+			Category:         "toolchains",
+			Risk:             registry.RiskCaution,
+			EnabledByDefault: true,
+			Detect:           registry.DetectSpec{Binaries: []string{bin}},
+			Primitive: registry.PrimitiveSpec{
+				Type: registry.PrimitiveCmd,
+				Cmd: &registry.CmdSpec{
+					Probe: &registry.CmdProbeSpec{Command: bin, Args: []string{"--version"}, Parser: "semver"},
+					Run:   &registry.CmdRunSpec{Command: bin, Args: []string{"update"}},
+				},
+			},
+		}
+	}
+
+	runner := &probeRunner{
+		run: func(_ context.Context, _ primitives.Command) (primitives.ExecOutput, error) {
+			return primitives.ExecOutput{Stdout: []byte("1.2.3\n")}, nil
+		},
+	}
+	set, err := primitives.NewSet(primitives.Dependencies{HomeDir: home, ExecRunner: runner})
+	if err != nil {
+		t.Fatalf("NewSet: %v", err)
+	}
+	eng, err := New(Options{
+		Config:     config.DefaultConfig(),
+		Entries:    []registry.Entry{makeSemverEntry("claude-cli", "claude"), makeSemverEntry("codex-cli", "codex"), makeSemverEntry("custom-cli", "custom")},
+		HomeDir:    home,
+		TrashDir:   filepath.Join(home, ".Trash"),
+		OS:         "darwin",
+		Primitives: set,
+		LookPath: func(name string) (string, error) {
+			switch name {
+			case "claude":
+				return caskBin, nil
+			case "codex":
+				return miseShim, nil
+			case "custom":
+				return standalone, nil
+			default:
+				return "", errors.New("not found")
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Default scan skips Homebrew/mise-managed CLIs but scans standalone ones.
+	rep := mustScan(t, eng, ScanRequest{Kind: registry.KindUpgrade})
+	claude, _ := rep.Entry("claude-cli")
+	if claude.Status != ScanStatusSkipped || !strings.Contains(claude.SkipReason, "managed by Homebrew") {
+		t.Errorf("claude-cli = %+v, want skipped (Homebrew)", claude)
+	}
+	codex, _ := rep.Entry("codex-cli")
+	if codex.Status != ScanStatusSkipped || !strings.Contains(codex.SkipReason, "managed by mise") {
+		t.Errorf("codex-cli = %+v, want skipped (mise)", codex)
+	}
+	custom, _ := rep.Entry("custom-cli")
+	if custom.Status != ScanStatusScanned || len(custom.Items()) != 1 {
+		t.Errorf("custom-cli = %+v, want scanned with 1 item", custom)
+	}
+
+	// Explicit --id selection still scans the managed CLI if requested directly.
+	explicit := mustScan(t, eng, ScanRequest{Kind: registry.KindUpgrade, EntryIDs: []string{"claude-cli"}})
+	eClaude, _ := explicit.Entry("claude-cli")
+	if eClaude.Status != ScanStatusScanned {
+		t.Errorf("explicit claude-cli = %+v, want scanned", eClaude)
+	}
+}

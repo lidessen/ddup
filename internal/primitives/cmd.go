@@ -558,6 +558,9 @@ func recordsFromJSONValue(v any, probe *registry.CmdProbeSpec, fallbackName stri
 		}
 		return out, nil
 	case map[string]any:
+		if len(tv) == 0 {
+			return nil, nil
+		}
 		if isSingleJSONRecord(tv, probe) {
 			if probe.FilterField != "" {
 				if !strings.EqualFold(jsonFieldString(tv, probe.FilterField), probe.FilterValue) {

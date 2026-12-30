@@ -115,6 +115,13 @@ func (p *appBundlePrimitive) discoverBundles(ctx context.Context, entry registry
 				continue
 			}
 			if guardErr := p.deps.Guard.Check(full); guardErr != nil {
+				if isProtectedErr(guardErr) {
+					// Directory scans (e.g. /Applications) routinely contain
+					// OS-protected system bundles such as Safari.app (which
+					// resolves under /System). Skip them silently instead of
+					// marking every scan degraded.
+					continue
+				}
 				addDiag(guardDiagnostic(entry, full, guardErr))
 				continue
 			}

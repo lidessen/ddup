@@ -906,3 +906,49 @@ func TestCaskroomSymlinkToDifferentlyCasedSibling(t *testing.T) {
 		t.Fatalf("detectBrewCask = %q, want empty for a differently cased sibling root", token)
 	}
 }
+
+func TestAppBundleDirectoryScanSkipsProtectedBundleWithoutDegradedWarning(t *testing.T) {
+	set, home, _ := newTestSet(t)
+	appsDir := filepath.Join(home, "Applications")
+	if err := os.MkdirAll(appsDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	// Normal app inside scan directory.
+	regular := writeTestBundle(t, appsDir, "Regular.app", infoPlistXML("com.example.regular", "Regular", "Regular", "1.0.0", "100", ""))
+	addMASReceipt(t, regular)
+
+	// Symlink inside scan directory pointing into a protected subtree (like
+	// /Applications/Safari.app -> /System/Volumes/Preboot/... on macOS).
+	protectedApp := writeTestBundle(t, filepath.Join(home, "Documents"), "Protected.app", infoPlistXML("com.example.protected", "Protected", "Protected", "1.0.0", "100", ""))
+	if err := os.Symlink(protectedApp, filepath.Join(appsDir, "Protected.app")); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	entry := appBundleEntry("apps-dir", &registry.AppBundleSpec{
+		ScanPaths: []string{appsDir},
+		CheckMAS:  true,
+	})
+	res, err := set.appBundle.Scan(context.Background(), entry)
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if len(res.Items) != 1 || res.Items[0].ID != "com.example.regular" {
+		t.Fatalf("items = %+v, want only com.example.regular", res.Items)
+	}
+	if hasDiagnostic(res.Diagnostics, CodePathProtected) {
+		t.Fatalf("directory scan unexpectedly emitted path_protected diagnostic: %+v", res.Diagnostics)
+	}
+
+	// Explicitly targeting the protected bundle directly still reports path_protected.
+	explicit := appBundleEntry("apps-explicit", &registry.AppBundleSpec{
+		ScanPaths: []string{filepath.Join(appsDir, "Protected.app")},
+		CheckMAS:  true,
+	})
+	expRes, err := set.appBundle.Scan(context.Background(), explicit)
+	if err != nil {
+		t.Fatalf("Scan explicit: %v", err)
+	}
+	if len(expRes.Items) != 0 || !hasDiagnostic(expRes.Diagnostics, CodePathProtected) {
+		t.Fatalf("explicit protected bundle = %+v, want path_protected diagnostic", expRes)
+	}
+}
