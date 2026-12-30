@@ -103,6 +103,14 @@ type Options struct {
 
 	// TUIRunner launches the interactive TUI when wired.
 	TUIRunner TUIRunner
+	// CleanSelector overrides the interactive `ddup clean` picker in tests.
+	CleanSelector cleanSelectorFunc
+	// UpgradeSelector overrides the interactive `ddup upgrade` picker in tests.
+	UpgradeSelector upgradeSelectorFunc
+	// UninstallSelector overrides the interactive `ddup uninstall` picker in tests.
+	UninstallSelector uninstallSelectorFunc
+	// UninstallConfirmer overrides the interactive `ddup uninstall` confirmation in tests.
+	UninstallConfirmer uninstallConfirmerFunc
 
 	// Monitor overrides the monitor constructed for the `monitor` command.
 	Monitor *monitor.Monitor

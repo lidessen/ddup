@@ -211,13 +211,48 @@ func scanTotalBytes(scan *engine.EntryScan) int64 {
 	return scan.Result.TotalBytes
 }
 
+// formatVersionSpan renders a clean version transition without dangling arrows
+// when only one side is known.
+func formatVersionSpan(current, latest string) string {
+	cur := strings.TrimSpace(current)
+	lat := strings.TrimSpace(latest)
+	switch {
+	case cur != "" && lat != "":
+		return cur + " → " + lat
+	case cur != "":
+		return cur
+	case lat != "":
+		return "→ " + lat
+	default:
+		return ""
+	}
+}
+
+// renderBar draws a compact Unicode meter of width cells for pct in [0, 100].
+func renderBar(pct float64, width int) string {
+	if width <= 0 {
+		width = 10
+	}
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	filled := int((pct/100.0)*float64(width) + 0.5)
+	if filled > width {
+		filled = width
+	}
+	return strings.Repeat("█", filled) + strings.Repeat("░", width-filled)
+}
+
 func formatScanItem(it primitives.Item) string {
 	parts := []string{it.Target}
 	if it.Title != "" && it.Title != it.Target {
 		parts = append(parts, "("+it.Title+")")
 	}
-	if it.CurrentVersion != "" || it.LatestVersion != "" {
-		parts = append(parts, fmt.Sprintf("%s → %s", it.CurrentVersion, it.LatestVersion))
+	if ver := formatVersionSpan(it.CurrentVersion, it.LatestVersion); ver != "" {
+		parts = append(parts, ver)
 	}
 	if it.Bytes > 0 {
 		parts = append(parts, "["+formatBytes(it.Bytes)+"]")
@@ -226,6 +261,18 @@ func formatScanItem(it primitives.Item) string {
 		parts = append(parts, "BLOCKED: "+it.BlockReason)
 	}
 	return strings.Join(parts, " ")
+}
+
+func planIsUpgradeOnly(plan *engine.Plan) bool {
+	if plan == nil || len(plan.Entries) == 0 {
+		return false
+	}
+	for _, pe := range plan.Entries {
+		if pe.Entry.Kind != registry.KindUpgrade {
+			return false
+		}
+	}
+	return true
 }
 
 // formatPlanLines renders a plan as human-readable lines for detail modals and
@@ -238,16 +285,18 @@ func formatPlanLines(plan *engine.Plan) []string {
 	if plan.DryRun {
 		dryRun = "yes"
 	}
-	lines := []string{
-		fmt.Sprintf("Dry run: %s · %s executable, %s blocked · %s executable, %s blocked · estimated %s",
-			dryRun,
-			plural(plan.Summary.ExecutableEntries, "entry", "entries"),
-			plural(plan.Summary.BlockedEntries, "entry", "entries"),
-			plural(plan.Summary.ExecutableItems, "item", "items"),
-			plural(plan.Summary.BlockedItems, "item", "items"),
-			formatBytes(plan.Summary.EstimatedBytes),
-		),
+	isUpgrade := planIsUpgradeOnly(plan)
+	summary := fmt.Sprintf("Dry run: %s · %s executable, %s blocked · %s executable, %s blocked",
+		dryRun,
+		plural(plan.Summary.ExecutableEntries, "entry", "entries"),
+		plural(plan.Summary.BlockedEntries, "entry", "entries"),
+		plural(plan.Summary.ExecutableItems, "item", "items"),
+		plural(plan.Summary.BlockedItems, "item", "items"),
+	)
+	if !isUpgrade || plan.Summary.EstimatedBytes > 0 {
+		summary += " · estimated " + formatBytes(plan.Summary.EstimatedBytes)
 	}
+	lines := []string{summary}
 	for _, pe := range plan.Entries {
 		state := "allowed"
 		if !pe.Allowed {
@@ -255,7 +304,11 @@ func formatPlanLines(plan *engine.Plan) []string {
 		} else if pe.RequiresConfirmation && !pe.Confirmed {
 			state = "allowed (requires confirmation)"
 		}
-		lines = append(lines, fmt.Sprintf("[%s] %s — %s (%s, deletion: %s, %s)", pe.Risk, pe.Entry.ID, pe.Entry.Name, pe.Entry.Kind, pe.DeletionMode, state))
+		if pe.Entry.Kind == registry.KindUpgrade {
+			lines = append(lines, fmt.Sprintf("[%s] %s — %s (%s, %s)", pe.Risk, pe.Entry.ID, pe.Entry.Name, pe.Entry.Kind, state))
+		} else {
+			lines = append(lines, fmt.Sprintf("[%s] %s — %s (%s, deletion: %s, %s)", pe.Risk, pe.Entry.ID, pe.Entry.Name, pe.Entry.Kind, pe.DeletionMode, state))
+		}
 		for _, pi := range pe.Items {
 			flag := "would run"
 			if !pi.Selected {

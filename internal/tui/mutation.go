@@ -600,25 +600,36 @@ type confirmContent struct {
 }
 
 // buildConfirmContent renders the confirmation modal content: the pinned
-// summary and deletion mode, an explicit destructive warning when needed, and
-// every selected entry with its risk badge, size, and selected items.
+// summary and deletion mode (for cleanup plans), an explicit destructive
+// warning when needed, and every selected entry with its risk badge, size,
+// and selected items.
 func buildConfirmContent(plan *engine.Plan, trashFirst bool) confirmContent {
 	if plan == nil {
 		return confirmContent{body: []string{"(no plan)"}}
 	}
-	content := confirmContent{
-		summary: []string{
-			fmt.Sprintf("Dry run: no · %s executable · %s selected · estimated %s reclaimable",
-				plural(plan.Summary.ExecutableEntries, "entry", "entries"),
-				plural(plan.Summary.ExecutableItems, "item", "items"),
-				formatBytes(plan.Summary.EstimatedBytes)),
-		},
-	}
-	mode := planDeletionMode(plan, trashFirst)
-	if mode == safety.DeletionPermanent {
-		content.summary = append(content.summary, "Deletion mode: Permanent (permanent) — irreversible removal")
+	isUpgrade := planIsUpgradeOnly(plan)
+	var summaryLine string
+	if isUpgrade {
+		summaryLine = fmt.Sprintf("Dry run: no · %s executable · %s selected",
+			plural(plan.Summary.ExecutableEntries, "entry", "entries"),
+			plural(plan.Summary.ExecutableItems, "item", "items"))
+		if plan.Summary.EstimatedBytes > 0 {
+			summaryLine += fmt.Sprintf(" · estimated %s", formatBytes(plan.Summary.EstimatedBytes))
+		}
 	} else {
-		content.summary = append(content.summary, "Deletion mode: Trash-first (trash) — deletions move to Trash")
+		summaryLine = fmt.Sprintf("Dry run: no · %s executable · %s selected · estimated %s reclaimable",
+			plural(plan.Summary.ExecutableEntries, "entry", "entries"),
+			plural(plan.Summary.ExecutableItems, "item", "items"),
+			formatBytes(plan.Summary.EstimatedBytes))
+	}
+	content := confirmContent{summary: []string{summaryLine}}
+	if !isUpgrade {
+		mode := planDeletionMode(plan, trashFirst)
+		if mode == safety.DeletionPermanent {
+			content.summary = append(content.summary, "Deletion mode: Permanent (permanent) — irreversible removal")
+		} else {
+			content.summary = append(content.summary, "Deletion mode: Trash-first (trash) — deletions move to Trash")
+		}
 	}
 	if destructive := destructiveEntries(plan); len(destructive) > 0 {
 		content.warning = append(content.warning, fmt.Sprintf("!! DESTRUCTIVE WARNING: %s included — data may be permanently lost !!",
@@ -635,10 +646,12 @@ func buildConfirmContent(plan *engine.Plan, trashFirst bool) confirmContent {
 				selected++
 			}
 		}
-		line := fmt.Sprintf("[%s] %s — %s · %s · %s",
+		line := fmt.Sprintf("[%s] %s — %s · %s",
 			risk, pe.Entry.ID, pe.Entry.Name,
-			plural(selected, "item", "items"),
-			formatBytes(pe.EstimatedBytes))
+			plural(selected, "item", "items"))
+		if !isUpgrade || pe.EstimatedBytes > 0 {
+			line += " · " + formatBytes(pe.EstimatedBytes)
+		}
 		if !pe.Allowed {
 			line += " · blocked: " + pe.BlockedReason
 		}
@@ -649,18 +662,16 @@ func buildConfirmContent(plan *engine.Plan, trashFirst bool) confirmContent {
 			}
 			target := nonEmpty(pi.Item.Target, pi.Item.ID)
 			var itemLine string
-			if pi.Item.CurrentVersion != "" || pi.Item.LatestVersion != "" {
-				cur := pi.Item.CurrentVersion
-				if cur == "" {
-					cur = "?"
+			if ver := formatVersionSpan(pi.Item.CurrentVersion, pi.Item.LatestVersion); ver != "" {
+				if pi.Item.Bytes > 0 {
+					itemLine = fmt.Sprintf("  - %s %s (%s)", target, ver, formatBytes(pi.Item.Bytes))
+				} else {
+					itemLine = fmt.Sprintf("  - %s %s", target, ver)
 				}
-				latest := pi.Item.LatestVersion
-				if latest == "" {
-					latest = "?"
-				}
-				itemLine = fmt.Sprintf("  - %s %s → %s (%s)", target, cur, latest, formatBytes(pi.Item.Bytes))
-			} else {
+			} else if !isUpgrade || pi.Item.Bytes > 0 {
 				itemLine = fmt.Sprintf("  - %s (%s)", target, formatBytes(pi.Item.Bytes))
+			} else {
+				itemLine = fmt.Sprintf("  - %s", target)
 			}
 			if pi.Blocked {
 				itemLine += " [blocked: " + nonEmpty(pi.BlockReason, "blocked") + "]"
@@ -1019,10 +1030,17 @@ func (t *mutationTab) finishExecute(report *engine.ExecuteReport, err error) {
 	if report.DryRun {
 		dryRun = "yes"
 	}
-	t.appendLog(fmt.Sprintf("Execution complete — %s, %s, %s reclaimed (dry-run: %s)",
-		plural(len(report.Entries), "entry", "entries"),
-		plural(report.AuditRecords, "audit record", "audit records"),
-		formatBytes(report.BytesReclaimed), dryRun))
+	if t.kind == registry.KindUpgrade && report.BytesReclaimed == 0 {
+		t.appendLog(fmt.Sprintf("Execution complete — %s, %s (dry-run: %s)",
+			plural(len(report.Entries), "entry", "entries"),
+			plural(report.AuditRecords, "audit record", "audit records"),
+			dryRun))
+	} else {
+		t.appendLog(fmt.Sprintf("Execution complete — %s, %s, %s reclaimed (dry-run: %s)",
+			plural(len(report.Entries), "entry", "entries"),
+			plural(report.AuditRecords, "audit record", "audit records"),
+			formatBytes(report.BytesReclaimed), dryRun))
+	}
 	for _, ex := range report.Entries {
 		line := fmt.Sprintf("  [%s] %s — %s", ex.Status, ex.EntryID, ex.EntryName)
 		if ex.Reason != "" {
@@ -1037,6 +1055,9 @@ func (t *mutationTab) finishExecute(report *engine.ExecuteReport, err error) {
 		t.appendLog(line)
 		for _, r := range ex.Results {
 			itemLine := fmt.Sprintf("      - %s: %s %s", nonEmpty(r.Item.Target, r.Item.ID), r.Action, r.Status)
+			if ver := formatVersionSpan(r.Item.CurrentVersion, r.Item.LatestVersion); ver != "" {
+				itemLine += " (" + ver + ")"
+			}
 			if r.BytesReclaimed > 0 {
 				itemLine += " (" + formatBytes(r.BytesReclaimed) + ")"
 			}
@@ -1055,6 +1076,9 @@ func (t *mutationTab) finishExecute(report *engine.ExecuteReport, err error) {
 	if err != nil {
 		t.appendLog("Execution reported error: " + err.Error())
 		t.setStatus("execution completed with errors — press r to re-scan", true)
+	} else if t.kind == registry.KindUpgrade && report.BytesReclaimed == 0 {
+		t.setStatus(fmt.Sprintf("Execution complete — %s processed · press r to re-scan",
+			plural(len(report.Entries), "entry", "entries")), false)
 	} else {
 		t.setStatus(fmt.Sprintf("Execution complete — %s reclaimed · press r to re-scan", formatBytes(report.BytesReclaimed)), false)
 	}
@@ -1083,7 +1107,10 @@ func formatProgressEvent(ev engine.ProgressEvent, now func() time.Time) string {
 		if ev.Cached {
 			cached = " (cached)"
 		}
-		return prefix + fmt.Sprintf("✓ %s — %s%s (%d/%d)", label, formatBytes(ev.Bytes), cached, ev.Completed, ev.Total)
+		if ev.Bytes > 0 {
+			return prefix + fmt.Sprintf("✓ %s — %s%s (%d/%d)", label, formatBytes(ev.Bytes), cached, ev.Completed, ev.Total)
+		}
+		return prefix + fmt.Sprintf("✓ %s%s (%d/%d)", label, cached, ev.Completed, ev.Total)
 	case engine.ProgressEntrySkipped:
 		msg := nonEmpty(ev.Message, "skipped")
 		return prefix + fmt.Sprintf("– %s — %s (%d/%d)", label, msg, ev.Completed, ev.Total)
@@ -1092,7 +1119,10 @@ func formatProgressEvent(ev engine.ProgressEvent, now func() time.Time) string {
 		return prefix + fmt.Sprintf("✗ %s — %s (%d/%d)", label, errText, ev.Completed, ev.Total)
 	case engine.ProgressCompleted:
 		msg := nonEmpty(ev.Message, "complete")
-		return prefix + fmt.Sprintf("%s: %s — %s", ev.Phase, msg, formatBytes(ev.Bytes))
+		if ev.Bytes > 0 {
+			return prefix + fmt.Sprintf("%s: %s — %s", ev.Phase, msg, formatBytes(ev.Bytes))
+		}
+		return prefix + fmt.Sprintf("%s: %s", ev.Phase, msg)
 	default:
 		return prefix + fmt.Sprintf("%s %s %s", ev.Phase, ev.Kind, label)
 	}
@@ -1106,8 +1136,12 @@ func (t *mutationTab) summaryLine() string {
 	case t.scanning:
 		parts = append(parts, "scanning…")
 	case t.scanReport != nil:
-		parts = append(parts, fmt.Sprintf("scan: %s · %s",
-			plural(t.scanReport.TotalItems, "item", "items"), formatBytes(t.scanReport.TotalBytes)))
+		if t.kind == registry.KindUpgrade && t.scanReport.TotalBytes == 0 {
+			parts = append(parts, fmt.Sprintf("scan: %s", plural(t.scanReport.TotalItems, "item", "items")))
+		} else {
+			parts = append(parts, fmt.Sprintf("scan: %s · %s",
+				plural(t.scanReport.TotalItems, "item", "items"), formatBytes(t.scanReport.TotalBytes)))
+		}
 	default:
 		parts = append(parts, "press r to scan")
 	}
@@ -1127,6 +1161,12 @@ func (t *mutationTab) filterBar() string {
 	}
 	bar := fmt.Sprintf("filter: category=%s · search=%s · showing %d/%d",
 		t.currentCategory(), search, len(t.visibleEntries()), len(t.entries))
+	if t.kind == registry.KindCleanup {
+		sortLabels := []string{"default", "size", "name", "risk"}
+		if t.sortMode >= 0 && t.sortMode < len(sortLabels) {
+			bar += " · sort=" + sortLabels[t.sortMode]
+		}
+	}
 	if t.searchActive {
 		bar += " · typing (enter done · esc clear)"
 	} else if t.searchQuery != "" {
@@ -1137,11 +1177,26 @@ func (t *mutationTab) filterBar() string {
 
 const (
 	mutationFixedWidth        = 2 + 4 + 1 + 11 + 1 + 22 + 1 + 6 + 1 + 9 + 1 + 12
-	mutationUpgradeFixedWidth = 2 + 4 + 1 + 11 + 1 + 18 + 1 + 16 + 1 + 5 + 1 + 8 + 1 + 10
+	mutationUpgradeFixedWidth = 2 + 4 + 1 + 11 + 1 + 18 + 1 + 24 + 1 + 5 + 1 + 11
 )
 
+func mutationIDWidth(width int) int {
+	if width >= 115 {
+		return 28
+	}
+	return 22
+}
+
+func mutationUpgradeIDWidth(width int) int {
+	if width >= 115 {
+		return 22
+	}
+	return 18
+}
+
 func mutationNameWidth(width int) int {
-	w := width - mutationFixedWidth - 1
+	fixed := 2 + 4 + 1 + 11 + 1 + mutationIDWidth(width) + 1 + 6 + 1 + 9 + 1 + 12
+	w := width - fixed - 1
 	if w < 8 {
 		w = 8
 	}
@@ -1149,7 +1204,8 @@ func mutationNameWidth(width int) int {
 }
 
 func mutationUpgradeNameWidth(width int) int {
-	w := width - mutationUpgradeFixedWidth - 1
+	fixed := 2 + 4 + 1 + 11 + 1 + mutationUpgradeIDWidth(width) + 1 + 24 + 1 + 5 + 1 + 11
+	w := width - fixed - 1
 	if w < 8 {
 		w = 8
 	}
@@ -1158,15 +1214,17 @@ func mutationUpgradeNameWidth(width int) int {
 
 func (t *mutationTab) columnHeader(width int) string {
 	if t.kind == registry.KindUpgrade {
+		idW := mutationUpgradeIDWidth(width)
 		nameW := mutationUpgradeNameWidth(width)
-		header := "  " + fit("SEL", 4) + " " + fit("RISK", 11) + " " + fit("ID", 18) + " " +
-			fit("NAME", nameW) + " " + fit("VERSION", 16) + " " + fit("ITEMS", 5) + " " +
-			fit("SIZE", 8) + " " + fit("SCAN", 10)
+		header := "  " + fit("SEL", 4) + " " + fit("RISK", 11) + " " + fit("ID", idW) + " " +
+			fit("NAME", nameW) + " " + fit("VERSION", 24) + " " + padLeft("ITEMS", 5) + " " +
+			fit("SCAN", 11)
 		return truncate(header, width)
 	}
+	idW := mutationIDWidth(width)
 	nameW := mutationNameWidth(width)
-	header := "  " + fit("SEL", 4) + " " + fit("RISK", 11) + " " + fit("ID", 22) + " " +
-		fit("NAME", nameW) + " " + fit("ITEMS", 6) + " " + fit("SIZE", 9) + " " + fit("SCAN", 12)
+	header := "  " + fit("SEL", 4) + " " + fit("RISK", 11) + " " + fit("ID", idW) + " " +
+		fit("NAME", nameW) + " " + padLeft("ITEMS", 6) + " " + padLeft("SIZE", 9) + " " + fit("SCAN", 12)
 	return truncate(header, width)
 }
 
@@ -1200,9 +1258,32 @@ func formatMutationRow(e registry.Entry, selected bool, scan *engine.EntryScan, 
 		sel = "[x]"
 	}
 	items, size, status := scanCells(scan)
+	idW := mutationIDWidth(width)
 	nameW := mutationNameWidth(width)
-	row := "  " + fit(sel, 4) + " " + fit(string(e.Risk), 11) + " " + fit(e.ID, 22) + " " +
-		fit(e.Name, nameW) + " " + fit(items, 6) + " " + fit(size, 9) + " " + fit(status, 12)
+	row := "  " + fit(sel, 4) + " " + fit(string(e.Risk), 11) + " " + fit(e.ID, idW) + " " +
+		fit(e.Name, nameW) + " " + padLeft(items, 6) + " " + padLeft(size, 9) + " " + fit(status, 12)
+	return truncate(row, width)
+}
+
+func renderMutationRow(e registry.Entry, selected bool, scan *engine.EntryScan, width int, th theme) string {
+	sel := th.muted.Render(fit("[ ]", 4))
+	if selected {
+		sel = th.success.Render(fit("[x]", 4))
+	}
+	items, size, status := scanCells(scan)
+	idW := mutationIDWidth(width)
+	nameW := mutationNameWidth(width)
+	riskCell := th.riskStyle(string(e.Risk)).Render(fit(string(e.Risk), 11))
+	statusStyle := th.muted
+	switch {
+	case strings.HasPrefix(status, "scanned"):
+		statusStyle = th.success
+	case status == "failed":
+		statusStyle = th.danger
+	}
+	row := "  " + sel + " " + riskCell + " " + fit(e.ID, idW) + " " +
+		fit(e.Name, nameW) + " " + th.muted.Render(padLeft(items, 6)) + " " +
+		padLeft(size, 9) + " " + statusStyle.Render(fit(status, 12))
 	return truncate(row, width)
 }
 
@@ -1214,18 +1295,9 @@ func upgradeVersionSummary(scan *engine.EntryScan) string {
 	}
 	var parts []string
 	for _, it := range scan.Items() {
-		if it.CurrentVersion == "" && it.LatestVersion == "" {
-			continue
+		if ver := formatVersionSpan(it.CurrentVersion, it.LatestVersion); ver != "" {
+			parts = append(parts, ver)
 		}
-		cur := it.CurrentVersion
-		if cur == "" {
-			cur = "?"
-		}
-		latest := it.LatestVersion
-		if latest == "" {
-			latest = "?"
-		}
-		parts = append(parts, cur+" → "+latest)
 	}
 	if len(parts) == 0 {
 		return "—"
@@ -1238,12 +1310,42 @@ func formatUpgradeRow(e registry.Entry, selected bool, scan *engine.EntryScan, w
 	if selected {
 		sel = "[x]"
 	}
-	items, size, status := scanCells(scan)
+	items, _, status := scanCells(scan)
+	idW := mutationUpgradeIDWidth(width)
 	nameW := mutationUpgradeNameWidth(width)
 	version := upgradeVersionSummary(scan)
-	row := "  " + fit(sel, 4) + " " + fit(string(e.Risk), 11) + " " + fit(e.ID, 18) + " " +
-		fit(e.Name, nameW) + " " + fit(version, 16) + " " + fit(items, 5) + " " +
-		fit(size, 8) + " " + fit(status, 10)
+	row := "  " + fit(sel, 4) + " " + fit(string(e.Risk), 11) + " " + fit(e.ID, idW) + " " +
+		fit(e.Name, nameW) + " " + fit(version, 24) + " " + padLeft(items, 5) + " " +
+		fit(status, 11)
+	return truncate(row, width)
+}
+
+func renderUpgradeRow(e registry.Entry, selected bool, scan *engine.EntryScan, width int, th theme) string {
+	sel := th.muted.Render(fit("[ ]", 4))
+	if selected {
+		sel = th.success.Render(fit("[x]", 4))
+	}
+	items, _, status := scanCells(scan)
+	idW := mutationUpgradeIDWidth(width)
+	nameW := mutationUpgradeNameWidth(width)
+	version := upgradeVersionSummary(scan)
+	riskCell := th.riskStyle(string(e.Risk)).Render(fit(string(e.Risk), 11))
+	verStyle := th.muted
+	if strings.Contains(version, "→") {
+		verStyle = th.section
+	} else if version != "—" {
+		verStyle = th.body
+	}
+	statusStyle := th.muted
+	switch {
+	case strings.HasPrefix(status, "scanned"):
+		statusStyle = th.success
+	case status == "failed":
+		statusStyle = th.danger
+	}
+	row := "  " + sel + " " + riskCell + " " + fit(e.ID, idW) + " " +
+		fit(e.Name, nameW) + " " + verStyle.Render(fit(version, 24)) + " " +
+		th.muted.Render(padLeft(items, 5)) + " " + statusStyle.Render(fit(status, 11))
 	return truncate(row, width)
 }
 
@@ -1273,7 +1375,7 @@ func (t *mutationTab) Draw(scr uv.ScreenBuffer, area uv.Rectangle) {
 		t.listRows = 0
 		return
 	}
-	drawLine(scr, area.Min.X, y, width, t.th.muted.Render(truncate(t.columnHeader(width), width)))
+	drawLine(scr, area.Min.X, y, width, t.th.colHeader.Render(truncate(t.columnHeader(width), width)))
 	y++
 
 	remaining := bottom - y
@@ -1324,35 +1426,46 @@ func (t *mutationTab) Draw(scr uv.ScreenBuffer, area uv.Rectangle) {
 			}
 			r := rows[idx]
 			if r.isHeader {
-				drawLine(scr, area.Min.X, y+i, width, t.th.section.Render(truncate(r.header, width)))
+				prefix := strings.TrimSuffix(r.header, " ──")
+				if prefix != r.header {
+					drawSectionRule(scr, area.Min.X, y+i, width, prefix, t.th)
+				} else {
+					drawSectionRule(scr, area.Min.X, y+i, width, r.header, t.th)
+				}
 				continue
 			}
 			var scan *engine.EntryScan
 			if es, ok := t.scanFor(r.entry.ID); ok {
 				scan = &es
 			}
-			var row string
-			if t.kind == registry.KindUpgrade {
-				row = formatUpgradeRow(r.entry, t.selected[r.entry.ID], scan, width)
-			} else {
-				row = formatMutationRow(r.entry, t.selected[r.entry.ID], scan, width)
-			}
-			style := t.th.body
-			if t.selected[r.entry.ID] {
-				style = t.th.selected
-			}
 			if r.entryIndex == t.cursor {
-				style = t.th.cursor
+				var row string
+				if t.kind == registry.KindUpgrade {
+					row = formatUpgradeRow(r.entry, t.selected[r.entry.ID], scan, width)
+				} else {
+					row = formatMutationRow(r.entry, t.selected[r.entry.ID], scan, width)
+				}
+				if strings.HasPrefix(row, "  ") {
+					row = "▸ " + row[2:]
+				}
+				drawLine(scr, area.Min.X, y+i, width, t.th.cursor.Render(padRight(row, width)))
+				continue
 			}
-			drawLine(scr, area.Min.X, y+i, width, style.Render(padRight(row, width)))
+			var styled string
+			if t.kind == registry.KindUpgrade {
+				styled = renderUpgradeRow(r.entry, t.selected[r.entry.ID], scan, width, t.th)
+			} else {
+				styled = renderMutationRow(r.entry, t.selected[r.entry.ID], scan, width, t.th)
+			}
+			drawLine(scr, area.Min.X, y+i, width, styled)
 		}
 	}
 
 	if logPanel >= 2 && logLines > 0 {
 		logTop := y + listRows
 		if logTop < bottom {
-			title := "── Execution log (" + itoa(len(t.logs)) + " lines)"
-			drawLine(scr, area.Min.X, logTop, width, t.th.muted.Render(truncate(title, width)))
+			title := "Execution log (" + itoa(len(t.logs)) + " lines)"
+			drawSectionRule(scr, area.Min.X, logTop, width, title, t.th)
 			start := len(t.logs) - logLines
 			if start < 0 {
 				start = 0

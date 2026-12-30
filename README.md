@@ -64,30 +64,35 @@ Command Line Tools (`sips`, `iconutil`, `codesign`, `xattr`, `plutil`,
 ### CLI
 
 ```bash
+ddup                                            # Interactive workbench (TTY) or summary
+ddup clean [--category C] [--id ID] [--risk safe|caution|destructive] [-n|--dry-run] [-y|--yes] [--permanent]
+ddup upgrade [--category C] [--id ID] [-n|--dry-run] [-y|--yes] [--verbose]
+ddup uninstall [target...] [--with-data] [--permanent] [--force] [-n|--dry-run] [-y|--yes]
+ddup analyze [path...] [--top N] [--large N] [--min-size 50MB]
+ddup apps [list | info <target> | uninstall [target...]]
 ddup scan [--cleanup | --upgrade] [--category C] [--id ID]
-ddup clean [--category C] [--id ID] [--risk safe|caution|destructive] [--apply] [--permanent]
-ddup upgrade [--category C] [--id ID] [--apply]
-ddup registry list | show <id> | validate | config-path | init
-ddup history [--limit N]
+ddup registry list [--kind cleanup|upgrade] [--category C] [-q QUERY] | show <id> | validate | config-path | init
+ddup history [--limit N] [--kind cleanup|upgrade] [--action A] [--entry ID]
 ddup migrate [--from FILE] [--to PATH] [--format yaml|toml] [--write] [--force]
-ddup monitor [--watch] [--interval 2s]
-ddup awake [on | off | status] [--for 1h] [--display]
-ddup tui
+ddup monitor [--watch] [--interval 2s] [-v|--verbose]
+ddup awake [on [duration] | off | status] [--for 1h] [--display]
 ```
 
-Non-interactive subcommands accept the persistent `--json` flag (single JSON
-document, or NDJSON for `monitor --watch`); the interactive `ddup tui` command
-rejects `--json` with an explicit error. All subcommands accept the persistent
-`--config FILE` flag. Running `ddup` without a subcommand launches the TUI in a
-terminal and prints a summary otherwise (`ddup --json` prints the root summary
-as JSON).
+Subcommands accept the persistent `--json` flag (single JSON document, or
+NDJSON for `monitor --watch`) and `--config FILE`. Running `ddup` without a
+subcommand launches the interactive workbench in a terminal and prints a
+summary otherwise (`ddup --json` prints the root summary as JSON).
 
 - `scan` is strictly read-only and surfaces degraded permissions/capabilities
   as explicit diagnostics.
-- `clean` and `upgrade` without `--apply` are pure dry-run Plan previews with
-  zero mutation and no state database created. With `--apply` they acquire
-  `~/.ddup/state.lock`, execute under the safety policy, and write audit rows
-  to `~/.ddup/state.db`. Deletions are Trash-first unless `--permanent`.
+- `clean`, `upgrade`, and `uninstall` open inline interactive selectors or
+  confirmations in a terminal (`clean` pre-selects safe entries; `uninstall`
+  without arguments opens a searchable software picker), execute directly when
+  non-interactive or `-y`/`--yes` is passed, and accept `-n`/`--dry-run` for
+  a pure zero-mutation preview (never creating `~/.ddup/state.db`). All
+  executions acquire `~/.ddup/state.lock`, enforce `internal/safety`
+  (Trash-first unless `--permanent`), and record audit rows in
+  `~/.ddup/state.db`.
 - `migrate` previews the v1 `~/.ddup.yml` conversion without writing unless
   `--write` is passed; legacy task semantics are listed for manual recreation
   rather than imported into v2.
@@ -96,11 +101,11 @@ as JSON).
   a Keep Awake assertion until the duration elapses or SIGINT/SIGTERM;
   `--display` also prevents display sleep.
 
-### TUI
+### Interactive Workbench
 
-`ddup tui` (or bare `ddup` in a terminal) opens the Bubble Tea v2 workbench.
-Tabs: `1` Overview, `2` Cleanup, `3` Upgrades, `4` Registry, `5` History;
-`tab`/`shift+tab` cycles, `q` or `ctrl+c` quits.
+Running bare `ddup` in a terminal opens the Bubble Tea v2 workbench.
+Tabs: `1` Overview, `2` Cleanup, `3` Upgrades, `4` Registry, `5` History,
+`6` Disk, `7` Apps; `tab`/`shift+tab` cycles, `q` or `ctrl+c` quits.
 
 - **Overview**: live telemetry and health score, scan summary, and Keep Awake
   controls (`k` toggle, `K` toggle with display sleep prevented, `r` refresh,

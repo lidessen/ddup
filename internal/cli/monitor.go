@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -88,7 +89,7 @@ func (s *cliState) monitorInstance() (*monitor.Monitor, func(), error) {
 }
 
 func newMonitorCommand(st *cliState) *cobra.Command {
-	var watch bool
+	var watch, verbose bool
 	var interval time.Duration
 
 	cmd := &cobra.Command{
@@ -120,7 +121,7 @@ Degraded or unavailable subsystems are reported explicitly with diagnostics (C7)
 					}
 					return err
 				}
-				return writeMonitorTick(st, snap, false)
+				return writeMonitorTick(st, snap, false, false, verbose)
 			}
 
 			ch, err := mon.Watch(ctx, interval)
@@ -129,7 +130,7 @@ Degraded or unavailable subsystems are reported explicitly with diagnostics (C7)
 			}
 			first := true
 			for snap := range ch {
-				if err := writeMonitorTick(st, snap, !first); err != nil {
+				if err := writeMonitorTick(st, snap, true, !first, verbose); err != nil {
 					return err
 				}
 				first = false
@@ -142,44 +143,181 @@ Degraded or unavailable subsystems are reported explicitly with diagnostics (C7)
 	}
 	cmd.Flags().BoolVar(&watch, "watch", false, "Stream snapshots until interrupted")
 	cmd.Flags().DurationVar(&interval, "interval", monitor.DefaultWatchInterval, "Refresh interval for --watch (e.g. 2s)")
+	cmd.Flags().BoolVarP(&verbose, "verbose", "v", false, "Show detailed per-subsystem capability diagnostics")
 	return cmd
 }
 
-func writeMonitorTick(st *cliState, snap monitor.Snapshot, separate bool) error {
+func writeMonitorTick(st *cliState, snap monitor.Snapshot, watching, separate, verbose bool) error {
 	out := toMonitorOutput(snap)
 	if st.jsonOutput {
 		return writeJSON(st.out(), out)
 	}
-	if separate {
+	if watching && isTerminal(st.opts.Out) && !strings.EqualFold(st.getenv("TERM"), "dumb") {
+		// In interactive --watch mode, clear and redraw in-place like top/watch.
+		_, _ = io.WriteString(st.out(), "\x1b[H\x1b[2J")
+	} else if separate {
 		writeLine(st.out(), "")
 	}
-	writeMonitorHuman(st.out(), out)
+	writeMonitorHuman(st.out(), out, verbose, st.palette())
+	if watching && isTerminal(st.opts.Out) {
+		writeLine(st.out(), "%s", st.palette().Muted("watching · press Ctrl+C to exit"))
+	}
 	return nil
 }
 
-func writeMonitorHuman(out io.Writer, res monitorOutput) {
-	writeLine(out, "ddup monitor — %s (%s)", res.Timestamp.Format(time.RFC3339), res.Host.Hostname)
-	writeLine(out, "health: %d/100 (%s)", res.Health.Score, res.Health.Tier)
-	cpu := "cpu: unavailable"
+func writeMonitorHuman(out io.Writer, res monitorOutput, verbose bool, pal cliPalette) {
+	label := func(s string) string {
+		return pal.Muted(fmt.Sprintf("%-12s", s))
+	}
+	statusTag := func(status monitor.CapabilityStatus) string {
+		if status == monitor.StatusAvailable {
+			return ""
+		}
+		if status == "" {
+			return ""
+		}
+		return " " + pal.DiagLevel(string(status))
+	}
+
+	writeLine(out, "%s", pal.Title(fmt.Sprintf("ddup monitor — %s (%s)", res.Timestamp.Format(time.RFC3339), res.Host.Hostname)))
+
+	healthStr := fmt.Sprintf("%d/100 (%s)", res.Health.Score, res.Health.Tier)
+	switch {
+	case res.Health.Score >= 80:
+		healthStr = pal.Ok(healthStr)
+	case res.Health.Score >= 60:
+		healthStr = pal.Warn(healthStr)
+	default:
+		healthStr = pal.Danger(healthStr)
+	}
+	writeLine(out, "  %s %s", label("health:"), healthStr)
+
 	if res.CPU.UsageAvailable {
-		cpu = fmt.Sprintf("cpu: %.1f%% (load %.2f %.2f %.2f)", res.CPU.UsagePercent,
-			res.CPU.LoadAvg[0], res.CPU.LoadAvg[1], res.CPU.LoadAvg[2])
+		meter := ""
+		if pal.enabled {
+			meter = pal.Meter(res.CPU.UsagePercent, 10) + " "
+		}
+		writeLine(out, "  %s %s%.1f%% %s%s",
+			label("cpu:"), meter, res.CPU.UsagePercent,
+			pal.Muted(fmt.Sprintf("(load %.2f %.2f %.2f)", res.CPU.LoadAvg[0], res.CPU.LoadAvg[1], res.CPU.LoadAvg[2])),
+			statusTag(res.CPU.Status))
+	} else {
+		writeLine(out, "  %s %s%s", label("cpu:"), pal.Muted("unavailable"), statusTag(res.CPU.Status))
 	}
-	writeLine(out, "%s [%s]", cpu, res.CPU.Status)
-	writeLine(out, "memory: %.1f%% used (%d/%d bytes) [%s]", res.Memory.UsedPercent, res.Memory.UsedBytes, res.Memory.TotalBytes, res.Memory.Status)
-	writeLine(out, "disk %s: %.1f%% used (%d/%d bytes) [%s]", res.Disk.MountPoint, res.Disk.UsedPercent, res.Disk.UsedBytes, res.Disk.TotalBytes, res.Disk.Status)
-	writeLine(out, "network: %s rx %.0f B/s tx %.0f B/s [%s]", res.Network.ActiveInterface, res.Network.RxBytesPerSec, res.Network.TxBytesPerSec, res.Network.Status)
-	writeLine(out, "thermal: %s [%s]", res.Thermal.ThermalLevel, res.Thermal.Status)
-	writeLine(out, "gpu: %s [%s]", res.GPU.Name, res.GPU.Status)
-	writeLine(out, "bluetooth: %d device(s) [%s]", len(res.Bluetooth.Devices), res.Bluetooth.Status)
-	writeLine(out, "top processes: %d by cpu, %d by memory [%s]", len(res.TopProcesses.ByCPU), len(res.TopProcesses.ByMemory), res.TopProcesses.Status)
+
+	memMeter := ""
+	if pal.enabled && res.Memory.TotalBytes > 0 {
+		memMeter = pal.Meter(res.Memory.UsedPercent, 10) + " "
+	}
+	memLine := fmt.Sprintf("%s%.1f%% used %s",
+		memMeter, res.Memory.UsedPercent,
+		pal.Muted(fmt.Sprintf("(%s / %s)", formatBytes(int64(res.Memory.UsedBytes)), formatBytes(int64(res.Memory.TotalBytes)))))
+	if res.Memory.PressureLevel != "" {
+		memLine += " " + pal.Muted("· pressure "+res.Memory.PressureLevel)
+	}
+	writeLine(out, "  %s %s%s", label("memory:"), memLine, statusTag(res.Memory.Status))
+
+	diskMeter := ""
+	if pal.enabled && res.Disk.TotalBytes > 0 {
+		diskMeter = pal.Meter(res.Disk.UsedPercent, 10) + " "
+	}
+	diskLabel := "disk:"
+	if res.Disk.MountPoint != "" {
+		diskLabel = fmt.Sprintf("disk (%s):", res.Disk.MountPoint)
+	}
+	writeLine(out, "  %s %s%.1f%% used %s%s",
+		label(diskLabel), diskMeter, res.Disk.UsedPercent,
+		pal.Muted(fmt.Sprintf("(%s / %s)", formatBytes(int64(res.Disk.UsedBytes)), formatBytes(int64(res.Disk.TotalBytes)))),
+		statusTag(res.Disk.Status))
+
+	writeLine(out, "  %s %s ↓ %s  ↑ %s%s",
+		label("network:"), res.Network.ActiveInterface,
+		formatRate(res.Network.RxBytesPerSec), formatRate(res.Network.TxBytesPerSec),
+		statusTag(res.Network.Status))
+
+	thermal := res.Thermal.ThermalLevel
+	if thermal == "" {
+		thermal = "unknown"
+	}
+	if res.Thermal.TempCelsius != nil {
+		thermal += fmt.Sprintf(" · %.1f°C", *res.Thermal.TempCelsius)
+	}
+	if res.Thermal.FanRPM != nil {
+		thermal += fmt.Sprintf(" · fan %d rpm", *res.Thermal.FanRPM)
+	}
+	writeLine(out, "  %s %s%s", label("thermal:"), thermal, statusTag(res.Thermal.Status))
+
+	if res.GPU.Name != "" || res.GPU.Status != monitor.StatusAvailable {
+		gpuName := res.GPU.Name
+		if gpuName == "" {
+			gpuName = "unknown"
+		}
+		writeLine(out, "  %s %s%s", label("gpu:"), gpuName, statusTag(res.GPU.Status))
+	}
+	writeLine(out, "  %s %d device(s)%s", label("bluetooth:"), len(res.Bluetooth.Devices), statusTag(res.Bluetooth.Status))
+	if len(res.TopProcesses.ByCPU) > 0 {
+		limit := len(res.TopProcesses.ByCPU)
+		if limit > 3 {
+			limit = 3
+		}
+		parts := make([]string, 0, limit)
+		for _, p := range res.TopProcesses.ByCPU[:limit] {
+			parts = append(parts, fmt.Sprintf("%s %.1f%%", shortProcessName(p.Name), p.CPUPercent))
+		}
+		writeLine(out, "  %s %s", label("top cpu:"), strings.Join(parts, pal.Muted(" · ")))
+	}
+	if len(res.TopProcesses.ByMemory) > 0 {
+		limit := len(res.TopProcesses.ByMemory)
+		if limit > 3 {
+			limit = 3
+		}
+		parts := make([]string, 0, limit)
+		for _, p := range res.TopProcesses.ByMemory[:limit] {
+			parts = append(parts, fmt.Sprintf("%s %s", shortProcessName(p.Name), formatBytes(int64(p.MemoryBytes))))
+		}
+		writeLine(out, "  %s %s", label("top mem:"), strings.Join(parts, pal.Muted(" · ")))
+	}
+	if len(res.TopProcesses.ByCPU) == 0 && len(res.TopProcesses.ByMemory) == 0 {
+		writeLine(out, "  %s %d by cpu, %d by memory%s",
+			label("processes:"), len(res.TopProcesses.ByCPU), len(res.TopProcesses.ByMemory), statusTag(res.TopProcesses.Status))
+	}
 	if res.Maintenance.Status != "" {
-		writeLine(out, "maintenance: %d cleaned run(s), %d upgraded [%s]", res.Maintenance.CleanedRuns, res.Maintenance.UpgradedCount, res.Maintenance.Status)
+		writeLine(out, "  %s %d cleaned run(s), %d upgraded%s",
+			label("maintenance:"), res.Maintenance.CleanedRuns, res.Maintenance.UpgradedCount, statusTag(res.Maintenance.Status))
 	}
-	for _, d := range res.Diagnostics {
-		writeLine(out, "  ! [%s] %s: %s", d.Status, d.Subsystem, d.Diagnostic)
+	if verbose {
+		for _, d := range res.Diagnostics {
+			writeLine(out, "  %s %s %s: %s", pal.Warn("!"), pal.DiagLevel(d.Status), d.Subsystem, d.Diagnostic)
+		}
+		if res.Degraded {
+			writeLine(out, "%s", pal.Warn("degraded: one or more subsystems are degraded or unavailable; see diagnostics above"))
+		}
+	} else if res.Degraded {
+		seen := make(map[string]bool)
+		var names []string
+		for _, d := range res.Diagnostics {
+			root := d.Subsystem
+			if idx := strings.IndexByte(root, '.'); idx > 0 {
+				root = root[:idx]
+			}
+			if !seen[root] {
+				seen[root] = true
+				names = append(names, root)
+			}
+		}
+		writeLine(out, "%s", pal.Muted(fmt.Sprintf("degraded: partial telemetry on %s (pass --verbose for details)", strings.Join(names, ", "))))
 	}
-	if res.Degraded {
-		writeLine(out, "degraded: one or more subsystems are degraded or unavailable; see diagnostics above")
+}
+
+func shortProcessName(name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "unknown"
 	}
+	if strings.Contains(name, "/") {
+		if base := filepath.Base(name); base != "" && base != "." && base != "/" {
+			return base
+		}
+	}
+	return name
 }

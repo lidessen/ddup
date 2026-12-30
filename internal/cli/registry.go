@@ -5,7 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"text/tabwriter"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
@@ -57,11 +57,16 @@ type registryListOutput struct {
 }
 
 func newRegistryListCommand(st *cliState) *cobra.Command {
-	return &cobra.Command{
+	var kindFilter, catFilter, query string
+	var enabledOnly bool
+	cmd := &cobra.Command{
 		Use:   "list",
 		Short: "List resolved registry entries (built-ins + overrides + custom)",
 		Args:  cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
+			if kindFilter != "" && kindFilter != "cleanup" && kindFilter != "upgrade" {
+				return fmt.Errorf("cli: --kind must be cleanup or upgrade (got %q)", kindFilter)
+			}
 			cfg, cfgPath, err := st.loadConfig()
 			if err != nil {
 				return err
@@ -70,13 +75,25 @@ func newRegistryListCommand(st *cliState) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			out := registryListOutput{
-				ConfigPath: cfgPath,
-				Count:      len(entries),
-				Entries:    make([]registryListEntryOutput, 0, len(entries)),
-			}
+			q := strings.ToLower(strings.TrimSpace(query))
+			filtered := make([]registryListEntryOutput, 0, len(entries))
 			for _, e := range entries {
-				out.Entries = append(out.Entries, registryListEntryOutput{
+				if kindFilter != "" && string(e.Kind) != kindFilter {
+					continue
+				}
+				if catFilter != "" && !strings.EqualFold(e.Category, catFilter) {
+					continue
+				}
+				if enabledOnly && !e.EnabledByDefault {
+					continue
+				}
+				if q != "" {
+					hay := strings.ToLower(e.ID + " " + e.Name + " " + e.Category + " " + strings.Join(e.Tags, " "))
+					if !strings.Contains(hay, q) {
+						continue
+					}
+				}
+				filtered = append(filtered, registryListEntryOutput{
 					ID:               e.ID,
 					Name:             e.Name,
 					Kind:             string(e.Kind),
@@ -90,27 +107,70 @@ func newRegistryListCommand(st *cliState) *cobra.Command {
 					RequiresFDA:      e.RequiresFDA,
 				})
 			}
+			out := registryListOutput{
+				ConfigPath: cfgPath,
+				Count:      len(filtered),
+				Entries:    filtered,
+			}
 			if st.jsonOutput {
 				return writeJSON(st.out(), out)
 			}
-			writeRegistryListHuman(st.out(), out)
+			writeRegistryListHuman(st.out(), out, st.palette())
 			return nil
 		},
 	}
+	cmd.Flags().StringVar(&kindFilter, "kind", "", "Filter by kind (cleanup|upgrade)")
+	cmd.Flags().StringVar(&catFilter, "category", "", "Filter by category")
+	cmd.Flags().StringVarP(&query, "query", "q", "", "Filter by substring match on ID, name, category, or tags")
+	cmd.Flags().BoolVar(&enabledOnly, "enabled", false, "Only show entries enabled by default")
+	return cmd
 }
 
-func writeRegistryListHuman(out io.Writer, res registryListOutput) {
+func writeRegistryListHuman(out io.Writer, res registryListOutput, pal cliPalette) {
 	if res.ConfigPath == "" {
-		writeLine(out, "config: none (built-in defaults)")
+		writeLine(out, "%s", pal.Muted("config: none (built-in defaults)"))
 	} else {
-		writeLine(out, "config: %s", res.ConfigPath)
+		writeLine(out, "%s", pal.Muted("config: "+res.ConfigPath))
 	}
-	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "ID\tKIND\tCATEGORY\tRISK\tENABLED\tSOURCE")
+	idW, catW := 24, 14
 	for _, e := range res.Entries {
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%t\t%s\n", e.ID, e.Kind, e.Category, e.Risk, e.Enabled, e.Source)
+		if len(e.ID) > idW {
+			idW = len(e.ID)
+		}
+		if len(e.Category) > catW {
+			catW = len(e.Category)
+		}
 	}
-	_ = tw.Flush()
+	writeLine(out, "%s", pal.Muted(fmt.Sprintf("%-*s  %-8s  %-*s  %-11s  %-7s  %s",
+		idW, "ID", "KIND", catW, "CATEGORY", "RISK", "ENABLED", "SOURCE")))
+	for _, e := range res.Entries {
+		riskPadded := fmt.Sprintf("%-11s", e.Risk)
+		var riskStyled string
+		switch e.Risk {
+		case "destructive":
+			riskStyled = pal.Danger(riskPadded)
+		case "caution":
+			riskStyled = pal.Warn(riskPadded)
+		case "safe":
+			riskStyled = pal.Ok(riskPadded)
+		default:
+			riskStyled = pal.Muted(riskPadded)
+		}
+		enabledStr := fmt.Sprintf("%-7t", e.Enabled)
+		if e.Enabled {
+			enabledStr = pal.Ok(enabledStr)
+		} else {
+			enabledStr = pal.Muted(enabledStr)
+		}
+		writeLine(out, "%-*s  %s  %s  %s  %s  %s",
+			idW, e.ID,
+			pal.Muted(fmt.Sprintf("%-8s", e.Kind)),
+			pal.Muted(fmt.Sprintf("%-*s", catW, e.Category)),
+			riskStyled,
+			enabledStr,
+			pal.Muted(e.Source),
+		)
+	}
 }
 
 // ---- show ----
@@ -149,14 +209,10 @@ func newRegistryShowCommand(st *cliState) *cobra.Command {
 			if st.jsonOutput {
 				return writeJSON(st.out(), out)
 			}
-			writeLine(st.out(), "id: %s", found.ID)
-			writeLine(st.out(), "name: %s", found.Name)
-			writeLine(st.out(), "kind: %s", found.Kind)
-			writeLine(st.out(), "category: %s", found.Category)
-			writeLine(st.out(), "risk: %s", found.Risk)
-			writeLine(st.out(), "enabled: %t", found.EnabledByDefault)
-			writeLine(st.out(), "source: %s", found.Source)
-			writeLine(st.out(), "requires_fda: %t", found.RequiresFDA)
+			pal := st.palette()
+			writeLine(st.out(), "%s %s %s %s",
+				pal.Title(found.ID), pal.Muted("—"), pal.Bold(found.Name),
+				pal.Muted(fmt.Sprintf("(source: %s · enabled: %t)", found.Source, found.EnabledByDefault)))
 			data, err := yaml.Marshal(*found)
 			if err != nil {
 				return fmt.Errorf("cli: render entry: %w", err)

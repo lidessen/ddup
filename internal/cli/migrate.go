@@ -142,7 +142,7 @@ config for manual recreation as declarative v2 entries.`,
 			if st.jsonOutput {
 				return writeJSON(st.out(), out)
 			}
-			writeMigrateHuman(st.out(), out)
+			writeMigrateHuman(st.out(), out, st.palette())
 			return nil
 		},
 	}
@@ -163,31 +163,31 @@ func cloneBoolPtr(p *bool) *bool {
 	return &v
 }
 
-func writeMigrateHuman(out io.Writer, res migrateOutput) {
+func writeMigrateHuman(out io.Writer, res migrateOutput, pal cliPalette) {
 	if res.DryRun {
-		writeLine(out, "Migration preview (dry run) — no files have been written.")
+		writeLine(out, "%s", pal.Title("Migration preview (dry run)")+pal.Muted(" — no files have been written."))
 	} else if res.Written {
 		verb := "Wrote"
 		if res.Overwritten {
 			verb = "Overwrote"
 		}
-		writeLine(out, "%s v2 %s config: %s", verb, res.Format, res.To)
+		writeLine(out, "%s", pal.Ok(fmt.Sprintf("%s v2 %s config: %s", verb, res.Format, res.To)))
 	}
-	writeLine(out, "from: %s (legacy v1, read-only)", res.From)
-	writeLine(out, "to:   %s (%s)", res.To, res.Format)
-	writeLine(out, "legacy tasks: %d total (%d enabled, %d disabled)", res.TasksTotal, res.TasksEnabled, res.TasksDisabled)
+	writeLine(out, "%s %s", pal.Muted("from:"), res.From+pal.Muted(" (legacy v1, read-only)"))
+	writeLine(out, "%s %s", pal.Muted("to:  "), fmt.Sprintf("%s (%s)", res.To, res.Format))
+	writeLine(out, "%s %d total (%d enabled, %d disabled)", pal.Muted("legacy tasks:"), res.TasksTotal, res.TasksEnabled, res.TasksDisabled)
 	for _, t := range res.Tasks {
-		state := "enabled"
+		state := pal.Ok("enabled")
 		if t.Disabled {
-			state = "disabled"
+			state = pal.Muted("disabled")
 		}
-		writeLine(out, "  [%d] %s (%s): %s", t.Index, t.Name, state, t.Command)
+		writeLine(out, "  %s %s (%s): %s", pal.Muted(fmt.Sprintf("[%d]", t.Index)), pal.Bold(t.Name), state, t.Command)
 	}
 	for _, w := range res.Warnings {
-		writeLine(out, "warning: %s", w)
+		writeLine(out, "%s %s", pal.Warn("warning:"), w)
 	}
 	if res.DryRun {
-		writeLine(out, "\nGenerated config preview:\n%s", res.ConfigPreview)
-		writeLine(out, "Run with --write to write this config.")
+		writeLine(out, "\n%s\n%s", pal.Heading("Generated config preview:"), res.ConfigPreview)
+		writeLine(out, "%s", pal.Muted("Run with --write to write this config."))
 	}
 }

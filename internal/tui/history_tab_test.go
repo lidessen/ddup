@@ -235,3 +235,40 @@ func TestHistoryPagingAndNarrowWidths(t *testing.T) {
 		assertViewFits(t, m)
 	}
 }
+
+func TestHistoryTabFilterAndSearch(t *testing.T) {
+	st := &fakeStore{queryFn: func(context.Context, store.AuditFilter) ([]store.AuditRecord, error) {
+		return testAuditRecords(), nil
+	}}
+	m := newTestModel(t, Options{Entries: sampleEntries(), Store: st})
+	pump(t, m, m.Init())
+	press(m, "5")
+	tab := m.tabs[tabHistory].(*historyTab)
+
+	// f cycles kind filter: all -> cleanup -> upgrade -> all.
+	press(m, "f")
+	if len(tab.visible()) != 2 {
+		t.Fatalf("cleanup filter count = %d, want 2", len(tab.visible()))
+	}
+	press(m, "f")
+	if len(tab.visible()) != 1 || tab.visible()[0].EntryID != "brew" {
+		t.Fatalf("upgrade filter = %+v, want [brew]", tab.visible())
+	}
+	press(m, "f")
+	if len(tab.visible()) != 3 {
+		t.Fatalf("all filter count = %d, want 3", len(tab.visible()))
+	}
+
+	// / fuzzy search narrows by entry/target/action.
+	press(m, "/")
+	for _, ch := range []string{"l", "o", "g", "s"} {
+		press(m, ch)
+	}
+	if len(tab.visible()) != 1 || tab.visible()[0].EntryID != "logs" {
+		t.Fatalf("history search = %+v, want [logs]", tab.visible())
+	}
+	press(m, "esc")
+	if len(tab.visible()) != 3 {
+		t.Fatalf("esc did not clear history search: %d", len(tab.visible()))
+	}
+}

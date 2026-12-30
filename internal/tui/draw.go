@@ -117,12 +117,13 @@ func contentRect(width, height int) (uv.Rectangle, bool) {
 	return uv.Rect(0, 2, width, height-4), true
 }
 
-// drawTabs renders the numbered tab bar.
+// drawTabs renders the numbered tab bar with a subtle hairline fill to the right edge.
 func drawTabs(scr uv.ScreenBuffer, width, y int, active int, titles []string, th theme) {
 	if width <= 0 || y < 0 {
 		return
 	}
 	var b strings.Builder
+	used := 0
 	for i, title := range titles {
 		label := " " + itoa(i+1) + " " + title + " "
 		if i == active {
@@ -131,8 +132,69 @@ func drawTabs(scr uv.ScreenBuffer, width, y int, active int, titles []string, th
 			b.WriteString(th.tabInactive.Render(label))
 		}
 		b.WriteByte(' ')
+		used += ansi.StringWidth(label) + 1
+	}
+	if rem := width - used; rem > 1 {
+		b.WriteString(th.border.Render(strings.Repeat("─", rem)))
 	}
 	drawLine(scr, 0, y, width, b.String())
+}
+
+// drawDividerWithLabel draws a sleek full-width hairline divider with an
+// optional right-aligned muted label embedded into the rule.
+func drawDividerWithLabel(scr uv.ScreenBuffer, x, y, width int, label string, th theme) {
+	if width <= 0 {
+		return
+	}
+	if label == "" {
+		drawLine(scr, x, y, width, th.border.Render(strings.Repeat("─", width)))
+		return
+	}
+	trimmed := truncate(label, max(0, width-6))
+	lw := ansi.StringWidth(trimmed)
+	leftLen := width - lw - 4
+	if leftLen < 1 {
+		drawLine(scr, x, y, width, th.muted.Render(truncate(label, width)))
+		return
+	}
+	line := th.border.Render(strings.Repeat("─", leftLen)) +
+		" " + th.muted.Render(trimmed) + " " +
+		th.border.Render("──")
+	drawLine(scr, x, y, width, line)
+}
+
+// drawSectionRule draws a styled section heading with a trailing hairline rule.
+func drawSectionRule(scr uv.ScreenBuffer, x, y, width int, title string, th theme) {
+	if width <= 0 {
+		return
+	}
+	tw := ansi.StringWidth(title)
+	if tw+2 >= width {
+		drawLine(scr, x, y, width, th.section.Render(truncate(title, width)))
+		return
+	}
+	rule := strings.Repeat("─", width-tw-1)
+	drawLine(scr, x, y, width, th.section.Render(title)+" "+th.border.Render(rule))
+}
+
+// renderKeyHints styles a " · "-separated key-hint bar so each key token is
+// highlighted while its description stays muted, preserving exact plain text.
+func renderKeyHints(hints string, th theme) string {
+	if hints == "" {
+		return ""
+	}
+	parts := strings.Split(hints, " · ")
+	styled := make([]string, len(parts))
+	for i, part := range parts {
+		if idx := strings.IndexByte(part, ':'); idx > 0 {
+			styled[i] = th.keyHint.Render(part[:idx]) + th.muted.Render(part[idx:])
+		} else if idx := strings.IndexByte(part, ' '); idx > 0 {
+			styled[i] = th.keyHint.Render(part[:idx]) + th.muted.Render(part[idx:])
+		} else {
+			styled[i] = th.muted.Render(part)
+		}
+	}
+	return strings.Join(styled, th.muted.Render(" · "))
 }
 
 // itoa is a tiny integer formatter avoiding fmt allocations in hot draw paths.

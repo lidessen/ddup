@@ -2,6 +2,8 @@ package tui
 
 import (
 	"context"
+	"fmt"
+	"strings"
 
 	tea "charm.land/bubbletea/v2"
 	uv "github.com/charmbracelet/ultraviolet"
@@ -10,6 +12,8 @@ import (
 )
 
 const historyLimit = 200
+
+var historyKindFilters = []string{"all", "cleanup", "upgrade"}
 
 type historyLoadedMsg struct {
 	records []store.AuditRecord
@@ -27,12 +31,18 @@ type historyTab struct {
 	loading bool
 	err     error
 
-	cursor int
-	scroll int
-	rows   int
+	filterIdx int
+	searchOn  bool
+	searchStr string
+	cursor    int
+	scroll    int
+	rows      int
 }
 
-var _ component = (*historyTab)(nil)
+var (
+	_ component        = (*historyTab)(nil)
+	_ textInputCapture = (*historyTab)(nil)
+)
 
 func newHistoryTab(ctx context.Context, opts Options) *historyTab {
 	return &historyTab{opts: opts, ctx: ctx, th: styles}
@@ -57,12 +67,43 @@ func (t *historyTab) loadCmd() tea.Cmd {
 	}
 }
 
+func (t *historyTab) CapturesTextInput() bool { return t.searchOn }
+
 func (t *historyTab) KeyHints() string {
-	return "↑↓ move · enter details · r refresh"
+	return "↑↓ move · enter details · f filter · / search · r refresh"
+}
+
+func (t *historyTab) visible() []store.AuditRecord {
+	kind := historyKindFilters[t.filterIdx]
+	query := strings.ToLower(strings.TrimSpace(t.searchStr))
+	if kind == "all" && query == "" {
+		return t.records
+	}
+	out := make([]store.AuditRecord, 0, len(t.records))
+	for _, r := range t.records {
+		if kind != "all" && r.Kind != kind {
+			continue
+		}
+		if query != "" {
+			matched := false
+			for _, field := range []string{r.EntryID, r.Kind, r.Action, r.Status, r.Target} {
+				if field != "" && fuzzySubsequence(query, field) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		out = append(out, r)
+	}
+	return out
 }
 
 func (t *historyTab) clamp() {
-	if len(t.records) == 0 {
+	vis := t.visible()
+	if len(vis) == 0 {
 		t.cursor = 0
 		t.scroll = 0
 		return
@@ -70,8 +111,8 @@ func (t *historyTab) clamp() {
 	if t.cursor < 0 {
 		t.cursor = 0
 	}
-	if t.cursor >= len(t.records) {
-		t.cursor = len(t.records) - 1
+	if t.cursor >= len(vis) {
+		t.cursor = len(vis) - 1
 	}
 	rows := t.rows
 	if rows < 1 {
@@ -83,7 +124,7 @@ func (t *historyTab) clamp() {
 	if t.cursor >= t.scroll+rows {
 		t.scroll = t.cursor - rows + 1
 	}
-	maxScroll := len(t.records) - rows
+	maxScroll := len(vis) - rows
 	if maxScroll < 0 {
 		maxScroll = 0
 	}
@@ -108,6 +149,37 @@ func (t *historyTab) Update(msg tea.Msg) tea.Cmd {
 	if !ok {
 		return nil
 	}
+	if t.searchOn {
+		ks := key.String()
+		switch ks {
+		case "esc":
+			t.searchOn = false
+			t.searchStr = ""
+			t.cursor = 0
+			t.scroll = 0
+		case "enter":
+			t.searchOn = false
+		case "backspace", "ctrl+h":
+			runes := []rune(t.searchStr)
+			if len(runes) > 0 {
+				t.searchStr = string(runes[:len(runes)-1])
+				t.cursor = 0
+				t.scroll = 0
+			}
+		case "ctrl+u":
+			t.searchStr = ""
+			t.cursor = 0
+			t.scroll = 0
+		default:
+			if text := keyInputText(key, ks); text != "" {
+				t.searchStr += text
+				t.cursor = 0
+				t.scroll = 0
+			}
+		}
+		return nil
+	}
+	vis := t.visible()
 	page := t.rows
 	if page < 2 {
 		page = 10
@@ -126,7 +198,22 @@ func (t *historyTab) Update(msg tea.Msg) tea.Cmd {
 	case "home":
 		t.cursor = 0
 	case "end":
-		t.cursor = len(t.records) - 1
+		t.cursor = len(vis) - 1
+	case "f":
+		t.filterIdx = (t.filterIdx + 1) % len(historyKindFilters)
+		t.cursor = 0
+		t.scroll = 0
+		return nil
+	case "/":
+		t.searchOn = true
+		return nil
+	case "esc":
+		if t.searchStr != "" {
+			t.searchStr = ""
+			t.cursor = 0
+			t.scroll = 0
+		}
+		return nil
 	case "r":
 		if t.opts.Store == nil {
 			return nil
@@ -135,18 +222,25 @@ func (t *historyTab) Update(msg tea.Msg) tea.Cmd {
 		t.err = nil
 		return t.loadCmd()
 	case "enter", "d":
-		if len(t.records) == 0 || t.cursor < 0 || t.cursor >= len(t.records) {
+		if len(vis) == 0 || t.cursor < 0 || t.cursor >= len(vis) {
 			return nil
 		}
-		rec := t.records[t.cursor]
+		rec := vis[t.cursor]
 		return requestDetail("Audit record #"+itoa(int(rec.ID)), formatAuditRecordDetail(rec))
 	}
 	t.clamp()
 	return nil
 }
 
+func historyEntryWidth(width int) int {
+	if width >= 120 {
+		return 28
+	}
+	return 20
+}
+
 func historyTargetWidth(width int) int {
-	fixed := 2 + 14 + 1 + 8 + 1 + 7 + 1 + 20 + 1 + 9 + 1 + 8 + 1
+	fixed := 2 + 14 + 1 + 8 + 1 + 7 + 1 + historyEntryWidth(width) + 1 + 9 + 1 + 8 + 1
 	w := width - fixed
 	if w < 8 {
 		w = 8
@@ -155,6 +249,7 @@ func historyTargetWidth(width int) int {
 }
 
 func formatHistoryRow(rec store.AuditRecord, width int) string {
+	entryW := historyEntryWidth(width)
 	targetW := historyTargetWidth(width)
 	status := rec.Status
 	if rec.DryRun {
@@ -163,9 +258,48 @@ func formatHistoryRow(rec store.AuditRecord, width int) string {
 	if rec.Error != "" {
 		status = "! " + status
 	}
+	bytesStr := formatBytes(rec.BytesReclaimed)
+	if rec.Kind == "upgrade" && rec.BytesReclaimed == 0 {
+		bytesStr = "—"
+	}
 	row := "  " + fit(formatTimestamp(rec.CreatedAt), 14) + " " + fit(status, 8) + " " +
-		fit(rec.Kind, 7) + " " + fit(rec.EntryID, 20) + " " + fit(rec.Action, 9) + " " +
-		fit(formatBytes(rec.BytesReclaimed), 8) + " " + fit(rec.Target, targetW)
+		fit(rec.Kind, 7) + " " + fit(rec.EntryID, entryW) + " " + fit(rec.Action, 9) + " " +
+		padLeft(bytesStr, 8) + " " + fit(rec.Target, targetW)
+	return truncate(row, width)
+}
+
+func renderHistoryRow(rec store.AuditRecord, width int, th theme) string {
+	entryW := historyEntryWidth(width)
+	targetW := historyTargetWidth(width)
+	status := rec.Status
+	if rec.DryRun {
+		status = "D " + status
+	}
+	if rec.Error != "" {
+		status = "! " + status
+	}
+	statusStyle := th.muted
+	switch {
+	case rec.Status == "failed" || rec.Status == "error" || rec.Error != "":
+		statusStyle = th.danger
+	case rec.DryRun:
+		statusStyle = th.muted
+	case rec.Status == "ok":
+		statusStyle = th.success
+	case rec.Status == "skipped":
+		statusStyle = th.warning
+	}
+	bytesStr := formatBytes(rec.BytesReclaimed)
+	if rec.Kind == "upgrade" && rec.BytesReclaimed == 0 {
+		bytesStr = "—"
+	}
+	row := "  " + th.muted.Render(fit(formatTimestamp(rec.CreatedAt), 14)) + " " +
+		statusStyle.Render(fit(status, 8)) + " " +
+		th.muted.Render(fit(rec.Kind, 7)) + " " +
+		fit(rec.EntryID, entryW) + " " +
+		th.muted.Render(fit(rec.Action, 9)) + " " +
+		padLeft(bytesStr, 8) + " " +
+		fit(rec.Target, targetW)
 	return truncate(row, width)
 }
 
@@ -174,7 +308,16 @@ func (t *historyTab) Draw(scr uv.ScreenBuffer, area uv.Rectangle) {
 		return
 	}
 	width := area.Dx()
+	vis := t.visible()
 	summary := "History — " + plural(len(t.records), "record", "records")
+	if t.filterIdx != 0 {
+		summary += " · filter: " + historyKindFilters[t.filterIdx] + " (" + itoa(len(vis)) + ")"
+	}
+	if t.searchOn {
+		summary += fmt.Sprintf(" · search: %q▌", t.searchStr)
+	} else if t.searchStr != "" {
+		summary += fmt.Sprintf(" · search: %q (%d)", t.searchStr, len(vis))
+	}
 	switch {
 	case t.opts.Store == nil:
 		summary = "History — state store unavailable"
@@ -183,7 +326,7 @@ func (t *historyTab) Draw(scr uv.ScreenBuffer, area uv.Rectangle) {
 	case t.err != nil:
 		summary += " · error: " + t.err.Error()
 	default:
-		if t.opts.StorePath != "" {
+		if t.opts.StorePath != "" && t.filterIdx == 0 && !t.searchOn && t.searchStr == "" {
 			summary += " · store: " + t.opts.StorePath
 		}
 	}
@@ -192,10 +335,11 @@ func (t *historyTab) Draw(scr uv.ScreenBuffer, area uv.Rectangle) {
 		return
 	}
 
+	entryW := historyEntryWidth(width)
 	targetW := historyTargetWidth(width)
 	header := "  " + fit("TIME", 14) + " " + fit("STATUS", 8) + " " + fit("KIND", 7) + " " +
-		fit("ENTRY", 20) + " " + fit("ACTION", 9) + " " + fit("BYTES", 8) + " " + fit("TARGET", targetW)
-	drawLine(scr, area.Min.X, area.Min.Y+1, width, t.th.muted.Render(truncate(header, width)))
+		fit("ENTRY", entryW) + " " + fit("ACTION", 9) + " " + padLeft("BYTES", 8) + " " + fit("TARGET", targetW)
+	drawLine(scr, area.Min.X, area.Min.Y+1, width, t.th.colHeader.Render(truncate(header, width)))
 
 	t.rows = area.Dy() - 2
 	if t.rows < 1 {
@@ -203,13 +347,15 @@ func (t *historyTab) Draw(scr uv.ScreenBuffer, area uv.Rectangle) {
 	}
 	t.clamp()
 
-	if len(t.records) == 0 {
+	if len(vis) == 0 {
 		if area.Dy() >= 3 {
 			msg := "  No audit records yet."
 			if t.opts.Store == nil {
 				msg = "  State store is unavailable."
 			} else if t.loading {
 				msg = "  Loading audit history…"
+			} else if len(t.records) > 0 {
+				msg = "  No audit records match the current filter."
 			}
 			drawLine(scr, area.Min.X, area.Min.Y+2, width, t.th.muted.Render(truncate(msg, width)))
 		}
@@ -217,19 +363,18 @@ func (t *historyTab) Draw(scr uv.ScreenBuffer, area uv.Rectangle) {
 	}
 	for i := 0; i < t.rows; i++ {
 		idx := t.scroll + i
-		if idx >= len(t.records) {
+		if idx >= len(vis) {
 			break
 		}
-		rec := t.records[idx]
-		row := formatHistoryRow(rec, width)
-		style := t.th.body
+		rec := vis[idx]
 		if idx == t.cursor {
-			style = t.th.cursor
-		} else if rec.Status == "failed" || rec.Status == "error" || rec.Error != "" {
-			style = t.th.danger
-		} else if rec.DryRun {
-			style = t.th.muted
+			row := formatHistoryRow(rec, width)
+			if strings.HasPrefix(row, "  ") {
+				row = "▸ " + row[2:]
+			}
+			drawLine(scr, area.Min.X, area.Min.Y+2+i, width, t.th.cursor.Render(padRight(row, width)))
+			continue
 		}
-		drawLine(scr, area.Min.X, area.Min.Y+2+i, width, style.Render(padRight(row, width)))
+		drawLine(scr, area.Min.X, area.Min.Y+2+i, width, renderHistoryRow(rec, width, t.th))
 	}
 }

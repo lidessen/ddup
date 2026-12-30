@@ -9,6 +9,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	uv "github.com/charmbracelet/ultraviolet"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/lidessen/ddup/internal/registry"
 )
@@ -360,8 +361,21 @@ func (m *Model) draw() {
 
 	// Header row.
 	if m.height >= 1 {
-		header := m.th.title.Render(" DDUP ") + " " + m.opts.Version + " · config: " + m.configLabel()
-		drawLine(m.scr, 0, 0, m.width, header)
+		brandLabel := " DDUP "
+		if m.opts.Version != "" {
+			brandLabel = " DDUP " + m.opts.Version + " "
+		}
+		left := m.th.brand.Render(brandLabel) +
+			m.th.muted.Render(" · config: ") + m.configLabel()
+		right := ""
+		if ov, ok := m.tabs[tabOverview].(*overviewTab); ok && ov.awakeKnown && ov.awakeStatus.Active {
+			right = m.th.success.Render("AWAKE") + "  "
+		}
+		right += m.th.muted.Render(itoa(int(m.activeTab)+1) + "/" + itoa(int(tabCount)))
+		drawLine(m.scr, 0, 0, m.width, left)
+		if rw := ansi.StringWidth(right); rw > 0 && m.width-rw > 20 {
+			drawLine(m.scr, m.width-rw, 0, rw, right)
+		}
 	}
 	// Tab bar row.
 	if m.height >= 2 {
@@ -373,19 +387,18 @@ func (m *Model) draw() {
 			m.tabs[m.activeTab].Draw(m.scr, area)
 		}
 	}
-	// Status row and key-hint row.
+	// Status row / bottom divider and key-hint row.
 	if m.height >= 4 {
 		statusRow := m.height - 2
-		statusText := m.contextSummary()
-		style := m.th.muted
 		if m.status != "" {
-			statusText = m.status
-			style = m.th.muted
+			style := m.th.muted
 			if m.statusErr {
 				style = m.th.danger
 			}
+			drawLine(m.scr, 0, statusRow, m.width, style.Render(truncate(m.status, m.width)))
+		} else {
+			drawDividerWithLabel(m.scr, 0, statusRow, m.width, m.contextSummary(), m.th)
 		}
-		drawLine(m.scr, 0, statusRow, m.width, style.Render(truncate(statusText, m.width)))
 	}
 	if m.height >= 1 {
 		hints := ""
@@ -394,7 +407,7 @@ func (m *Model) draw() {
 		} else if m.activeTab >= 0 && int(m.activeTab) < len(m.tabs) && m.tabs[m.activeTab] != nil {
 			hints = m.tabs[m.activeTab].KeyHints() + " · tab/1-7: switch · q: quit"
 		}
-		drawLine(m.scr, 0, m.height-1, m.width, m.th.muted.Render(truncate(hints, m.width)))
+		drawLine(m.scr, 0, m.height-1, m.width, renderKeyHints(hints, m.th))
 	}
 	// Modal overlay drawn last so it sits on top of everything.
 	if m.dialog != nil {

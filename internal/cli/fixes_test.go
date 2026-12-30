@@ -20,9 +20,6 @@ func TestCLIJSONErrorContractOnReachableErrorPaths(t *testing.T) {
 	}{
 		{"unknown flag with trailing json", []string{"scan", "--bogus", "--json"}},
 		{"unknown flag before json", []string{"--json", "scan", "--bogus"}},
-		{"tui unknown flag with json", []string{"tui", "--bogus", "--json"}},
-		{"tui json", []string{"tui", "--json"}},
-		{"tui json before command", []string{"--json", "tui"}},
 		{"unknown command with json", []string{"nope", "--json"}},
 		{"history invalid limit with json", []string{"history", "--limit", "0", "--json"}},
 	}
@@ -282,7 +279,7 @@ func TestJSONBooleanFlagFormsMatchPflag(t *testing.T) {
 	// enable the JSON error envelope just like --json=true.
 	for _, args := range [][]string{
 		{"scan", "--bogus", "--json=1"},
-		{"tui", "--bogus", "--json=TRUE"},
+		{"clean", "--bogus", "--json=TRUE"},
 		{"scan", "--bogus", "--json=t"},
 	} {
 		res := runCLI(t, env.opts(args...))

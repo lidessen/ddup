@@ -35,8 +35,8 @@ func TestAppsListAndUninstallLocalBinTrashFirst(t *testing.T) {
 		}
 	}
 
-	// Uninstall dry-run preview does not mutate file or create state.db.
-	prevRes := runCLI(t, env.opts("uninstall", "cli:local/sample-cli", "--json"))
+	// Uninstall --dry-run preview does not mutate file or create state.db.
+	prevRes := runCLI(t, env.opts("uninstall", "--dry-run", "cli:local/sample-cli", "--json"))
 	if prevRes.err != nil {
 		t.Fatalf("uninstall preview: %v (stderr %s)", prevRes.err, prevRes.stderr)
 	}
@@ -48,10 +48,10 @@ func TestAppsListAndUninstallLocalBinTrashFirst(t *testing.T) {
 		t.Fatalf("dry-run mutated binPath: %v", err)
 	}
 
-	// Execute Trash-first uninstall.
-	execRes := runCLI(t, env.opts("apps", "uninstall", "cli:local/sample-cli", "--apply", "--json"))
+	// Execute Trash-first uninstall directly in non-TTY (no --apply needed).
+	execRes := runCLI(t, env.opts("apps", "uninstall", "cli:local/sample-cli", "--json"))
 	if execRes.err != nil {
-		t.Fatalf("apps uninstall --apply: %v (stderr %s)", execRes.err, execRes.stderr)
+		t.Fatalf("apps uninstall: %v (stderr %s)", execRes.err, execRes.stderr)
 	}
 	rep := parseJSON[apps.UninstallReport](t, execRes.stdout)
 	if rep.DryRun || rep.AuditRecords != 1 || rep.Items[0].Status != "ok" {

@@ -75,39 +75,48 @@ Matched cleanup entries from DDUP's registry are surfaced directly.`,
 				RegistryEntries: entries,
 			}
 
+			pal := st.palette()
+			dispHome := st.displayHome()
 			if len(args) == 0 {
 				includeSys := !noSystem && runtime.GOOS == "darwin" && st.opts.HomeDir == ""
+				prog := startCLIProgress(st.errOut(), st.useProgress(), st.useColor(), "Analyzing disk usage")
 				rep, err := analyze.AnalyzeOverview(cmd.Context(), opts, includeSys)
+				prog.Stop()
 				if err != nil {
 					return err
 				}
 				if st.jsonOutput {
 					return writeJSON(st.out(), rep)
 				}
-				writeAnalyzeHuman(st.out(), rep)
+				writeAnalyzeHuman(st.out(), rep, pal, dispHome)
 				return nil
 			}
 
 			if len(args) == 1 {
+				prog := startCLIProgress(st.errOut(), st.useProgress(), st.useColor(), "Analyzing "+args[0])
 				rep, err := analyze.AnalyzePath(cmd.Context(), args[0], opts)
+				prog.Stop()
 				if err != nil {
 					return err
 				}
 				if st.jsonOutput {
 					return writeJSON(st.out(), rep)
 				}
-				writeAnalyzeHuman(st.out(), rep)
+				writeAnalyzeHuman(st.out(), rep, pal, dispHome)
 				return nil
 			}
 
 			reports := make([]*analyze.Report, 0, len(args))
+			prog := startCLIProgress(st.errOut(), st.useProgress(), st.useColor(), "Analyzing paths")
 			for _, p := range args {
 				rep, err := analyze.AnalyzePath(cmd.Context(), p, opts)
 				if err != nil {
+					prog.Stop()
 					return err
 				}
 				reports = append(reports, rep)
 			}
+			prog.Stop()
 			if st.jsonOutput {
 				return writeJSON(st.out(), analyzeMultiOutput{Reports: reports})
 			}
@@ -115,7 +124,7 @@ Matched cleanup entries from DDUP's registry are surfaced directly.`,
 				if i > 0 {
 					writeLine(st.out(), "")
 				}
-				writeAnalyzeHuman(st.out(), rep)
+				writeAnalyzeHuman(st.out(), rep, pal, dispHome)
 			}
 			return nil
 		},
@@ -129,14 +138,19 @@ Matched cleanup entries from DDUP's registry are surfaced directly.`,
 	return cmd
 }
 
-func writeAnalyzeHuman(out io.Writer, rep *analyze.Report) {
+func writeAnalyzeHuman(out io.Writer, rep *analyze.Report, pal cliPalette, home string) {
 	if rep.Volume != nil && rep.Volume.TotalBytes > 0 {
-		writeLine(out, "Volume (%s): %s / %s used (%.1f%%) | %s free",
-			rep.Volume.MountPoint,
-			formatBytes(int64(rep.Volume.UsedBytes)),
+		meter := ""
+		if pal.enabled {
+			meter = pal.Meter(rep.Volume.UsedPercent, 10) + " "
+		}
+		writeLine(out, "%s %s%s / %s used (%.1f%%) | %s free",
+			pal.Muted(fmt.Sprintf("Volume (%s):", rep.Volume.MountPoint)),
+			meter,
+			pal.Bold(formatBytes(int64(rep.Volume.UsedBytes))),
 			formatBytes(int64(rep.Volume.TotalBytes)),
 			rep.Volume.UsedPercent,
-			formatBytes(int64(rep.Volume.FreeBytes)),
+			pal.Ok(formatBytes(int64(rep.Volume.FreeBytes))),
 		)
 	}
 	mode := "Analyze"
@@ -145,44 +159,44 @@ func writeAnalyzeHuman(out io.Writer, rep *analyze.Report) {
 	}
 	statusNote := ""
 	if rep.ScanStatus != analyze.StatusComplete {
-		statusNote = " [" + rep.ScanStatus + "]"
+		statusNote = " " + pal.Warn("["+rep.ScanStatus+"]")
 	}
 	writeLine(out, "%s %s: %s across %d files (%dms)%s",
-		mode, rep.Path, formatBytes(rep.TotalBytes), rep.TotalFiles, rep.DurationMS, statusNote)
+		pal.Title(mode), shortenHome(rep.Path, home), pal.Bold(formatBytes(rep.TotalBytes)), rep.TotalFiles, rep.DurationMS, statusNote)
 
 	if len(rep.Entries) > 0 {
 		writeLine(out, "")
 		if rep.Overview {
-			writeLine(out, "Top Locations:")
+			writeLine(out, "%s", pal.Heading("Top Locations:"))
 		} else {
-			writeLine(out, "Largest Entries:")
+			writeLine(out, "%s", pal.Heading("Largest Entries:"))
 		}
 		for _, e := range rep.Entries {
-			writeAnalyzeEntryLine(out, e, rep.TotalBytes)
+			writeAnalyzeEntryLine(out, e, rep.TotalBytes, pal, home)
 		}
 	}
 
 	if len(rep.Insights) > 0 {
 		writeLine(out, "")
-		writeLine(out, "Developer / System Hotspots (not additive with Top Locations):")
+		writeLine(out, "%s", pal.Heading("Developer / System Hotspots (not additive with Top Locations):"))
 		for _, ins := range rep.Insights {
-			writeAnalyzeEntryLine(out, ins, 0)
+			writeAnalyzeEntryLine(out, ins, 0, pal, home)
 		}
 	}
 
 	if len(rep.LargeFiles) > 0 {
 		writeLine(out, "")
-		writeLine(out, "Largest Files:")
+		writeLine(out, "%s", pal.Heading("Largest Files:"))
 		for _, lf := range rep.LargeFiles {
-			writeLine(out, "  %10s  %s", formatBytes(lf.Size), lf.Path)
+			writeLine(out, "  %s  %s", pal.Bold(fmt.Sprintf("%10s", formatBytes(lf.Size))), shortenHome(lf.Path, home))
 		}
 	}
 }
 
-func writeAnalyzeEntryLine(out io.Writer, e analyze.Entry, totalBytes int64) {
+func writeAnalyzeEntryLine(out io.Writer, e analyze.Entry, totalBytes int64, pal cliPalette, home string) {
 	pct := ""
 	if totalBytes > 0 && e.Size > 0 {
-		pct = fmt.Sprintf(" %5.1f%%", float64(e.Size)*100/float64(totalBytes))
+		pct = pal.Muted(fmt.Sprintf(" %5.1f%%", float64(e.Size)*100/float64(totalBytes)))
 	}
 	var tags []string
 	if e.Status != analyze.StatusComplete {
@@ -195,15 +209,13 @@ func writeAnalyzeEntryLine(out io.Writer, e analyze.Entry, totalBytes int64) {
 	}
 	suffix := ""
 	if len(tags) > 0 {
-		suffix = "  [" + strings.Join(tags, "; ") + "]"
+		suffix = "  " + pal.Accent("["+strings.Join(tags, "; ")+"]")
 	}
 	label := e.Name
-	if !e.Insight && e.Path != "" && e.Name != e.Path && !strings.HasPrefix(e.Name, "~/") {
-		label = e.Name
-	}
+	sizeStr := pal.Bold(fmt.Sprintf("%10s", formatBytes(e.Size)))
 	if e.Insight {
-		writeLine(out, "  %10s  %-28s  %s%s", formatBytes(e.Size), label, e.Path, suffix)
+		writeLine(out, "  %s  %-28s  %s%s", sizeStr, label, pal.Muted(shortenHome(e.Path, home)), suffix)
 	} else {
-		writeLine(out, "  %10s%s  %8d files  %s%s", formatBytes(e.Size), pct, e.Files, label, suffix)
+		writeLine(out, "  %s%s  %s  %s%s", sizeStr, pct, pal.Muted(fmt.Sprintf("%8d files", e.Files)), label, suffix)
 	}
 }

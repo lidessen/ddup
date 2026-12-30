@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -30,7 +29,6 @@ var commandOrder = []string{
 	"migrate",
 	"monitor",
 	"awake",
-	"tui",
 }
 
 // Execute builds the Cobra command tree, applies Fang styling/version/signal
@@ -121,9 +119,11 @@ func buildRoot(st *cliState) *cobra.Command {
 		Long: `DDUP (DayDayUp) v2 is a declarative, safe-by-default macOS cleanup,
 upgrade, and system utility workbench.
 
-Every mutating command follows Scan → Plan → Execute. Cleanup and upgrade
-commands preview with a pure Plan unless --apply is passed, deletions are
-Trash-first by default, and all executions are audited in ~/.ddup/state.db.`,
+Running ddup in a terminal opens the interactive workbench. Mutating commands
+(clean, upgrade, uninstall) open interactive selection/confirmation in a
+terminal, execute directly non-interactively (or with -y/--yes), and accept
+-n/--dry-run for a pure zero-mutation preview. Deletions are Trash-first by
+default and all executions are audited in ~/.ddup/state.db.`,
 		Args:         cobra.NoArgs,
 		SilenceUsage: true,
 		PersistentPreRunE: func(*cobra.Command, []string) error {
@@ -160,7 +160,6 @@ Trash-first by default, and all executions are audited in ~/.ddup/state.db.`,
 		newMigrateCommand(st),
 		newMonitorCommand(st),
 		newAwakeCommand(st),
-		newTUICommand(st),
 	)
 	return root
 }
@@ -233,26 +232,9 @@ func runRootSummary(st *cliState, asJSON bool) error {
 	}
 	writeLine(w, "state:   %s", summary.StorePath)
 	writeLine(w, "entries: %d (%d cleanup, %d upgrade)", summary.EntryCount, summary.CleanupEntries, summary.UpgradeEntries)
-	writeLine(w, "commands: analyze, apps, scan, clean, uninstall, upgrade, registry, history, migrate, monitor, awake, tui")
+	writeLine(w, "commands: analyze, apps, scan, clean, uninstall, upgrade, registry, history, migrate, monitor, awake")
 	writeLine(w, "run `ddup <command> --help` for details, or `ddup --json` for machine-readable output")
 	return nil
-}
-
-func newTUICommand(st *cliState) *cobra.Command {
-	return &cobra.Command{
-		Use:   "tui",
-		Short: "Launch the interactive Bubble Tea TUI",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			if st.jsonOutput {
-				return errors.New("cli: tui is interactive and does not produce --json output; use the other subcommands with --json")
-			}
-			if !st.isTTY() {
-				return fmt.Errorf("%w (no interactive terminal detected)", ErrTUINonInteractive)
-			}
-			return st.launchTUI(cmd.Context())
-		},
-	}
 }
 
 func fileExists(path string) bool {

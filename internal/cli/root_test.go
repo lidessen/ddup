@@ -47,10 +47,13 @@ func TestRootNonTTYJSONSummary(t *testing.T) {
 	if out.TUI {
 		t.Fatal("json summary must report tui=false")
 	}
-	for _, cmd := range []string{"scan", "clean", "upgrade", "registry", "history", "migrate", "monitor", "awake", "tui"} {
+	for _, cmd := range []string{"scan", "clean", "upgrade", "registry", "history", "migrate", "monitor", "awake"} {
 		if !containsString(out.Commands, cmd) {
 			t.Errorf("summary commands missing %q: %v", cmd, out.Commands)
 		}
+	}
+	if containsString(out.Commands, "tui") {
+		t.Errorf("summary commands should not expose redundant tui subcommand: %v", out.Commands)
 	}
 	if _, err := os.Stat(env.storePath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("root summary should not create state db, stat err=%v", err)
@@ -155,64 +158,11 @@ func TestRootTTYNilTUIRunnerFailsCleanly(t *testing.T) {
 	}
 }
 
-func TestTUICommandNonTTYFails(t *testing.T) {
+func TestTUISubcommandIsRemoved(t *testing.T) {
 	env := newTestEnv(t)
-	called := false
-	opts := env.opts("tui")
-	opts.IsTTY = func() bool { return false }
-	opts.TUIRunner = func(context.Context, TUIDeps) error {
-		called = true
-		return nil
-	}
-	res := runCLI(t, opts)
-	if !errors.Is(res.err, ErrTUINonInteractive) {
-		t.Fatalf("err = %v, want ErrTUINonInteractive", res.err)
-	}
-	if called {
-		t.Fatal("runner called in non-TTY tui")
-	}
-}
-
-func TestTUICommandTTYLaunches(t *testing.T) {
-	env := newTestEnv(t)
-	called := false
-	opts := env.opts("tui")
-	opts.IsTTY = func() bool { return true }
-	opts.TUIRunner = func(_ context.Context, deps TUIDeps) error {
-		called = true
-		if deps.Engine == nil || deps.Store == nil || deps.Config == nil {
-			t.Error("tui command deps incomplete")
-		}
-		return nil
-	}
-	res := runCLI(t, opts)
-	if res.err != nil {
-		t.Fatalf("tui: %v", res.err)
-	}
-	if !called {
-		t.Fatal("runner not called for tui")
-	}
-}
-
-func TestTUICommandJSONReturnsJSONError(t *testing.T) {
-	env := newTestEnv(t)
-	called := false
-	opts := env.opts("tui", "--json")
-	opts.IsTTY = func() bool { return true }
-	opts.TUIRunner = func(context.Context, TUIDeps) error {
-		called = true
-		return nil
-	}
-	res := runCLI(t, opts)
+	res := runCLI(t, env.opts("tui"))
 	if res.err == nil {
-		t.Fatal("expected error for tui --json")
-	}
-	if called {
-		t.Fatal("runner must not be called for tui --json")
-	}
-	envelope := parseJSON[map[string]string](t, res.stdout)
-	if !strings.Contains(envelope["error"], "interactive") {
-		t.Fatalf("unexpected JSON error envelope: %v", envelope)
+		t.Fatal("expected unknown command error for removed tui subcommand")
 	}
 }
 

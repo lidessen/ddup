@@ -269,3 +269,44 @@ func TestOverviewScrollsWithSmallViewport(t *testing.T) {
 	}
 	assertViewFits(t, m)
 }
+
+func TestOverviewTwoColumnCardsOnWideTerminal(t *testing.T) {
+	cfg := config.DefaultConfig()
+	mon := &fakeMonitor{sampleFn: func(context.Context) (monitor.Snapshot, error) {
+		snap := testSnapshot()
+		snap.TopProcesses = monitor.ProcessStats{
+			Status:   monitor.StatusAvailable,
+			ByCPU:    []monitor.ProcessInfo{{Name: "WindowServer", PID: 100, CPUPercent: 14.2, MemoryBytes: 120 << 20}},
+			ByMemory: []monitor.ProcessInfo{{Name: "Cursor", PID: 200, CPUPercent: 4.5, MemoryBytes: 2 << 30}},
+		}
+		return snap, nil
+	}}
+	aw := &fakeAwake{status: awake.Status{Active: true, Platform: "darwin", Supported: true, Backend: "caffeinate"}}
+	m := newTestModel(t, Options{
+		Config:   cfg,
+		Entries:  sampleEntries(),
+		Monitor:  mon,
+		Awake:    aw,
+		HomeDir:  "/Users/tester",
+		TrashDir: "/Users/tester/.Trash",
+	})
+	send(m, tea.WindowSizeMsg{Width: 124, Height: 28})
+	pump(t, m, m.Init())
+	view := plainView(m)
+	for _, want := range []string{"╭─", "SYSTEM HEALTH", "TOP PROCESSES", "REGISTRY & CONFIG", "KEEP AWAKE & SCAN", "AWAKE", "WindowServer", "Cursor"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("wide 2-column overview missing %q:\n%s", want, view)
+		}
+	}
+	// Verify true 2x2 symmetry: every box bottom line has two aligned ╰...╯ corners.
+	bottomLines := 0
+	for _, line := range strings.Split(view, "\n") {
+		if strings.Count(line, "╰") == 2 && strings.Count(line, "╯") == 2 {
+			bottomLines++
+		}
+	}
+	if bottomLines != 2 {
+		t.Errorf("expected 2 symmetrical card rows with paired bottom borders, got %d:\n%s", bottomLines, view)
+	}
+	assertViewFits(t, m)
+}

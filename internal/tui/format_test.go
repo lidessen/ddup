@@ -8,6 +8,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/lidessen/ddup/internal/engine"
+	"github.com/lidessen/ddup/internal/primitives"
 	"github.com/lidessen/ddup/internal/registry"
 	"github.com/lidessen/ddup/internal/store"
 )
@@ -255,5 +256,44 @@ func TestRegistryRowAndKindTitle(t *testing.T) {
 	}
 	if yesNo(true) != "yes" || yesNo(false) != "no" {
 		t.Fatalf("yesNo mismatch")
+	}
+}
+
+func TestUpgradeFormattingOmitsTrashAndDanglingArrows(t *testing.T) {
+	if got := formatVersionSpan("2.1.353", ""); got != "2.1.353" {
+		t.Fatalf("formatVersionSpan current-only = %q, want 2.1.353", got)
+	}
+	if got := formatVersionSpan("2.1.353", "2.1.358"); got != "2.1.353 → 2.1.358" {
+		t.Fatalf("formatVersionSpan both = %q", got)
+	}
+	plan := &engine.Plan{
+		DryRun: false,
+		OS:     "darwin",
+		Summary: engine.PlanSummary{
+			TotalEntries:      1,
+			ExecutableEntries: 1,
+			TotalItems:        1,
+			ExecutableItems:   1,
+		},
+		Entries: []engine.PlannedEntry{{
+			Entry: registry.Entry{ID: "claude-cli", Name: "Claude Code CLI", Kind: registry.KindUpgrade, Risk: registry.RiskCaution},
+			Risk:  "caution",
+			Allowed: true,
+			Items: []engine.PlannedItem{{
+				Selected: true,
+				Item: primitives.Item{
+					ID: "claude", Target: "Claude Code CLI", CurrentVersion: "2.1.353",
+				},
+			}},
+		}},
+	}
+	lines := strings.Join(formatConfirmLines(plan, true), "\n")
+	for _, forbidden := range []string{"Deletion mode", "0 B", "→ ?"} {
+		if strings.Contains(lines, forbidden) {
+			t.Errorf("upgrade confirm lines should not contain %q:\n%s", forbidden, lines)
+		}
+	}
+	if !strings.Contains(lines, "Claude Code CLI 2.1.353") {
+		t.Errorf("upgrade confirm lines missing clean version:\n%s", lines)
 	}
 }

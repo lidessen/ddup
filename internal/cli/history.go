@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"strings"
-	"text/tabwriter"
 
 	"github.com/spf13/cobra"
 
@@ -78,7 +77,7 @@ func newHistoryCommand(st *cliState) *cobra.Command {
 			if st.jsonOutput {
 				return writeJSON(st.out(), out)
 			}
-			writeHistoryHuman(st.out(), out)
+			writeHistoryHuman(st.out(), out, st.palette(), st.displayHome())
 			return nil
 		},
 	}
@@ -89,27 +88,80 @@ func newHistoryCommand(st *cliState) *cobra.Command {
 	return cmd
 }
 
-func writeHistoryHuman(out io.Writer, res historyOutput) {
+func writeHistoryHuman(out io.Writer, res historyOutput, pal cliPalette, home string) {
 	var totalBytes int64
 	for _, r := range res.Records {
 		if !r.DryRun && r.BytesReclaimed > 0 {
 			totalBytes += r.BytesReclaimed
 		}
 	}
+	storeDisplay := shortenHome(res.StorePath, home)
 	if totalBytes > 0 {
-		writeLine(out, "history: %d record(s), %s reclaimed (from %s)", res.Count, formatBytes(totalBytes), res.StorePath)
+		writeLine(out, "%s", pal.Title(fmt.Sprintf("history: %d record(s), %s reclaimed", res.Count, formatBytes(totalBytes)))+pal.Muted(" (from "+storeDisplay+")"))
 	} else {
-		writeLine(out, "history: %d record(s) from %s", res.Count, res.StorePath)
+		writeLine(out, "%s", pal.Title(fmt.Sprintf("history: %d record(s)", res.Count))+pal.Muted(" from "+storeDisplay))
 	}
 	if res.Count == 0 {
 		return
 	}
-	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "CREATED\tENTRY\tKIND\tACTION\tRISK\tSTATUS\tDRY-RUN\tSIZE\tTARGET")
+	entryW := 18
 	for _, r := range res.Records {
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%t\t%s\t%s\n",
-			r.CreatedAt.Format("2006-01-02 15:04:05"), r.EntryID, r.Kind, r.Action,
-			r.Risk, r.Status, r.DryRun, formatBytes(r.BytesReclaimed), r.Target)
+		if n := len([]rune(r.EntryID)); n > entryW {
+			entryW = n
+		}
 	}
-	_ = tw.Flush()
+	if entryW > 28 {
+		entryW = 28
+	}
+	writeLine(out, "%s", pal.Muted(fmt.Sprintf("%-19s  %-*s  %-7s  %-9s  %-11s  %-9s  %9s  %s",
+		"TIME", entryW, "ENTRY", "KIND", "ACTION", "RISK", "STATUS", "SIZE", "TARGET")))
+	for _, r := range res.Records {
+		ts := r.CreatedAt.Local().Format("2006-01-02 15:04:05")
+		entry := truncateRunes(r.EntryID, entryW)
+		sizeStr := formatBytes(r.BytesReclaimed)
+		if r.Kind == "upgrade" && r.BytesReclaimed == 0 {
+			sizeStr = "—"
+		}
+		statusRaw := r.Status
+		if r.DryRun {
+			statusRaw = "D " + statusRaw
+		}
+		statusPadded := fmt.Sprintf("%-9s", statusRaw)
+		var statusStyled string
+		switch {
+		case r.Status == "failed" || r.Status == "error" || r.Error != "":
+			statusStyled = pal.Danger(statusPadded)
+		case r.DryRun:
+			statusStyled = pal.Muted(statusPadded)
+		case r.Status == "ok":
+			statusStyled = pal.Ok(statusPadded)
+		case r.Status == "skipped":
+			statusStyled = pal.Warn(statusPadded)
+		default:
+			statusStyled = statusPadded
+		}
+		riskPadded := fmt.Sprintf("%-11s", r.Risk)
+		var riskStyled string
+		switch r.Risk {
+		case "destructive":
+			riskStyled = pal.Danger(riskPadded)
+		case "caution":
+			riskStyled = pal.Warn(riskPadded)
+		case "safe":
+			riskStyled = pal.Ok(riskPadded)
+		default:
+			riskStyled = pal.Muted(riskPadded)
+		}
+		target := shortenHome(r.Target, home)
+		writeLine(out, "%s  %-*s  %s  %s  %s  %s  %s  %s",
+			pal.Muted(ts),
+			entryW, entry,
+			pal.Muted(fmt.Sprintf("%-7s", r.Kind)),
+			pal.Muted(fmt.Sprintf("%-9s", r.Action)),
+			riskStyled,
+			statusStyled,
+			fmt.Sprintf("%9s", sizeStr),
+			target,
+		)
+	}
 }

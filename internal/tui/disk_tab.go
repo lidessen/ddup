@@ -290,8 +290,8 @@ func (t *diskTab) Draw(scr uv.ScreenBuffer, area uv.Rectangle) {
 	}
 
 	if y < area.Max.Y {
-		col := fmt.Sprintf("  %10s  %6s  %9s  %s", "SIZE", "SHARE", "FILES", "LOCATION")
-		drawLine(scr, x, y, w, t.th.muted.Render(truncate(col, w)))
+		col := fmt.Sprintf("  %10s  %-8s  %6s  %9s  %s", "SIZE", "BAR", "SHARE", "FILES", "LOCATION")
+		drawLine(scr, x, y, w, t.th.colHeader.Render(truncate(col, w)))
 		y++
 	}
 
@@ -324,9 +324,12 @@ func (t *diskTab) Draw(scr uv.ScreenBuffer, area uv.Rectangle) {
 	for i := t.scroll; i < end; i++ {
 		e := items[i]
 		pct := "  -  "
+		pctVal := 0.0
 		if total > 0 && e.Size > 0 {
-			pct = fmt.Sprintf("%5.1f%%", float64(e.Size)*100/float64(total))
+			pctVal = float64(e.Size) * 100 / float64(total)
+			pct = fmt.Sprintf("%5.1f%%", pctVal)
 		}
+		bar := renderBar(pctVal, 8)
 		label := e.Name
 		if e.IsDir && !strings.HasSuffix(label, "/") {
 			label += "/"
@@ -343,15 +346,22 @@ func (t *diskTab) Draw(scr uv.ScreenBuffer, area uv.Rectangle) {
 		if len(tags) > 0 {
 			label += "  [" + strings.Join(tags, " · ") + "]"
 		}
-		prefix := "  "
 		if i == t.cursor {
-			prefix = "▸ "
+			line := fmt.Sprintf("▸ %10s  %s  %6s  %9d  %s", formatBytes(e.Size), bar, pct, e.Files, filepath.ToSlash(label))
+			drawLine(scr, x, y+(i-t.scroll), w, t.th.cursor.Render(padRight(truncate(line, w), w)))
+			continue
 		}
-		line := fmt.Sprintf("%s%10s  %6s  %9d  %s", prefix, formatBytes(e.Size), pct, e.Files, filepath.ToSlash(label))
-		style := t.th.body
-		if i == t.cursor {
-			style = t.th.cursor
+		barStyle := t.th.section
+		if pctVal >= 50 {
+			barStyle = t.th.warning
 		}
-		drawLine(scr, x, y+(i-t.scroll), w, style.Render(truncate(line, w)))
+		line := fmt.Sprintf("  %s  %s  %s  %s  %s",
+			t.th.header.Render(fmt.Sprintf("%10s", formatBytes(e.Size))),
+			barStyle.Render(bar),
+			t.th.muted.Render(fmt.Sprintf("%6s", pct)),
+			t.th.muted.Render(fmt.Sprintf("%9d", e.Files)),
+			filepath.ToSlash(label),
+		)
+		drawLine(scr, x, y+(i-t.scroll), w, truncate(line, w))
 	}
 }

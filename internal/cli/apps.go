@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"strings"
@@ -29,7 +30,8 @@ type appsUninstallFlags struct {
 	withData  bool
 	permanent bool
 	force     bool
-	apply     bool
+	dryRun    bool
+	yes       bool
 }
 
 func newAppsCommand(st *cliState) *cobra.Command {
@@ -44,8 +46,9 @@ CLI tools (npm, uv, pipx, gh extensions, ~/.local/bin, ~/go/bin, ~/.cargo/bin)
 with disk usage and last-used timestamps.
 
 Running ` + "`ddup apps`" + ` with no subcommand lists installed software. Use
-` + "`ddup apps info <target>`" + ` to inspect leftovers and ` + "`ddup apps uninstall <target...>`" + `
-(dry-run by default; pass --apply to execute) to safely uninstall.`,
+` + "`ddup apps info <target>`" + ` to inspect leftovers and ` + "`ddup apps uninstall [target...]`" + `
+(interactive in a terminal; pass -n/--dry-run to preview or -y/--yes to skip confirmation)
+to safely uninstall.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runAppsList(cmd, st, listFlags)
@@ -117,7 +120,7 @@ func newAppsInfoSubcommand(st *cliState) *cobra.Command {
 					Diagnostics []apps.Diagnostic  `json:"diagnostics,omitempty"`
 				}{Item: item, Diagnostics: diags})
 			}
-			writeAppInfoHuman(st.out(), item, diags, st.opts.Now)
+			writeAppInfoHuman(st.out(), item, diags, st.opts.Now, st.palette(), st.displayHome())
 			return nil
 		},
 	}
@@ -126,21 +129,59 @@ func newAppsInfoSubcommand(st *cliState) *cobra.Command {
 func newAppsUninstallSubcommand(st *cliState, use string) *cobra.Command {
 	var f appsUninstallFlags
 	cmd := &cobra.Command{
-		Use:     use + " <target...>",
+		Use:     use + " [target...]",
 		Aliases: []string{"rm", "remove"},
-		Short:   "Preview or safely uninstall apps, Homebrew packages, toolchains, or CLIs",
+		Short:   "Safely uninstall apps, Homebrew packages, toolchains, or CLIs",
 		Long: `Uninstall follows Scan → Plan → Execute.
 
-Without --apply it prints a pure dry-run preview with zero mutation, showing
-every command or file path that would be removed and any personal data kept.
-With --apply it acquires the C6 process lock, executes Trash-first deletions
-(or native manager commands), and records audit rows in ~/.ddup/state.db.`,
-		Args: cobra.MinimumNArgs(1),
+In an interactive terminal:
+  - Running without targets opens a searchable multi-select software picker.
+  - Passing one or more targets displays the plan and prompts to confirm.
+
+In non-interactive mode (or with --yes / -y) it executes directly under the C2
+safety policy. Pass --dry-run (-n) for a pure zero-mutation preview. File
+deletions are Trash-first unless --permanent is set.`,
+		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			home, guard, err := appsRuntimeContext(st)
 			if err != nil {
 				return err
 			}
+			pal := st.palette()
+			dispHome := st.displayHome()
+			targets := args
+
+			if len(targets) == 0 {
+				if !st.isTTY() || st.jsonOutput {
+					return fmt.Errorf("cli: uninstall requires at least one target in non-interactive mode")
+				}
+				prog := startCLIProgress(st.errOut(), st.useProgress(), st.useColor(), "Scanning installed software")
+				inv, invErr := apps.Discover(cmd.Context(), apps.DiscoverOptions{
+					HomeDir: home,
+					Now:     st.opts.Now,
+					Guard:   guard,
+				})
+				prog.Stop()
+				if invErr != nil {
+					return invErr
+				}
+				selector := st.opts.UninstallSelector
+				if selector == nil {
+					selector = func(ctx context.Context, inv *apps.Inventory, nowFn func() time.Time, pal cliPalette) ([]string, bool, error) {
+						return runInlineUninstallPicker(ctx, st.in(), st.out(), inv, nowFn, pal)
+					}
+				}
+				picked, ok, pickErr := selector(cmd.Context(), inv, st.opts.Now, pal)
+				if pickErr != nil {
+					return pickErr
+				}
+				if !ok || len(picked) == 0 {
+					writeLine(st.out(), "%s", pal.Muted("Uninstall cancelled — no changes were made."))
+					return nil
+				}
+				targets = picked
+			}
+
 			trashDir := st.opts.TrashDir
 			if trashDir == "" {
 				trashDir = expandUserPath(home, "~/.Trash")
@@ -151,21 +192,45 @@ With --apply it acquires the C6 process lock, executes Trash-first deletions
 				WithData:  f.withData,
 				Permanent: f.permanent,
 				Force:     f.force,
-				DryRun:    !f.apply,
+				DryRun:    f.dryRun,
 				Now:       st.opts.Now,
 				Guard:     guard,
 			}
 
-			plan, err := apps.PlanUninstall(cmd.Context(), args, opts)
+			plan, err := apps.PlanUninstall(cmd.Context(), targets, opts)
 			if err != nil {
 				return err
 			}
-			if !f.apply {
+			if f.dryRun {
 				if st.jsonOutput {
 					return writeJSON(st.out(), plan)
 				}
-				writeUninstallPlanHuman(st.out(), plan)
+				writeUninstallPlanHuman(st.out(), plan, pal, dispHome, true)
 				return nil
+			}
+
+			if !st.jsonOutput && plan.AllowedItems == 0 {
+				writeUninstallPlanHuman(st.out(), plan, pal, dispHome, false)
+				return nil
+			}
+
+			// Interactive confirmation in TTY unless --yes or --json is set.
+			if st.isTTY() && !f.yes && !st.jsonOutput {
+				writeUninstallPlanHuman(st.out(), plan, pal, dispHome, false)
+				confirmer := st.opts.UninstallConfirmer
+				if confirmer == nil {
+					confirmer = func(ctx context.Context, p *apps.UninstallPlan, pal cliPalette) (bool, error) {
+						return runInlineUninstallConfirm(ctx, st.in(), st.out(), p, pal)
+					}
+				}
+				ok, confErr := confirmer(cmd.Context(), plan, pal)
+				if confErr != nil {
+					return confErr
+				}
+				if !ok {
+					writeLine(st.out(), "%s", pal.Muted("Uninstall cancelled — no changes were made."))
+					return nil
+				}
 			}
 
 			var stHandle *store.Store
@@ -175,8 +240,11 @@ With --apply it acquires the C6 process lock, executes Trash-first deletions
 			}
 			defer stHandle.Close()
 			opts.Store = stHandle
+			opts.DryRun = false
 
+			prog := startCLIProgress(st.errOut(), st.useProgress(), st.useColor(), "Uninstalling")
 			rep, execErr := apps.ExecuteUninstall(cmd.Context(), plan, opts)
+			prog.Stop()
 			if rep == nil {
 				return execErr
 			}
@@ -185,7 +253,7 @@ With --apply it acquires the C6 process lock, executes Trash-first deletions
 					return err
 				}
 			} else {
-				writeUninstallReportHuman(st.out(), rep)
+				writeUninstallReportHuman(st.out(), rep, pal, dispHome)
 			}
 			if execErr != nil {
 				return reportErr(execErr)
@@ -196,7 +264,8 @@ With --apply it acquires the C6 process lock, executes Trash-first deletions
 	cmd.Flags().BoolVar(&f.withData, "with-data", false, "Also remove associated user data (Application Support, Preferences, Containers, LaunchAgents, zap paths)")
 	cmd.Flags().BoolVar(&f.permanent, "permanent", false, "Permanently remove files/bundles instead of moving to Trash")
 	cmd.Flags().BoolVar(&f.force, "force", false, "Allow uninstalling running apps or Homebrew formulae with reverse dependencies (never bypasses system protection)")
-	cmd.Flags().BoolVar(&f.apply, "apply", false, "Execute the uninstall plan (default is a pure dry-run preview)")
+	cmd.Flags().BoolVarP(&f.dryRun, "dry-run", "n", false, "Preview uninstall actions without making any changes")
+	cmd.Flags().BoolVarP(&f.yes, "yes", "y", false, "Skip interactive confirmation and uninstall directly")
 	return cmd
 }
 
@@ -225,6 +294,7 @@ func runAppsList(cmd *cobra.Command, st *cliState, f appsListFlags) error {
 	if f.inactive {
 		discoverTop = 0
 	}
+	prog := startCLIProgress(st.errOut(), st.useProgress(), st.useColor(), "Scanning installed software")
 	inv, err := apps.Discover(cmd.Context(), apps.DiscoverOptions{
 		HomeDir:       home,
 		Kinds:         kinds,
@@ -238,6 +308,7 @@ func runAppsList(cmd *cobra.Command, st *cliState, f appsListFlags) error {
 		Now:           st.opts.Now,
 		Guard:         guard,
 	})
+	prog.Stop()
 	if err != nil {
 		return err
 	}
@@ -263,7 +334,7 @@ func runAppsList(cmd *cobra.Command, st *cliState, f appsListFlags) error {
 	if st.jsonOutput {
 		return writeJSON(st.out(), inv)
 	}
-	writeAppsListHuman(st.out(), inv, st.opts.Now)
+	writeAppsListHuman(st.out(), inv, st.opts.Now, st.palette())
 	return nil
 }
 
@@ -325,15 +396,15 @@ func formatRelativeLastUsed(t time.Time, now time.Time) string {
 	}
 }
 
-func writeAppsListHuman(out io.Writer, inv *apps.Inventory, nowFn func() time.Time) {
+func writeAppsListHuman(out io.Writer, inv *apps.Inventory, nowFn func() time.Time, pal cliPalette) {
 	now := time.Now()
 	if nowFn != nil {
 		now = nowFn()
 	}
-	writeLine(out, "Installed software (%s): %d items, %s total (%dms)",
-		inv.OS, inv.TotalItems, formatBytes(inv.TotalBytes), inv.DurationMS)
+	writeLine(out, "%s", pal.Title(fmt.Sprintf("Installed software (%s): %d items, %s total",
+		inv.OS, inv.TotalItems, formatBytes(inv.TotalBytes)))+pal.Muted(fmt.Sprintf(" (%dms)", inv.DurationMS)))
 	if len(inv.Items) == 0 {
-		writeLine(out, "  (no matching items)")
+		writeLine(out, "  %s", pal.Muted("(no matching items)"))
 		return
 	}
 	counts := make(map[apps.Kind]int)
@@ -347,186 +418,204 @@ func writeAppsListHuman(out io.Writer, inv *apps.Inventory, nowFn func() time.Ti
 		}
 	}
 	if len(breakdown) > 1 {
-		writeLine(out, "breakdown: %s", strings.Join(breakdown, " · "))
+		writeLine(out, "%s", pal.Muted("breakdown: "+strings.Join(breakdown, " · ")))
 	}
 	writeLine(out, "")
-	writeLine(out, "  %10s  %-9s  %-12s  %-11s  %-14s  %s",
-		"SIZE", "LAST USED", "KIND", "MANAGER", "VERSION", "ID / NAME")
+	writeLine(out, "%s", pal.Muted(fmt.Sprintf("  %10s  %-9s  %-12s  %-11s  %-14s  %s",
+		"SIZE", "LAST USED", "KIND", "MANAGER", "VERSION", "ID / NAME")))
 	for _, it := range inv.Items {
-		ver := it.Version
-		if len(ver) > 14 {
-			ver = ver[:13] + "…"
-		}
+		ver := truncateRunes(it.Version, 14)
 		if ver == "" {
 			ver = "-"
 		}
 		var notes []string
 		if it.Running {
-			notes = append(notes, "running")
+			notes = append(notes, pal.Ok("running"))
 		} else if it.Active {
-			notes = append(notes, "active")
+			notes = append(notes, pal.Accent("active"))
 		}
 		if it.BrewCask != "" && it.Kind == apps.KindApp {
-			notes = append(notes, "brew:"+it.BrewCask)
+			notes = append(notes, pal.Muted("brew:"+it.BrewCask))
 		}
 		if it.DataBytes > 0 {
-			notes = append(notes, "+"+formatBytes(it.DataBytes)+" data")
+			notes = append(notes, pal.Muted("+"+formatBytes(it.DataBytes)+" data"))
 		}
 		if len(it.RequiredBy) > 0 {
-			notes = append(notes, fmt.Sprintf("req by %d", len(it.RequiredBy)))
+			notes = append(notes, pal.Muted(fmt.Sprintf("req by %d", len(it.RequiredBy))))
 		}
 		if it.Protected {
-			notes = append(notes, "protected")
+			notes = append(notes, pal.Warn("protected"))
 		}
 		noteStr := ""
 		if len(notes) > 0 {
-			noteStr = "  [" + strings.Join(notes, ", ") + "]"
+			noteStr = "  " + pal.Muted("[") + strings.Join(notes, pal.Muted(", ")) + pal.Muted("]")
 		}
-		writeLine(out, "  %10s  %-9s  %-12s  %-11s  %-14s  %s (%s)%s",
-			formatBytes(it.TotalBytes),
-			formatRelativeLastUsed(it.LastUsedAt, now),
-			string(it.Kind),
-			it.Manager,
-			ver,
+		writeLine(out, "  %s  %s  %s  %s  %s  %s %s%s",
+			pal.Bold(fmt.Sprintf("%10s", formatBytes(it.TotalBytes))),
+			pal.Muted(fmt.Sprintf("%-9s", formatRelativeLastUsed(it.LastUsedAt, now))),
+			pal.Muted(fmt.Sprintf("%-12s", string(it.Kind))),
+			pal.Muted(fmt.Sprintf("%-11s", it.Manager)),
+			pal.Muted(fmt.Sprintf("%-14s", ver)),
 			it.ID,
-			it.Name,
+			pal.Muted("("+it.Name+")"),
 			noteStr,
 		)
 	}
 	for _, d := range inv.Diagnostics {
-		writeLine(out, "  ! [%s] %s", d.Source, d.Message)
+		writeLine(out, "  %s %s %s", pal.Warn("!"), pal.Muted("["+d.Source+"]"), d.Message)
 	}
 }
 
-func writeAppInfoHuman(out io.Writer, it *apps.SoftwareItem, diags []apps.Diagnostic, nowFn func() time.Time) {
+func writeAppInfoHuman(out io.Writer, it *apps.SoftwareItem, diags []apps.Diagnostic, nowFn func() time.Time, pal cliPalette, home string) {
 	now := time.Now()
 	if nowFn != nil {
 		now = nowFn()
 	}
-	writeLine(out, "%s — %s (%s / %s)", it.ID, it.Name, it.Kind, it.Manager)
+	kv := func(k string) string { return pal.Muted(fmt.Sprintf("  %-12s", k)) }
+	writeLine(out, "%s %s %s %s", pal.Title(it.ID), pal.Muted("—"), pal.Bold(it.Name), pal.Muted(fmt.Sprintf("(%s / %s)", it.Kind, it.Manager)))
 	if it.Version != "" {
-		writeLine(out, "  version:    %s", it.Version)
+		writeLine(out, "%s %s", kv("version:"), it.Version)
 	}
 	if it.BundleID != "" {
-		writeLine(out, "  bundle_id:  %s", it.BundleID)
+		writeLine(out, "%s %s", kv("bundle_id:"), it.BundleID)
 	}
 	if it.BrewCask != "" {
-		writeLine(out, "  brew_cask:  %s", it.BrewCask)
+		writeLine(out, "%s %s", kv("brew_cask:"), it.BrewCask)
 	}
 	if it.Path != "" {
-		writeLine(out, "  path:       %s", it.Path)
+		writeLine(out, "%s %s", kv("path:"), shortenHome(it.Path, home))
 	}
-	writeLine(out, "  size:       %s (primary: %s, associated: %s)",
-		formatBytes(it.TotalBytes), formatBytes(it.SizeBytes), formatBytes(it.DataBytes))
+	writeLine(out, "%s %s %s", kv("size:"), pal.Bold(formatBytes(it.TotalBytes)),
+		pal.Muted(fmt.Sprintf("(primary: %s, associated: %s)", formatBytes(it.SizeBytes), formatBytes(it.DataBytes))))
 	if !it.LastUsedAt.IsZero() {
-		writeLine(out, "  last_used:  %s (%s, via %s)",
+		writeLine(out, "%s %s %s", kv("last_used:"),
 			formatRelativeLastUsed(it.LastUsedAt, now),
-			it.LastUsedAt.Local().Format("2006-01-02 15:04"),
-			it.LastUsedSource)
+			pal.Muted(fmt.Sprintf("(%s, via %s)", it.LastUsedAt.Local().Format("2006-01-02 15:04"), it.LastUsedSource)))
 	} else {
-		writeLine(out, "  last_used:  unknown")
+		writeLine(out, "%s %s", kv("last_used:"), pal.Muted("unknown"))
 	}
 	if !it.InstalledAt.IsZero() {
-		writeLine(out, "  installed:  %s", it.InstalledAt.Local().Format("2006-01-02"))
+		writeLine(out, "%s %s", kv("installed:"), it.InstalledAt.Local().Format("2006-01-02"))
 	}
 	if it.Running {
-		writeLine(out, "  status:     running")
+		writeLine(out, "%s %s", kv("status:"), pal.Ok("running"))
 	} else if it.Active {
-		writeLine(out, "  status:     active")
+		writeLine(out, "%s %s", kv("status:"), pal.Accent("active"))
 	}
 	if it.Protected {
-		writeLine(out, "  protected:  %s", it.ProtectReason)
+		writeLine(out, "%s %s", kv("protected:"), pal.Warn(it.ProtectReason))
 	}
 	if len(it.RequiredBy) > 0 {
-		writeLine(out, "  required_by: %s", strings.Join(it.RequiredBy, ", "))
+		writeLine(out, "%s %s", kv("required_by:"), strings.Join(it.RequiredBy, ", "))
 	}
 	if it.UninstallHint != "" {
-		writeLine(out, "  uninstall:  %s", it.UninstallHint)
+		writeLine(out, "%s %s", kv("uninstall:"), pal.Accent(it.UninstallHint))
 	}
 	if len(it.AssociatedFiles) > 0 {
 		writeLine(out, "")
-		writeLine(out, "Associated Files (%d):", len(it.AssociatedFiles))
+		writeLine(out, "%s", pal.Heading(fmt.Sprintf("Associated Files (%d):", len(it.AssociatedFiles))))
 		for _, af := range it.AssociatedFiles {
 			scope := "data (--with-data)"
 			if af.Kind.IsRegenerable() {
 				scope = "cache/log (default)"
 			}
-			writeLine(out, "  %10s  [%-12s | %s]  %s", formatBytes(af.SizeBytes), string(af.Kind), scope, af.Path)
+			writeLine(out, "  %s  %s  %s",
+				pal.Bold(fmt.Sprintf("%10s", formatBytes(af.SizeBytes))),
+				pal.Muted(fmt.Sprintf("[%-12s | %s]", string(af.Kind), scope)),
+				shortenHome(af.Path, home))
 		}
 	}
 	for _, d := range diags {
-		writeLine(out, "  ! [%s] %s", d.Source, d.Message)
+		writeLine(out, "  %s %s %s", pal.Warn("!"), pal.Muted("["+d.Source+"]"), d.Message)
 	}
 }
 
-func writeUninstallPlanHuman(out io.Writer, plan *apps.UninstallPlan) {
+func writeUninstallPlanHuman(out io.Writer, plan *apps.UninstallPlan, pal cliPalette, home string, isDryRun bool) {
 	mode := "trash"
 	if plan.Permanent {
 		mode = "permanent"
 	}
-	writeLine(out, "Dry run preview (uninstall) — no changes have been made.")
-	writeLine(out, "deletion mode: %s | with-data: %v | items: %d allowed, %d blocked | estimated: %s",
-		mode, plan.WithData, plan.AllowedItems, plan.BlockedItems, formatBytes(plan.EstimatedBytes))
+	if isDryRun {
+		writeLine(out, "%s", pal.Title("Dry run preview (uninstall)")+pal.Muted(" — no changes have been made."))
+	} else {
+		writeLine(out, "%s", pal.Title("Uninstall plan"))
+	}
+	writeLine(out, "%s", pal.Muted(fmt.Sprintf("deletion mode: %s | with-data: %v | items: %d allowed, %d blocked | estimated: %s",
+		mode, plan.WithData, plan.AllowedItems, plan.BlockedItems, formatBytes(plan.EstimatedBytes))))
 	for _, pi := range plan.Items {
 		if !pi.Allowed {
-			writeLine(out, "  [blocked] %s — %s: %s", pi.Item.ID, pi.Item.Name, pi.BlockedReason)
+			writeLine(out, "  %s %s %s %s: %s", pal.Danger("[blocked]"), pal.Bold(pi.Item.ID), pal.Muted("—"), pi.Item.Name, pal.Danger(pi.BlockedReason))
 			continue
 		}
-		writeLine(out, "  [allowed] %s — %s (%s/%s, estimated %s)",
-			pi.Item.ID, pi.Item.Name, pi.Item.Kind, pi.Item.Manager, formatBytes(pi.EstimatedSize))
+		writeLine(out, "  %s %s %s %s %s",
+			pal.Ok("[allowed]"), pal.Bold(pi.Item.ID), pal.Muted("—"), pi.Item.Name,
+			pal.Muted(fmt.Sprintf("(%s/%s, estimated %s)", pi.Item.Kind, pi.Item.Manager, formatBytes(pi.EstimatedSize))))
 		for _, act := range pi.Actions {
-			desc := act.Target
+			desc := shortenHome(act.Target, home)
 			if act.Type == apps.ActionCommand {
 				desc = act.Command + " " + strings.Join(act.Args, " ")
 			}
-			state := "would " + string(act.Type)
 			if act.Blocked {
-				state = "blocked: " + act.Reason
+				writeLine(out, "      %s %s %s %s", pal.Danger("⊘"), desc, pal.Muted("["+formatBytes(act.SizeBytes)+"]"), pal.Danger("— blocked: "+act.Reason))
+			} else {
+				writeLine(out, "      %s %s %s %s", pal.Muted("·"), desc, pal.Muted("["+formatBytes(act.SizeBytes)+"]"), pal.Muted("— "+string(act.Type)))
 			}
-			writeLine(out, "      - %s [%s] — %s", desc, formatBytes(act.SizeBytes), state)
 		}
 		if len(pi.KeptData) > 0 {
-			writeLine(out, "      kept user data (%d, pass --with-data to also remove):", len(pi.KeptData))
+			writeLine(out, "      %s", pal.Muted(fmt.Sprintf("kept user data (%d, pass --with-data to also remove):", len(pi.KeptData))))
 			for _, kd := range pi.KeptData {
-				writeLine(out, "        · [%s] %s (%s)", kd.Kind, kd.Path, formatBytes(kd.SizeBytes))
+				writeLine(out, "        %s %s %s %s", pal.Muted("·"), pal.Muted("["+string(kd.Kind)+"]"), shortenHome(kd.Path, home), pal.Muted("("+formatBytes(kd.SizeBytes)+")"))
 			}
 		}
 	}
-	writeLine(out, "Run with --apply to execute this plan.")
+	if isDryRun {
+		writeLine(out, "%s", pal.Muted("Run `ddup uninstall` without --dry-run to execute."))
+	}
 }
 
-func writeUninstallReportHuman(out io.Writer, rep *apps.UninstallReport) {
+func writeUninstallReportHuman(out io.Writer, rep *apps.UninstallReport, pal cliPalette, home string) {
 	mode := "trash"
 	if rep.Permanent {
 		mode = "permanent"
 	}
-	writeLine(out, "Executed uninstall: %d items, %d audit records, %s reclaimed (deletion mode: %s).",
-		len(rep.Items), rep.AuditRecords, formatBytes(rep.BytesReclaimed), mode)
+	writeLine(out, "%s", pal.Ok(fmt.Sprintf("Executed uninstall: %d items, %d audit records, %s reclaimed (deletion mode: %s).",
+		len(rep.Items), rep.AuditRecords, formatBytes(rep.BytesReclaimed), mode)))
 	for _, ir := range rep.Items {
-		writeLine(out, "  [%s] %s — %s (%s reclaimed)",
-			ir.Status, ir.Item.ID, ir.Item.Name, formatBytes(ir.BytesReclaimed))
+		statusBadge := pal.Ok("[" + ir.Status + "]")
+		if ir.Status == "blocked" || ir.Status == "failed" {
+			statusBadge = pal.Danger("[" + ir.Status + "]")
+		}
+		writeLine(out, "  %s %s %s %s %s",
+			statusBadge, pal.Bold(ir.Item.ID), pal.Muted("—"), ir.Item.Name,
+			pal.Muted("("+formatBytes(ir.BytesReclaimed)+" reclaimed)"))
 		if ir.BlockedReason != "" {
-			writeLine(out, "      blocked: %s", ir.BlockedReason)
+			writeLine(out, "      %s", pal.Danger("blocked: "+ir.BlockedReason))
 		}
 		for _, ar := range ir.Results {
-			desc := ar.Action.Target
+			desc := shortenHome(ar.Action.Target, home)
 			if ar.Action.Type == apps.ActionCommand {
 				desc = ar.Action.Command + " " + strings.Join(ar.Action.Args, " ")
 			}
-			line := fmt.Sprintf("      - %s: %s %s", desc, ar.Action.Type, ar.Status)
+			icon := pal.Ok("✓")
+			if ar.Status == "failed" || ar.Status == "blocked" {
+				icon = pal.Danger("✗")
+			} else if ar.Status == "skipped" {
+				icon = pal.Warn("–")
+			}
+			line := fmt.Sprintf("      %s %s: %s %s", icon, desc, ar.Action.Type, ar.Status)
 			if ar.BytesReclaimed > 0 {
-				line += fmt.Sprintf(" (%s)", formatBytes(ar.BytesReclaimed))
+				line += " " + pal.Muted("("+formatBytes(ar.BytesReclaimed)+")")
 			}
 			if ar.TrashPath != "" {
-				line += " -> " + ar.TrashPath
+				line += " " + pal.Muted("→ "+shortenHome(ar.TrashPath, home))
 			}
 			if ar.Error != "" {
-				line += ": " + ar.Error
+				line += ": " + pal.Danger(ar.Error)
 			}
 			writeLine(out, "%s", line)
 		}
 	}
 	for _, d := range rep.Diagnostics {
-		writeLine(out, "  ! [%s] %s", d.Source, d.Message)
+		writeLine(out, "  %s %s %s", pal.Warn("!"), pal.Muted("["+d.Source+"]"), d.Message)
 	}
 }

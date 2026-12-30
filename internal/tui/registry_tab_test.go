@@ -178,3 +178,28 @@ func TestRegistryTabNarrowWidths(t *testing.T) {
 		assertViewFits(t, m)
 	}
 }
+
+func TestRegistryTabFuzzySearch(t *testing.T) {
+	m := newTestModel(t, Options{Entries: sampleEntries()})
+	press(m, "4")
+	tab := m.tabs[tabRegistry].(*registryTab)
+
+	press(m, "/")
+	if !tab.CapturesTextInput() {
+		t.Fatal("registry search should capture text input")
+	}
+	for _, ch := range []string{"b", "r", "w"} {
+		press(m, ch)
+	}
+	if got := len(tab.filtered()); got != 1 || tab.filtered()[0].ID != "brew" {
+		t.Fatalf("registry search filtered = %+v, want [brew]", tab.filtered())
+	}
+	press(m, "enter")
+	if tab.CapturesTextInput() || tab.searchStr != "brw" {
+		t.Fatalf("after enter: searchOn=%v searchStr=%q", tab.searchOn, tab.searchStr)
+	}
+	press(m, "esc")
+	if tab.searchStr != "" || len(tab.filtered()) != 5 {
+		t.Fatalf("esc did not clear registry search: str=%q len=%d", tab.searchStr, len(tab.filtered()))
+	}
+}

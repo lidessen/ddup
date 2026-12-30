@@ -492,7 +492,22 @@ func (d *detailDialog) Draw(scr uv.ScreenBuffer, bounds uv.Rectangle) {
 
 	lines := make([]textLine, 0, len(page)+1)
 	for _, l := range page {
-		lines = append(lines, textLine{text: l, style: styles.body})
+		st := styles.body
+		trimmed := strings.TrimSpace(l)
+		switch {
+		case trimmed == "SCAN" || trimmed == "Description:" || trimmed == "Notes:" || trimmed == "Metadata:" ||
+			strings.HasPrefix(trimmed, "Associated Files") ||
+			strings.HasPrefix(trimmed, "Developer / System Hotspots") ||
+			strings.HasPrefix(trimmed, "Largest Files"):
+			st = styles.section
+		case strings.HasPrefix(trimmed, "! [error]") || strings.HasPrefix(trimmed, "Error:") || strings.Contains(trimmed, "BLOCKED:"):
+			st = styles.danger
+		case strings.HasPrefix(trimmed, "! [warn]") || strings.HasPrefix(trimmed, "! [degraded]"):
+			st = styles.warning
+		case strings.HasPrefix(trimmed, "! [info]") || strings.HasPrefix(trimmed, "(no "):
+			st = styles.muted
+		}
+		lines = append(lines, textLine{text: l, style: st})
 	}
 	lines = append(lines, textLine{text: footer, style: styles.muted})
 

@@ -485,7 +485,7 @@ func (t *appsTab) Draw(scr uv.ScreenBuffer, area uv.Rectangle) {
 
 	if y < area.Max.Y {
 		col := fmt.Sprintf("  %10s  %-9s  %-12s  %-10s  %s", "SIZE", "LAST USED", "KIND", "MANAGER", "NAME")
-		drawLine(scr, x, y, w, t.th.muted.Render(truncate(col, w)))
+		drawLine(scr, x, y, w, t.th.colHeader.Render(truncate(col, w)))
 		y++
 	}
 
@@ -511,45 +511,69 @@ func (t *appsTab) Draw(scr uv.ScreenBuffer, area uv.Rectangle) {
 	}
 	for i := t.scroll; i < end; i++ {
 		it := vis[i]
+		if i == t.cursor {
+			var tags []string
+			if it.Running {
+				tags = append(tags, "running")
+			} else if it.Active {
+				tags = append(tags, "active")
+			}
+			if it.BrewCask != "" && it.Kind == apps.KindApp {
+				tags = append(tags, "brew:"+it.BrewCask)
+			}
+			if len(it.RequiredBy) > 0 {
+				tags = append(tags, fmt.Sprintf("req:%d", len(it.RequiredBy)))
+			}
+			if it.Protected {
+				tags = append(tags, "protected")
+			}
+			nameCol := it.Name
+			if it.Version != "" {
+				nameCol += " " + it.Version
+			}
+			if len(tags) > 0 {
+				nameCol += "  [" + strings.Join(tags, ", ") + "]"
+			}
+			line := fmt.Sprintf("▸ %10s  %-9s  %-12s  %-10s  %s",
+				formatBytes(it.TotalBytes),
+				formatAppLastUsed(it.LastUsedAt, now),
+				string(it.Kind),
+				it.Manager,
+				nameCol,
+			)
+			drawLine(scr, x, y+(i-t.scroll), w, t.th.cursor.Render(padRight(truncate(line, w), w)))
+			continue
+		}
 		var tags []string
 		if it.Running {
-			tags = append(tags, "running")
+			tags = append(tags, t.th.success.Render("running"))
 		} else if it.Active {
-			tags = append(tags, "active")
+			tags = append(tags, t.th.section.Render("active"))
 		}
 		if it.BrewCask != "" && it.Kind == apps.KindApp {
-			tags = append(tags, "brew:"+it.BrewCask)
+			tags = append(tags, t.th.muted.Render("brew:"+it.BrewCask))
 		}
 		if len(it.RequiredBy) > 0 {
-			tags = append(tags, fmt.Sprintf("req:%d", len(it.RequiredBy)))
+			tags = append(tags, t.th.muted.Render(fmt.Sprintf("req:%d", len(it.RequiredBy))))
 		}
 		if it.Protected {
-			tags = append(tags, "protected")
+			tags = append(tags, t.th.warning.Render("protected"))
 		}
 		nameCol := it.Name
 		if it.Version != "" {
-			nameCol += " " + it.Version
+			nameCol += " " + t.th.muted.Render(it.Version)
 		}
 		if len(tags) > 0 {
-			nameCol += "  [" + strings.Join(tags, ", ") + "]"
+			nameCol += "  " + t.th.muted.Render("[") + strings.Join(tags, t.th.muted.Render(", ")) + t.th.muted.Render("]")
 		}
-		prefix := "  "
-		if i == t.cursor {
-			prefix = "▸ "
-		}
-		line := fmt.Sprintf("%s%10s  %-9s  %-12s  %-10s  %s",
-			prefix,
-			formatBytes(it.TotalBytes),
-			formatAppLastUsed(it.LastUsedAt, now),
-			string(it.Kind),
-			it.Manager,
+		line := fmt.Sprintf("  %s  %s  %s  %s  %s",
+			t.th.header.Render(fmt.Sprintf("%10s", formatBytes(it.TotalBytes))),
+			t.th.muted.Render(fmt.Sprintf("%-9s", formatAppLastUsed(it.LastUsedAt, now))),
+			t.th.muted.Render(fmt.Sprintf("%-12s", string(it.Kind))),
+			t.th.muted.Render(fmt.Sprintf("%-10s", it.Manager)),
 			nameCol,
 		)
-		style := t.th.body
-		if i == t.cursor {
-			style = t.th.cursor
-		}
-		drawLine(scr, x, y+(i-t.scroll), w, style.Render(truncate(line, w)))
+		drawLine(scr, x, y+(i-t.scroll), w, truncate(line, w))
 	}
 }
 

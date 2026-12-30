@@ -50,12 +50,22 @@ permissions are surfaced as explicit diagnostics.`,
 			if err != nil {
 				return err
 			}
+			scanLabel := "Scanning entries"
+			switch kind {
+			case registry.KindCleanup:
+				scanLabel = "Scanning cleanup"
+			case registry.KindUpgrade:
+				scanLabel = "Checking upgrades"
+			}
+			prog := startCLIProgress(st.errOut(), st.useProgress(), st.useColor(), scanLabel)
 			report, scanErr := eng.Scan(cmd.Context(), engine.ScanRequest{
 				EntryIDs:        ids,
 				Kind:            kind,
 				Categories:      categories,
 				IncludeDisabled: len(ids) > 0,
+				OnProgress:      prog.OnProgress,
 			})
+			prog.Stop()
 			if report == nil {
 				return scanErr
 			}
@@ -65,7 +75,7 @@ permissions are surfaced as explicit diagnostics.`,
 					return err
 				}
 			} else {
-				writeScanHuman(st.out(), out, showAll || len(ids) > 0, verbose)
+				writeScanHuman(st.out(), out, showAll || len(ids) > 0, verbose, st.palette(), st.displayHome())
 			}
 			if scanErr != nil {
 				return reportErr(scanErr)
@@ -151,12 +161,22 @@ func filterScanByRisk(report *engine.ScanReport, max safety.Risk) *engine.ScanRe
 
 const maxCompactItems = 5
 
-func writeScanHuman(out io.Writer, res scanOutput, showAll, verbose bool) {
-	writeLine(out, "scan (%s): %d entries, %d items, %s",
-		res.OS, res.TotalEntries, res.TotalItems, formatBytes(res.TotalBytes))
+func writeScanHuman(out io.Writer, res scanOutput, showAll, verbose bool, pal cliPalette, home string) {
+	dur := ""
+	if !res.StartedAt.IsZero() && !res.FinishedAt.IsZero() && res.FinishedAt.After(res.StartedAt) {
+		if d := formatShortDuration(res.FinishedAt.Sub(res.StartedAt)); d != "" {
+			dur = " · " + d
+		}
+	}
+	header := fmt.Sprintf("scan (%s): %d entries, %d items, %s%s",
+		res.OS, res.TotalEntries, res.TotalItems, formatBytes(res.TotalBytes), dur)
+	writeLine(out, "%s", pal.Title(header))
 	sorted := make([]scanEntryOutput, len(res.Entries))
 	copy(sorted, res.Entries)
 	sort.SliceStable(sorted, func(i, j int) bool {
+		if sorted[i].Kind != sorted[j].Kind {
+			return sorted[i].Kind < sorted[j].Kind // cleanup before upgrade
+		}
 		iScanned := sorted[i].Status == engine.ScanStatusScanned
 		jScanned := sorted[j].Status == engine.ScanStatusScanned
 		if iScanned != jScanned {
@@ -167,52 +187,96 @@ func writeScanHuman(out io.Writer, res scanOutput, showAll, verbose bool) {
 		}
 		return sorted[i].ID < sorted[j].ID
 	})
+	hasCleanup, hasUpgrade := false, false
+	for _, e := range sorted {
+		if e.Status == engine.ScanStatusScanned && (len(e.Items) > 0 || showAll || len(e.Diagnostics) > 0) {
+			if e.Kind == string(registry.KindUpgrade) {
+				hasUpgrade = true
+			} else {
+				hasCleanup = true
+			}
+		}
+	}
+	showKindSections := hasCleanup && hasUpgrade
+	lastKind := ""
 	hiddenSkipped := 0
 	hiddenEmpty := 0
 	for _, e := range sorted {
+		isUpgrade := e.Kind == string(registry.KindUpgrade)
 		switch e.Status {
 		case engine.ScanStatusScanned:
 			if !showAll && len(e.Items) == 0 && len(e.Diagnostics) == 0 {
 				hiddenEmpty++
 				continue
 			}
-			fda := ""
-			if e.RequiresFDA {
-				fda = ", requires FDA"
+			if showKindSections && e.Kind != lastKind {
+				lastKind = e.Kind
+				if isUpgrade {
+					writeLine(out, "%s", pal.Heading("Upgrades:"))
+				} else {
+					writeLine(out, "%s", pal.Heading("Cleanup:"))
+				}
 			}
-			writeLine(out, "  [%s] %s — %s (%s/%s/%s%s) %d items, %s",
-				e.Status, e.ID, e.Name, e.Kind, e.Category, e.Risk, fda, len(e.Items), formatBytes(e.TotalBytes))
+			meta := fmt.Sprintf("%s/%s", e.Kind, e.Category)
+			if e.RequiresFDA {
+				meta += ", requires FDA"
+			}
+			counts := fmt.Sprintf("%d items", len(e.Items))
+			if len(e.Items) == 1 {
+				counts = "1 item"
+			}
+			if !isUpgrade || e.TotalBytes > 0 {
+				counts += ", " + formatBytes(e.TotalBytes)
+			}
+			writeLine(out, "  %s %s %s %s %s %s",
+				pal.RiskBadge(e.Risk), pal.Bold(e.ID), pal.Muted("—"), e.Name,
+				pal.Muted("("+meta+")"), pal.Muted(counts))
 			limit := len(e.Items)
 			if !verbose && limit > maxCompactItems {
 				limit = maxCompactItems
 			}
 			for _, it := range e.Items[:limit] {
-				versions := ""
-				if it.CurrentVersion != "" || it.LatestVersion != "" {
-					versions = fmt.Sprintf(" (%s -> %s)", it.CurrentVersion, it.LatestVersion)
+				label := displayItemLabel(it.Title, it.Target, it.Metadata)
+				if !isUpgrade {
+					label = shortenHome(label, home)
 				}
-				writeLine(out, "      - %s%s [%s]", it.Target, versions, formatBytes(it.Bytes))
+				ver := pal.VersionSpan(it.CurrentVersion, it.LatestVersion)
+				line := "      " + pal.Muted("·") + " " + label
+				if ver != "" {
+					line += "  " + ver
+				}
+				if !isUpgrade || it.Bytes > 0 {
+					line += " " + pal.Muted("["+formatBytes(it.Bytes)+"]")
+				}
+				if isUpgrade {
+					if hint := upgradeManualHint(it.Metadata); hint != "" {
+						line += "  " + pal.Warn("["+hint+"]")
+					}
+				}
+				writeLine(out, "%s", line)
 			}
 			if limit < len(e.Items) {
-				writeLine(out, "      ... and %d more items (pass --verbose to list all)", len(e.Items)-limit)
+				writeLine(out, "      %s", pal.Muted(fmt.Sprintf("... and %d more items (pass --verbose to list all)", len(e.Items)-limit)))
 			}
 		case engine.ScanStatusSkipped:
 			if !showAll && len(e.Diagnostics) == 0 {
 				hiddenSkipped++
 				continue
 			}
-			writeLine(out, "  [%s] %s — %s: %s", e.Status, e.ID, e.Name, e.SkipReason)
+			writeLine(out, "  %s %s %s %s: %s",
+				pal.Muted("["+e.Status+"]"), e.ID, pal.Muted("—"), e.Name, pal.Muted(e.SkipReason))
 		default:
-			writeLine(out, "  [%s] %s — %s: %s", e.Status, e.ID, e.Name, e.Error)
+			writeLine(out, "  %s %s %s %s: %s",
+				pal.Danger("["+e.Status+"]"), e.ID, pal.Muted("—"), e.Name, pal.Danger(e.Error))
 		}
 		for _, d := range e.Diagnostics {
-			writeLine(out, "      ! [%s] %s: %s", d.Level, d.Code, d.Message)
+			writeLine(out, "      %s %s %s: %s", pal.Warn("!"), pal.DiagLevel(d.Level), d.Code, d.Message)
 		}
 	}
 	if hiddenSkipped > 0 || hiddenEmpty > 0 {
-		writeLine(out, "hidden: %d skipped, %d empty (pass --all to show all)", hiddenSkipped, hiddenEmpty)
+		writeLine(out, "%s", pal.Muted(fmt.Sprintf("hidden: %d skipped, %d empty (pass --all to show all)", hiddenSkipped, hiddenEmpty)))
 	}
 	if res.Degraded {
-		writeLine(out, "degraded: one or more entries reported diagnostics; see diagnostics above")
+		writeLine(out, "%s", pal.Warn("degraded: one or more entries reported diagnostics; see diagnostics above"))
 	}
 }

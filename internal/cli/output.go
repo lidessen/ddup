@@ -365,9 +365,10 @@ type executionItemOutput struct {
 	Status         string    `json:"status"`
 	BytesReclaimed int64     `json:"bytes_reclaimed"`
 	TrashPath      string    `json:"trash_path,omitempty"`
-	Output         string    `json:"output,omitempty"`
-	Error          string    `json:"error,omitempty"`
-	ModTime        time.Time `json:"mod_time,omitzero"`
+	Output         string            `json:"output,omitempty"`
+	Error          string            `json:"error,omitempty"`
+	ModTime        time.Time         `json:"mod_time,omitzero"`
+	metadata       map[string]string
 }
 
 type mutationEntryOutput struct {
@@ -470,6 +471,7 @@ func toMutationOutput(mode string, plan *engine.Plan, report *engine.ExecuteRepo
 				Output:         r.Output,
 				Error:          r.Error,
 				ModTime:        r.Item.ModTime,
+				metadata:       r.Item.Metadata,
 			})
 		}
 		me := mutationEntryOutput{
