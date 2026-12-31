@@ -18,18 +18,34 @@ import (
 // ---- Purego AppKit bridge (lazy, typed objc_msgSend) ----
 
 type appkitRuntime struct {
-	nsRunningApplication uintptr
-	selRunningWithPID    uintptr
-	selTerminate         uintptr
+	nsRunningApplication  uintptr
+	nsWorkspace           uintptr
+	selRunningWithPID     uintptr
+	selTerminate          uintptr
+	selRespondsToSelector uintptr
+	selSharedWorkspace    uintptr
+	selFrontmostApp       uintptr
 
 	// runningAppWithPID is objc_msgSend typed with an int32 PID argument.
 	runningAppWithPID func(uintptr, uintptr, int32) uintptr
+	// sendObject is objc_msgSend typed for a no-argument id-returning method.
+	sendObject func(uintptr, uintptr) uintptr
 	// sendBool is objc_msgSend typed to return bool, avoiding garbage in the
 	// upper 56 bits of the raw register return value.
 	sendBool func(uintptr, uintptr) bool
+	// sendBoolWithSEL is objc_msgSend typed for BOOL(id, SEL, SEL) methods
+	// such as respondsToSelector:.
+	sendBoolWithSEL func(uintptr, uintptr, uintptr) bool
 
 	autoreleasePoolPush func() uintptr
 	autoreleasePoolPop  func(uintptr)
+}
+
+func (rt *appkitRuntime) respondsToSelector(obj, sel uintptr) bool {
+	if rt == nil || obj == 0 || sel == 0 || rt.selRespondsToSelector == 0 || rt.sendBoolWithSEL == nil {
+		return false
+	}
+	return rt.sendBoolWithSEL(obj, rt.selRespondsToSelector, sel)
 }
 
 var (
@@ -63,7 +79,9 @@ func initAppKit() (*appkitRuntime, error) {
 
 	rt := &appkitRuntime{}
 	purego.RegisterLibFunc(&rt.runningAppWithPID, libobjc, "objc_msgSend")
+	purego.RegisterLibFunc(&rt.sendObject, libobjc, "objc_msgSend")
 	purego.RegisterLibFunc(&rt.sendBool, libobjc, "objc_msgSend")
+	purego.RegisterLibFunc(&rt.sendBoolWithSEL, libobjc, "objc_msgSend")
 	purego.RegisterLibFunc(&rt.autoreleasePoolPush, libobjc, "objc_autoreleasePoolPush")
 	purego.RegisterLibFunc(&rt.autoreleasePoolPop, libobjc, "objc_autoreleasePoolPop")
 
@@ -71,20 +89,34 @@ func initAppKit() (*appkitRuntime, error) {
 	if rt.nsRunningApplication == 0 {
 		return nil, errors.New("running: NSRunningApplication class not found")
 	}
-	rt.selRunningWithPID = selRegisterName("runningApplicationWithPID:")
+	rt.nsWorkspace = objcGetClass("NSWorkspace")
+	if rt.nsWorkspace == 0 {
+		return nil, errors.New("running: NSWorkspace class not found")
+	}
+	rt.selRunningWithPID = selRegisterName("runningApplicationWithProcessIdentifier:")
 	rt.selTerminate = selRegisterName("terminate")
-	if rt.selRunningWithPID == 0 || rt.selTerminate == 0 {
+	rt.selRespondsToSelector = selRegisterName("respondsToSelector:")
+	rt.selSharedWorkspace = selRegisterName("sharedWorkspace")
+	rt.selFrontmostApp = selRegisterName("frontmostApplication")
+	if rt.selRunningWithPID == 0 || rt.selTerminate == 0 || rt.selRespondsToSelector == 0 || rt.selSharedWorkspace == 0 || rt.selFrontmostApp == 0 {
 		return nil, errors.New("running: failed to register Objective-C selectors")
 	}
 	return rt, nil
 }
 
-func terminateViaAppKit(pid int) bool {
+func terminateViaAppKit(pid int) (bool, error) {
 	if pid <= 0 {
-		return false
+		return false, fmt.Errorf("running: invalid PID %d", pid)
 	}
 	rt, err := loadAppKit()
 	if err != nil {
+		return false, err
+	}
+	return terminateViaAppKitWithRuntime(rt, pid), nil
+}
+
+func terminateViaAppKitWithRuntime(rt *appkitRuntime, pid int) bool {
+	if pid <= 0 || rt == nil {
 		return false
 	}
 	runtime.LockOSThread()
@@ -173,6 +205,17 @@ func terminateGraceful(ctx context.Context, targets []TerminateTarget, timeout t
 		return
 	}
 
+	// Load AppKit once before waiting so a bridge load failure is reported
+	// directly on every target instead of masquerading as a timeout.
+	rt, appErr := loadAppKit()
+	if appErr != nil {
+		for _, idx := range alive {
+			results[idx].Status = TerminateFailed
+			results[idx].Detail = "AppKit load failed: " + appErr.Error()
+		}
+		return
+	}
+
 	// Send graceful terminate() concurrently to all still-live targets.
 	sends := make([]bool, len(targets))
 	var wg sync.WaitGroup
@@ -180,7 +223,7 @@ func terminateGraceful(ctx context.Context, targets []TerminateTarget, timeout t
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			sends[idx] = terminateViaAppKit(targets[idx].PID)
+			sends[idx] = terminateViaAppKitWithRuntime(rt, targets[idx].PID)
 		}(idx)
 	}
 	wg.Wait()
@@ -248,6 +291,7 @@ func terminateForce(ctx context.Context, targets []TerminateTarget, timeout time
 	}
 
 	pending := make(map[int]int, len(alive))
+	signaled := make([]int, 0, len(alive))
 	for _, idx := range alive {
 		pid := targets[idx].PID
 		if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
@@ -261,18 +305,16 @@ func terminateForce(ctx context.Context, targets []TerminateTarget, timeout time
 			continue
 		}
 		pending[pid] = idx
+		signaled = append(signaled, idx)
 	}
 	if len(pending) == 0 {
 		return
 	}
 	exited, waitErr := waitExitEvents(ctx, kq, pending, timeout)
-	for _, idx := range alive {
+	for _, idx := range signaled {
 		pid := targets[idx].PID
 		if exited[pid] {
 			results[idx].Status = TerminateForceQuit
-			continue
-		}
-		if results[idx].Status == TerminateFailed || results[idx].Status == TerminateAlreadyExited {
 			continue
 		}
 		if waitErr != nil {
@@ -293,7 +335,13 @@ func registerExitEvent(kq, pid int) error {
 		Fflags: unix.NOTE_EXIT,
 	}
 	zero := unix.Timespec{}
-	_, err := unix.Kevent(kq, []unix.Kevent_t{ev}, nil, &zero)
+	var err error
+	for attempt := 0; attempt < 5; attempt++ {
+		_, err = unix.Kevent(kq, []unix.Kevent_t{ev}, nil, &zero)
+		if !errors.Is(err, unix.EINTR) {
+			return err
+		}
+	}
 	return err
 }
 

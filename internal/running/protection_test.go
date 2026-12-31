@@ -1,6 +1,11 @@
 package running
 
-import "testing"
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+)
 
 func TestHardProtectionTable(t *testing.T) {
 	protectedIDs := []string{
@@ -83,5 +88,162 @@ func TestAncestorPathMatchesRexAndApplicationSupport(t *testing.T) {
 	}
 	if ancestorMatchesApp("/tmp/rex-unrelated/tool", rex) {
 		t.Error("unrelated /tmp/rex path matched Rex")
+	}
+}
+
+func TestHostTerminalEnvProtectionMapping(t *testing.T) {
+	mappings := []struct {
+		termProgram string
+		bundleID    string
+	}{
+		{"Apple_Terminal", "com.apple.Terminal"},
+		{"iTerm.app", "com.googlecode.iterm2"},
+		{"ghostty", "com.mitchellh.ghostty"},
+		{"WezTerm", "com.github.wez.wezterm"},
+		{"WarpTerminal", "dev.warp.Warp-Stable"},
+		{"vscode", "com.microsoft.VSCode"},
+		{"Cursor", "com.todesktop.230313mzl4w4u92"},
+		{"Rex", "com.superlogical.rex"},
+	}
+	for _, tc := range mappings {
+		app := App{PID: 4000, BundleID: tc.bundleID, Type: TypeForeground}
+		protected, reason := isHostTerminalEnvProtected(app, tc.termProgram)
+		if !protected {
+			t.Errorf("TERM_PROGRAM=%s should protect %s", tc.termProgram, tc.bundleID)
+			continue
+		}
+		if !strings.Contains(reason, tc.termProgram) {
+			t.Errorf("protect reason %q does not mention TERM_PROGRAM %s", reason, tc.termProgram)
+		}
+		other := App{PID: 4001, BundleID: "com.example.unrelated", Type: TypeForeground}
+		if protected, _ := isHostTerminalEnvProtected(other, tc.termProgram); protected {
+			t.Errorf("TERM_PROGRAM=%s wrongly protected unrelated app", tc.termProgram)
+		}
+		ui := App{PID: 4000, BundleID: tc.bundleID, Type: TypeUIElement}
+		if protected, _ := isHostTerminalEnvProtected(ui, tc.termProgram); protected {
+			t.Errorf("TERM_PROGRAM=%s wrongly protected UIElement", tc.termProgram)
+		}
+	}
+	if got := hostTerminalBundleID("tmux"); got != "" {
+		t.Errorf("tmux TERM_PROGRAM mapped to unexpected bundle %q", got)
+	}
+	if got := hostTerminalBundleID(" screen "); got != "" {
+		t.Errorf("screen TERM_PROGRAM mapped to unexpected bundle %q", got)
+	}
+}
+
+func TestScanTermProgramProtectsDetachedHostTerminal(t *testing.T) {
+	requireDarwin(t)
+	mappings := []struct {
+		termProgram string
+		bundleID    string
+	}{
+		{"Apple_Terminal", "com.apple.Terminal"},
+		{"iTerm.app", "com.googlecode.iterm2"},
+		{"ghostty", "com.mitchellh.ghostty"},
+		{"WezTerm", "com.github.wez.wezterm"},
+		{"WarpTerminal", "dev.warp.Warp-Stable"},
+		{"vscode", "com.microsoft.VSCode"},
+		{"Cursor", "com.todesktop.230313mzl4w4u92"},
+		{"Rex", "com.superlogical.rex"},
+	}
+	var ls strings.Builder
+	var ps strings.Builder
+	for i, tc := range mappings {
+		pid := 3000 + i
+		path := "/Applications/" + strings.ReplaceAll(tc.termProgram, "_", "") + ".app"
+		fmt.Fprintf(&ls, " %d) \"Host %d\" ASN:0x0-0x%x: \n", i+1, i, i+1)
+		fmt.Fprintf(&ls, "    bundleID=%q\n", tc.bundleID)
+		fmt.Fprintf(&ls, "    bundle path=%q\n", path)
+		fmt.Fprintf(&ls, "    executable path=%q\n", path+"/Contents/MacOS/Host")
+		fmt.Fprintf(&ls, "    pid = %d token=[sess=100 pid=%d] type=\"Foreground\" flavor=3 Version=\"1\" fileType=\"APPL\"\n", pid, pid)
+		fmt.Fprintf(&ls, "    coalition: %d\n", pid)
+		fmt.Fprintf(&ps, "%d 1 0.1 1000 %s/Contents/MacOS/Host\n", pid, path)
+	}
+	// Self PID 2800 descends from a detached tmux/screen server (parent 1),
+	// not from any host terminal in the PPID chain.
+	ps.WriteString("2801 1 0.1 1000 /usr/bin/tmux\n")
+	ps.WriteString("2800 2801 0.1 1000 /usr/local/bin/ddup\n")
+	ps.WriteString("1 0 0.0 100 /sbin/launchd\n")
+
+	runner := &fakeRunner{ls: []byte(ls.String()), ps: []byte(ps.String())}
+
+	for i, tc := range mappings {
+		t.Run(tc.termProgram, func(t *testing.T) {
+			svc, _, _ := newTestService(t, runner, &fakeTerminator{}, WithSelfPID(2800), WithGetenv(func(key string) string {
+				if key == "TERM_PROGRAM" {
+					return tc.termProgram
+				}
+				return ""
+			}))
+			result, err := svc.Scan(context.Background())
+			if err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			for j, other := range mappings {
+				app := appByPID(t, result.Apps, 3000+j)
+				if j == i {
+					if !app.Protected || !strings.Contains(app.ProtectReason, "TERM_PROGRAM") {
+						t.Errorf("matching terminal %s not TERM_PROGRAM-protected: %+v", tc.bundleID, app)
+					}
+				} else if app.Protected {
+					t.Errorf("unrelated terminal %s wrongly protected by TERM_PROGRAM=%s: %+v", other.bundleID, tc.termProgram, app)
+				}
+			}
+		})
+	}
+}
+
+func TestScanTermProgramDetachedTmuxAndScreen(t *testing.T) {
+	requireDarwin(t)
+	const ls = ` 1) "Terminal" ASN:0x0-0x3003: 
+    bundleID="com.apple.Terminal"
+    bundle path="/Applications/Utilities/Terminal.app"
+    executable path="/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"
+    pid = 2000 token=[sess=100 pid=2000] type="Foreground" flavor=3 Version="1" fileType="APPL"
+    coalition: 2000
+ 2) "Calculator" ASN:0x0-0x6006: 
+    bundleID="com.apple.calculator"
+    bundle path="/System/Applications/Calculator.app"
+    executable path="/System/Applications/Calculator.app/Contents/MacOS/Calculator"
+    pid = 710 token=[sess=100 pid=710] type="Foreground" flavor=3 Version="1" fileType="APPL"
+    coalition: 710
+`
+	const ps = `2000 1 0.1 1000 /Applications/Utilities/Terminal.app/Contents/MacOS/Terminal
+710 1 0.1 1000 /System/Applications/Calculator.app/Contents/MacOS/Calculator
+2801 1 0.1 1000 /usr/bin/tmux
+2800 2801 0.1 1000 /usr/local/bin/ddup
+1 0 0.0 100 /sbin/launchd
+`
+	for _, wrapper := range []string{"tmux", "screen"} {
+		t.Run(wrapper, func(t *testing.T) {
+			runner := &fakeRunner{ls: []byte(ls), ps: []byte(ps)}
+			withoutEnv, _, _ := newTestService(t, runner, &fakeTerminator{}, WithSelfPID(2800), WithGetenv(func(string) string { return "" }))
+			resNoEnv, err := withoutEnv.Scan(context.Background())
+			if err != nil {
+				t.Fatalf("Scan without TERM_PROGRAM: %v", err)
+			}
+			if appByPID(t, resNoEnv.Apps, 2000).Protected {
+				t.Fatalf("%s detached terminal should not match ancestor chain alone", wrapper)
+			}
+
+			withEnv, _, _ := newTestService(t, runner, &fakeTerminator{}, WithSelfPID(2800), WithGetenv(func(key string) string {
+				if key == "TERM_PROGRAM" {
+					return "Apple_Terminal"
+				}
+				return ""
+			}))
+			resEnv, err := withEnv.Scan(context.Background())
+			if err != nil {
+				t.Fatalf("Scan with TERM_PROGRAM: %v", err)
+			}
+			terminal := appByPID(t, resEnv.Apps, 2000)
+			if !terminal.Protected || !strings.Contains(terminal.ProtectReason, "TERM_PROGRAM") {
+				t.Errorf("%s detached terminal not protected via TERM_PROGRAM: %+v", wrapper, terminal)
+			}
+			if appByPID(t, resEnv.Apps, 710).Protected {
+				t.Errorf("%s TERM_PROGRAM wrongly protected Calculator", wrapper)
+			}
+		})
 	}
 }

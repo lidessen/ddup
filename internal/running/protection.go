@@ -34,6 +34,38 @@ var hostPathAliases = map[string][]string{
 	},
 }
 
+// termProgramBundleIDs maps TERM_PROGRAM values to host terminal/app bundle
+// IDs. This keeps the host terminal protected when tmux/screen detach the CLI
+// process from the original PPID ancestor chain.
+var termProgramBundleIDs = map[string]string{
+	"Apple_Terminal": "com.apple.Terminal",
+	"iTerm.app":      "com.googlecode.iterm2",
+	"ghostty":        "com.mitchellh.ghostty",
+	"WezTerm":        "com.github.wez.wezterm",
+	"WarpTerminal":   "dev.warp.Warp-Stable",
+	"vscode":         "com.microsoft.VSCode",
+	"Cursor":         "com.todesktop.230313mzl4w4u92",
+	"Rex":            "com.superlogical.rex",
+}
+
+func hostTerminalBundleID(termProgram string) string {
+	return termProgramBundleIDs[strings.TrimSpace(termProgram)]
+}
+
+func isHostTerminalEnvProtected(app App, termProgram string) (bool, string) {
+	if app.Type != TypeForeground {
+		return false, ""
+	}
+	bundleID := hostTerminalBundleID(termProgram)
+	if bundleID == "" {
+		return false, ""
+	}
+	if strings.EqualFold(strings.TrimSpace(app.BundleID), bundleID) {
+		return true, "CLI host terminal TERM_PROGRAM=" + strings.TrimSpace(termProgram) + " (" + bundleID + ")"
+	}
+	return false, ""
+}
+
 func isHardProtected(app App, selfPID int) (bool, string) {
 	if selfPID <= 0 {
 		selfPID = os.Getpid()

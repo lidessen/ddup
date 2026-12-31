@@ -568,3 +568,327 @@ func TestScanRexAncestorPathProtection(t *testing.T) {
 		t.Errorf("unrelated app wrongly protected: %+v", other)
 	}
 }
+
+func TestPlanSweepExcludeAndOnlyKeys(t *testing.T) {
+	requireDarwin(t)
+	runner := &fakeRunner{ls: []byte(fixtureLSAppInfo), ps: []byte(fixturePS)}
+	svc, _, _ := newTestService(t, runner, &fakeTerminator{}, WithGetenv(func(string) string { return "" }))
+	ctx := context.Background()
+
+	excluded, err := svc.PlanSweep(ctx, SweepOptions{
+		ExcludeKeys: []string{"BUNDLE:COM.EXAMPLE.MULTI", "com.apple.calculator", "PATH:/OPT/TOOLS/MY TOOL"},
+	})
+	if err != nil {
+		t.Fatalf("PlanSweep excluded: %v", err)
+	}
+	wantTargets := map[int]bool{700: true, 2200: true, 2300: true}
+	if len(excluded.Targets) != len(wantTargets) {
+		t.Fatalf("excluded targets = %+v, want PIDs %v", excluded.Targets, wantTargets)
+	}
+	for _, target := range excluded.Targets {
+		if !wantTargets[target.PID] {
+			t.Errorf("unexpected excluded-sweep target PID %d", target.PID)
+		}
+	}
+	excludedSkips := map[int]bool{}
+	for _, skip := range excluded.Skipped {
+		if skip.Reason == SkipExcluded {
+			excludedSkips[skip.App.PID] = true
+		}
+	}
+	for _, pid := range []int{2410, 710, 2500, 2501} {
+		if !excludedSkips[pid] {
+			t.Errorf("PID %d not recorded as excluded; skipped=%+v", pid, excluded.Skipped)
+		}
+	}
+
+	only, err := svc.PlanSweep(ctx, SweepOptions{OnlyKeys: []string{"BUNDLE:COM.APPLE.CALCULATOR"}})
+	if err != nil {
+		t.Fatalf("PlanSweep only: %v", err)
+	}
+	if len(only.Targets) != 1 || only.Targets[0].PID != 710 {
+		t.Fatalf("only targets = %+v, want Calculator PID 710", only.Targets)
+	}
+	notSelected := 0
+	for _, skip := range only.Skipped {
+		if skip.Reason == SkipNotSelected {
+			notSelected++
+		}
+	}
+	if notSelected != 6 {
+		t.Errorf("not_selected skips = %d, want 6 (skipped=%+v)", notSelected, only.Skipped)
+	}
+
+	// OnlyKeys cannot override protection or locks even with Force.
+	lockedPlan, err := svc.PlanSweep(ctx, SweepOptions{
+		Force:    true,
+		OnlyKeys: []string{"com.apple.finder", "com.apple.Terminal"},
+	})
+	if err != nil {
+		t.Fatalf("PlanSweep protected only: %v", err)
+	}
+	if len(lockedPlan.Targets) != 0 {
+		t.Fatalf("protected only targets = %+v, want none", lockedPlan.Targets)
+	}
+	reasons := map[int]SkipReason{}
+	for _, skip := range lockedPlan.Skipped {
+		reasons[skip.App.PID] = skip.Reason
+	}
+	if reasons[500] != SkipProtected || reasons[2000] != SkipProtected {
+		t.Errorf("protected only reasons = %+v", reasons)
+	}
+}
+
+func TestLockAllCurrentDedupExcludeAndUnlockAll(t *testing.T) {
+	requireDarwin(t)
+	runner := &fakeRunner{ls: []byte(fixtureLSAppInfo), ps: []byte(fixturePS)}
+	svc, _, _ := newTestService(t, runner, &fakeTerminator{}, WithGetenv(func(string) string { return "" }))
+	ctx := context.Background()
+
+	locks, err := svc.LockAllCurrent(ctx, nil)
+	if err != nil {
+		t.Fatalf("LockAllCurrent: %v", err)
+	}
+	if len(locks) != 7 {
+		t.Fatalf("LockAllCurrent locks = %d (%+v), want 7", len(locks), locks)
+	}
+	gotKeys := map[string]int{}
+	for _, lock := range locks {
+		gotKeys[lock.LockKey]++
+	}
+	for _, key := range []string{
+		"bundle:com.apple.terminal",
+		"bundle:local.test.app",
+		"bundle:dev.hidden.app",
+		"bundle:com.apple.calculator",
+		"bundle:com.example.multi",
+		"bundle:com.apple.safari",
+		"path:/opt/tools/My Tool",
+	} {
+		if gotKeys[key] != 1 {
+			t.Errorf("lock key %q count = %d, want 1", key, gotKeys[key])
+		}
+	}
+	if gotKeys["bundle:com.apple.finder"] != 0 || gotKeys["bundle:com.apple.dock"] != 0 {
+		t.Errorf("hard-protected/non-foreground app was locked: %+v", gotKeys)
+	}
+
+	// Locking again is idempotent and preserves created_at while deduping.
+	locksAgain, err := svc.LockAllCurrent(ctx, nil)
+	if err != nil {
+		t.Fatalf("LockAllCurrent second: %v", err)
+	}
+	if len(locksAgain) != 7 {
+		t.Fatalf("second LockAllCurrent locks = %d, want 7", len(locksAgain))
+	}
+
+	if err := svc.UnlockAll(ctx); err != nil {
+		t.Fatalf("UnlockAll: %v", err)
+	}
+	remaining, err := svc.ListLocks(ctx)
+	if err != nil {
+		t.Fatalf("ListLocks after UnlockAll: %v", err)
+	}
+	if len(remaining) != 0 {
+		t.Fatalf("locks remain after UnlockAll: %+v", remaining)
+	}
+	scan, err := svc.Scan(ctx)
+	if err != nil {
+		t.Fatalf("Scan after UnlockAll: %v", err)
+	}
+	for _, app := range scan.Apps {
+		if app.Locked {
+			t.Errorf("app still locked after UnlockAll: %+v", app)
+		}
+	}
+
+	excludedLocks, err := svc.LockAllCurrent(ctx, []string{"BUNDLE:COM.APPLE.CALCULATOR", "com.example.multi", "path:/opt/tools/my tool"})
+	if err != nil {
+		t.Fatalf("LockAllCurrent excluded: %v", err)
+	}
+	if len(excludedLocks) != 4 {
+		t.Fatalf("excluded LockAllCurrent locks = %d (%+v), want 4", len(excludedLocks), excludedLocks)
+	}
+	for _, lock := range excludedLocks {
+		switch lock.LockKey {
+		case "bundle:com.apple.calculator", "bundle:com.example.multi", "path:/opt/tools/My Tool":
+			t.Errorf("excluded key was locked: %q", lock.LockKey)
+		}
+	}
+	if err := svc.UnlockAll(ctx); err != nil {
+		t.Fatalf("UnlockAll second: %v", err)
+	}
+}
+
+func TestPlanQuitAndExecuteQuit(t *testing.T) {
+	requireDarwin(t)
+	runner := &fakeRunner{ls: []byte(fixtureLSAppInfo), ps: []byte(fixturePS)}
+	terminator := &fakeTerminator{}
+	svc, _, _ := newTestService(t, runner, terminator, WithGetenv(func(string) string { return "" }))
+	ctx := context.Background()
+
+	scan, err := svc.Scan(ctx)
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	finder := appByPID(t, scan.Apps, 500)
+	terminal := appByPID(t, scan.Apps, 2000)
+	calculator := appByPID(t, scan.Apps, 710)
+	multi := appByPID(t, scan.Apps, 2500)
+	dock := appByPID(t, scan.Apps, 892)
+
+	// Hard-protected and host-protected apps are refused even with Force.
+	for _, target := range []App{finder, terminal} {
+		plan, err := svc.PlanQuit(ctx, target, QuitOptions{Force: true})
+		if !errors.Is(err, ErrProtectedTarget) {
+			t.Errorf("PlanQuit protected PID %d err = %v, want ErrProtectedTarget", target.PID, err)
+		}
+		if plan.Skipped == nil || plan.Skipped.Reason != SkipProtected {
+			t.Errorf("PlanQuit protected PID %d plan = %+v", target.PID, plan)
+		}
+	}
+	forgedProtected := QuitPlan{Force: true, Target: finder}
+	res, err := svc.ExecuteQuit(ctx, forgedProtected)
+	if err != nil {
+		t.Fatalf("ExecuteQuit forged protected: %v", err)
+	}
+	if res.Status != TerminateSkipped {
+		t.Errorf("forged protected status = %q, want skipped", res.Status)
+	}
+	if calls, _, _, _ := terminator.snapshot(); calls != 0 {
+		t.Fatalf("terminator called %d times for protected quit", calls)
+	}
+
+	if _, err := svc.PlanQuit(ctx, dock, QuitOptions{}); !errors.Is(err, ErrInvalidTarget) {
+		t.Errorf("PlanQuit non-foreground err = %v, want ErrInvalidTarget", err)
+	}
+
+	// User-locked apps default to refused; explicit Force allows a single quit.
+	if _, err := svc.LockCurrent(ctx, "com.example.multi"); err != nil {
+		t.Fatalf("LockCurrent multi: %v", err)
+	}
+	lockedPlan, err := svc.PlanQuit(ctx, multi, QuitOptions{})
+	if !errors.Is(err, ErrLockedTarget) {
+		t.Errorf("PlanQuit locked err = %v, want ErrLockedTarget", err)
+	}
+	if lockedPlan.Skipped == nil || lockedPlan.Skipped.Reason != SkipLocked {
+		t.Errorf("PlanQuit locked plan = %+v", lockedPlan)
+	}
+	res, err = svc.ExecuteQuit(ctx, QuitPlan{Target: multi})
+	if err != nil {
+		t.Fatalf("ExecuteQuit forged locked: %v", err)
+	}
+	if res.Status != TerminateSkipped {
+		t.Errorf("forged locked status = %q, want skipped", res.Status)
+	}
+	if calls, _, _, _ := terminator.snapshot(); calls != 0 {
+		t.Fatalf("terminator called %d times for locked quit", calls)
+	}
+
+	forcePlan, err := svc.PlanQuit(ctx, multi, QuitOptions{Force: true})
+	if err != nil {
+		t.Fatalf("PlanQuit locked force: %v", err)
+	}
+	if forcePlan.Skipped != nil {
+		t.Fatalf("PlanQuit locked force skipped = %+v", forcePlan.Skipped)
+	}
+	res, err = svc.ExecuteQuit(ctx, forcePlan)
+	if err != nil {
+		t.Fatalf("ExecuteQuit locked force: %v", err)
+	}
+	if res.Status != TerminateForceQuit || res.PID != multi.PID {
+		t.Errorf("locked force result = %+v", res)
+	}
+	calls, targets, force, timeout := terminator.snapshot()
+	if calls != 1 || len(targets) != 1 || targets[0].PID != multi.PID || !force || timeout != DefaultForceTimeout {
+		t.Fatalf("force quit terminator = calls:%d targets:%+v force:%v timeout:%v", calls, targets, force, timeout)
+	}
+
+	// Ordinary app: graceful plan/execute.
+	calcPlan, err := svc.PlanQuit(ctx, calculator, QuitOptions{})
+	if err != nil {
+		t.Fatalf("PlanQuit calculator: %v", err)
+	}
+	res, err = svc.ExecuteQuit(ctx, calcPlan)
+	if err != nil {
+		t.Fatalf("ExecuteQuit calculator: %v", err)
+	}
+	if res.Status != TerminateTerminated || res.PID != calculator.PID {
+		t.Errorf("calculator result = %+v", res)
+	}
+	calls, targets, force, timeout = terminator.snapshot()
+	if calls != 2 || len(targets) != 1 || targets[0].PID != calculator.PID || force || timeout != DefaultGracefulTimeout {
+		t.Fatalf("graceful quit terminator = calls:%d targets:%+v force:%v timeout:%v", calls, targets, force, timeout)
+	}
+
+	// ExecuteQuit revalidates against a fresh scan: identity mismatch and a
+	// lock acquired after planning both refuse without signalling.
+	beforeCalls := calls
+	res, err = svc.ExecuteQuit(ctx, QuitPlan{Target: App{PID: calculator.PID, LockKey: "bundle:com.evil"}})
+	if err != nil {
+		t.Fatalf("ExecuteQuit identity mismatch: %v", err)
+	}
+	if res.Status != TerminateFailed {
+		t.Errorf("identity mismatch status = %q, want failed", res.Status)
+	}
+	res, err = svc.ExecuteQuit(ctx, QuitPlan{Target: App{PID: calculator.PID}})
+	if err != nil {
+		t.Fatalf("ExecuteQuit empty key: %v", err)
+	}
+	if res.Status != TerminateFailed {
+		t.Errorf("empty key status = %q, want failed", res.Status)
+	}
+	if _, err := svc.LockCurrent(ctx, "com.apple.calculator"); err != nil {
+		t.Fatalf("LockCurrent calculator: %v", err)
+	}
+	res, err = svc.ExecuteQuit(ctx, calcPlan)
+	if err != nil {
+		t.Fatalf("ExecuteQuit stale lock: %v", err)
+	}
+	if res.Status != TerminateSkipped {
+		t.Errorf("stale lock status = %q, want skipped", res.Status)
+	}
+	if calls, _, _, _ := terminator.snapshot(); calls != beforeCalls {
+		t.Errorf("terminator calls = %d after refused revalidations, want %d", calls, beforeCalls)
+	}
+}
+
+type failingListLockStore struct {
+	listErr error
+}
+
+func (f failingListLockStore) ListAppLocks(context.Context) ([]store.AppLock, error) {
+	return nil, f.listErr
+}
+func (f failingListLockStore) PutAppLock(context.Context, store.AppLock) error { return nil }
+func (f failingListLockStore) DeleteAppLock(context.Context, string) error     { return nil }
+func (f failingListLockStore) ClearAppLocks(context.Context) error             { return nil }
+
+func TestLockPropagatesListErrorAfterWrite(t *testing.T) {
+	runner := &fakeRunner{ls: []byte(fixtureLSAppInfo), ps: []byte(fixturePS)}
+	fs := failingListLockStore{listErr: errors.New("list boom")}
+	svc, _, _ := newTestService(t, runner, &fakeTerminator{}, WithLockStore(fs))
+	_, err := svc.Lock(context.Background(), App{PID: 710, Name: "Calculator", BundleID: "com.apple.calculator"})
+	if err == nil || !strings.Contains(err.Error(), "list boom") {
+		t.Fatalf("Lock err = %v, want wrapped list error", err)
+	}
+}
+
+func TestSameAppIdentityRequiresStrictLockKey(t *testing.T) {
+	live := App{PID: 10, LockKey: "bundle:com.example.app", BundleID: "com.example.app"}
+	if sameAppIdentity(App{PID: 10, LockKey: ""}, live) {
+		t.Error("empty planned LockKey must not match")
+	}
+	if sameAppIdentity(App{PID: 10, LockKey: "bundle:com.example.other"}, live) {
+		t.Error("different planned LockKey must not match")
+	}
+	if sameAppIdentity(App{PID: 10, LockKey: "BUNDLE:COM.EXAMPLE.APP"}, live) {
+		t.Error("LockKey comparison must be strict")
+	}
+	if sameAppIdentity(live, App{PID: 10, LockKey: ""}) {
+		t.Error("empty live LockKey must not match")
+	}
+	if !sameAppIdentity(live, live) {
+		t.Error("identical identity must match")
+	}
+}

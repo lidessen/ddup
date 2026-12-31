@@ -33,6 +33,8 @@ var (
 	ErrTargetNotFound  = errors.New("running: target not found")
 	ErrAmbiguousTarget = errors.New("running: ambiguous target")
 	ErrInvalidTarget   = errors.New("running: invalid target")
+	ErrProtectedTarget = errors.New("running: target is protected")
+	ErrLockedTarget    = errors.New("running: target is locked")
 )
 
 // App is one running application instance. Multiple instances of the same
@@ -76,6 +78,8 @@ const (
 	SkipNotForeground SkipReason = "not_foreground"
 	SkipProtected     SkipReason = "protected"
 	SkipLocked        SkipReason = "locked"
+	SkipExcluded      SkipReason = "excluded"
+	SkipNotSelected   SkipReason = "not_selected"
 	SkipDuplicate     SkipReason = "duplicate"
 	SkipInvalid       SkipReason = "invalid"
 )
@@ -87,10 +91,36 @@ type SkippedApp struct {
 	Detail string     `json:"detail,omitempty"`
 }
 
-// SweepOptions configures PlanSweep.
+// SweepOptions configures PlanSweep. ExcludeKeys and OnlyKeys filter by
+// normalized lock key (case-insensitive); OnlyKeys empty means all eligible
+// apps. Protected and locked apps are always skipped regardless of these
+// filters or Force.
 type SweepOptions struct {
+	Force       bool          `json:"force"`
+	Timeout     time.Duration `json:"timeout,omitempty"`
+	ExcludeKeys []string      `json:"exclude_keys,omitempty"`
+	OnlyKeys    []string      `json:"only_keys,omitempty"`
+}
+
+// QuitOptions configures single-app PlanQuit/ExecuteQuit. Force bypasses the
+// user lock for an explicit single-app force quit (and uses SIGKILL); hard
+// protection is never overridable.
+type QuitOptions struct {
 	Force   bool          `json:"force"`
 	Timeout time.Duration `json:"timeout,omitempty"`
+}
+
+// QuitPlan is the single-app counterpart to SweepPlan. Skipped is non-nil when
+// the target is refused at plan time; ExecuteQuit revalidates against a fresh
+// scan before signalling.
+type QuitPlan struct {
+	GeneratedAt time.Time     `json:"generated_at"`
+	Supported   bool          `json:"supported"`
+	Diagnostic  string        `json:"diagnostic,omitempty"`
+	Force       bool          `json:"force"`
+	Timeout     time.Duration `json:"timeout,omitempty"`
+	Target      App           `json:"target"`
+	Skipped     *SkippedApp   `json:"skipped,omitempty"`
 }
 
 // SweepPlan lists the Foreground app targets a sweep may terminate and the
