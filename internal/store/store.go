@@ -35,7 +35,7 @@ const timeLayout = "2006-01-02T15:04:05.000000000Z07:00"
 const DefaultLimit = 100
 
 // SchemaVersion is the latest schema migration version.
-const SchemaVersion = 1
+const SchemaVersion = 2
 
 type migration struct {
 	version    int
@@ -71,6 +71,18 @@ var migrations = []migration{
 				expires_at TEXT NOT NULL
 			)`,
 			`CREATE INDEX IF NOT EXISTS idx_scan_cache_expires_at ON scan_cache(expires_at)`,
+		},
+	},
+	{
+		version: 2,
+		statements: []string{
+			`CREATE TABLE IF NOT EXISTS app_locks (
+				lock_key TEXT PRIMARY KEY,
+				bundle_id TEXT NOT NULL DEFAULT '',
+				app_name TEXT NOT NULL DEFAULT '',
+				bundle_path TEXT NOT NULL DEFAULT '',
+				created_at TEXT NOT NULL
+			)`,
 		},
 	},
 }
@@ -143,6 +155,53 @@ func Open(path string, opts ...Option) (*Store, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+// OpenReadOnly opens an existing SQLite state database without creating the
+// database file or its parent directories and without running migrations. It
+// returns a wrapped os.ErrNotExist when the database file is absent.
+func OpenReadOnly(path string, opts ...Option) (*Store, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, fmt.Errorf("store: empty database path")
+	}
+	if path != ":memory:" && !strings.HasPrefix(path, "file:") {
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return nil, fmt.Errorf("store: resolve database path: %w", err)
+		}
+		path = abs
+		if _, err := os.Stat(path); err != nil {
+			return nil, fmt.Errorf("store: open read-only: %w", err)
+		}
+	}
+
+	s := &Store{path: path, now: time.Now}
+	for _, opt := range opts {
+		opt(s)
+	}
+	db, err := sql.Open("sqlite", sqliteReadOnlyDSN(path))
+	if err != nil {
+		return nil, fmt.Errorf("store: open sqlite read-only: %w", err)
+	}
+	if err := db.Ping(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("store: ping sqlite: %w", err)
+	}
+	s.db = db
+	return s, nil
+}
+
+func sqliteReadOnlyDSN(path string) string {
+	if path == ":memory:" {
+		return "file::memory:?mode=ro&_pragma=busy_timeout(5000)&_pragma=query_only(1)"
+	}
+	u := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
+	q := u.Query()
+	q.Set("mode", "ro")
+	q.Add("_pragma", "busy_timeout(5000)")
+	q.Add("_pragma", "query_only(1)")
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 func sqliteDSN(path string) string {
