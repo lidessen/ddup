@@ -103,7 +103,7 @@ func TestRootTTYLaunchesTUIWithDeps(t *testing.T) {
 	if got.Config == nil || got.ConfigPath != cfgPath || !got.ConfigExists {
 		t.Fatalf("unexpected TUI config deps: %+v", got)
 	}
-	if got.Engine == nil || got.Store == nil || got.Monitor == nil || got.Awake == nil {
+	if got.Engine == nil || got.Store == nil || got.Monitor == nil || got.Awake == nil || got.Running == nil {
 		t.Fatalf("TUI deps missing core objects: %+v", got)
 	}
 	if got.StorePath != env.storePath {

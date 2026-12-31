@@ -22,6 +22,7 @@ import (
 	"github.com/lidessen/ddup/internal/engine"
 	"github.com/lidessen/ddup/internal/monitor"
 	"github.com/lidessen/ddup/internal/registry"
+	"github.com/lidessen/ddup/internal/running"
 	"github.com/lidessen/ddup/internal/store"
 )
 
@@ -56,6 +57,22 @@ type Store interface {
 	QueryAudit(ctx context.Context, f store.AuditFilter) ([]store.AuditRecord, error)
 }
 
+// RunningService is the lightweight running-app surface consumed by the Apps
+// tab's Running mode. *running.Service satisfies it; tests inject fakes so
+// headless TUI tests never touch real macOS processes.
+type RunningService interface {
+	Scan(ctx context.Context) (running.ScanResult, error)
+	Lock(ctx context.Context, app running.App) (store.AppLock, error)
+	Unlock(ctx context.Context, lockKey string) error
+	LockAllCurrent(ctx context.Context, excludeKeys []string) ([]store.AppLock, error)
+	PlanSweep(ctx context.Context, opts running.SweepOptions) (running.SweepPlan, error)
+	ExecuteSweep(ctx context.Context, plan running.SweepPlan) (running.SweepResult, error)
+	PlanQuit(ctx context.Context, app running.App, opts running.QuitOptions) (running.QuitPlan, error)
+	ExecuteQuit(ctx context.Context, plan running.QuitPlan) (running.TerminateResult, error)
+}
+
+var _ RunningService = (*running.Service)(nil)
+
 // Options configure Run and NewModel. Every field is optional; nil
 // collaborators degrade to explicit "unavailable" states instead of panics.
 type Options struct {
@@ -74,7 +91,9 @@ type Options struct {
 	// Monitor is the shared system telemetry monitor.
 	Monitor Monitor
 	// Awake is the shared keep-awake manager.
-	Awake    Awake
+	Awake Awake
+	// Running is the shared running-app lock/sweep/quit surface.
+	Running  RunningService
 	HomeDir  string
 	TrashDir string
 	Version  string

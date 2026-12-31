@@ -66,6 +66,8 @@ type TUIDeps struct {
 	Monitor *monitor.Monitor
 	// Awake is the shared keep-awake manager (C5).
 	Awake *awake.Manager
+	// Running is the shared running-app lock/sweep/quit service.
+	Running *running.Service
 
 	HomeDir  string
 	TrashDir string
@@ -382,6 +384,12 @@ func (s *cliState) launchTUI(ctx context.Context) error {
 	if aw == nil {
 		aw = awake.New()
 	}
+	runSvc := running.NewService(
+		running.WithStore(st),
+		running.WithNow(s.now()),
+		running.WithGetenv(s.getenv),
+	)
+	defer runSvc.Close()
 	deps := TUIDeps{
 		In:           s.in(),
 		Out:          s.out(),
@@ -395,6 +403,7 @@ func (s *cliState) launchTUI(ctx context.Context) error {
 		StorePath:    storePath,
 		Monitor:      mon,
 		Awake:        aw,
+		Running:      runSvc,
 		HomeDir:      home,
 		TrashDir:     trash,
 		Version:      s.opts.Version,

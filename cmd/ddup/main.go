@@ -26,6 +26,10 @@ func main() {
 // into the TUI's own options. It keeps internal/tui independent of the CLI
 // package and preserves nil collaborators so the TUI can degrade explicitly.
 func runTUI(ctx context.Context, deps cli.TUIDeps) error {
+	return tui.Run(ctx, tuiOptionsFromDeps(deps))
+}
+
+func tuiOptionsFromDeps(deps cli.TUIDeps) tui.Options {
 	opts := tui.Options{
 		Config:       deps.Config,
 		ConfigPath:   deps.ConfigPath,
@@ -49,5 +53,8 @@ func runTUI(ctx context.Context, deps cli.TUIDeps) error {
 	if deps.Awake != nil {
 		opts.Awake = deps.Awake
 	}
-	return tui.Run(ctx, opts)
+	if deps.Running != nil {
+		opts.Running = deps.Running
+	}
+	return opts
 }
