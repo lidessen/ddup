@@ -639,3 +639,29 @@ entries:
         action: trash
         min_age_days: 7
         include_dirs: true
+
+  - id: rust-incremental-cache
+    name: Rust Incremental Build Cache
+    description: Trash Cargo incremental compilation directories under workspace target/*/incremental without touching target/ or deps/.
+    kind: cleanup
+    category: project-artifacts
+    risk: caution
+    enabled_by_default: false
+    platforms: [darwin, linux]
+    tags: [rust, cargo, build, incremental, artifacts]
+    requires_fda: false
+    notes: Only incremental compilation caches are removed; target/ and deps/ stay intact. Cargo rebuilds incremental caches on the next build. Disabled by default so active builds are not slowed down.
+    detect:
+      paths:
+        - ~/workspaces
+        - ~/Projects
+        - ~/Developer
+    primitive:
+      type: fs
+      fs:
+        paths:
+          - ~/workspaces/*/target/*/incremental
+          - ~/Projects/*/target/*/incremental
+          - ~/Developer/*/target/*/incremental
+        action: trash
+        include_dirs: true

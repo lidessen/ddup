@@ -152,6 +152,10 @@ type scanOutput struct {
 	Entries      []scanEntryOutput  `json:"entries"`
 	Diagnostics  []diagnosticOutput `json:"diagnostics"`
 	Degraded     bool               `json:"degraded"`
+
+	// disabledHints is human-output-only context for default-off entries with
+	// reclaimable space; it never changes the machine-readable JSON schema.
+	disabledHints []disabledSpaceHint
 }
 
 func toScanOutput(report *engine.ScanReport) scanOutput {

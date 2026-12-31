@@ -33,7 +33,7 @@ M6/#2277 and M5/#2267).
 | --- | --- |
 | `internal/primitives` | Implementations of the five generic primitives: `fs`, `git.worktree`, `cmd`, `app.bundle`, `http.release`; Trash-first deletion helpers, bundle/plist inspection, scoped path checks, and diagnostics. |
 | `internal/engine` | Scan → Plan → Execute orchestration, entry selection/filtering, concurrency limits, dry-run planning, risk/confirmation gating, Trash-first execution, audit emission, and TTL scan cache with invalidation. |
-| `internal/registry/embedded` | Built-in Registry YAML descriptors compiled into the binary: 84 entries total — 70 cleanup (`cleanup_system.yaml`, `cleanup_dev.yaml`, `cleanup_containers_ios.yaml`, `cleanup_apps_ai.yaml`) and 14 upgrades (`upgrades.yaml`). |
+| `internal/registry/embedded` | Built-in Registry YAML descriptors compiled into the binary: 85 entries total — 71 cleanup (`cleanup_system.yaml`, `cleanup_dev.yaml`, `cleanup_containers_ios.yaml`, `cleanup_apps_ai.yaml`) and 14 upgrades (`upgrades.yaml`). |
 | `internal/analyze` | Strictly read-only, mount-safe, APFS/sparse-aware disk usage analyzer with overview hotspots, large-file tracking, project artifact detection, and cleanup registry cross-referencing. |
 | `internal/apps` | Multi-source software inventory, inspection, and safe-by-default uninstaller covering macOS apps (+ leftover discovery), Homebrew casks/formulae (+ reverse deps), developer toolchains (mise, rustup, CoreSimulator runtimes, Android SDK), and CLI tools (npm, uv, pipx, gh, local/go/cargo bins). |
 

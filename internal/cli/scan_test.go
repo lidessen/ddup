@@ -217,3 +217,86 @@ func TestScanFDADiagnosticsSurfacedDegraded(t *testing.T) {
 		t.Fatalf("scan output should be degraded when FDA diagnostic is present")
 	}
 }
+
+func TestScanDisabledHintAndIncludeDisabled(t *testing.T) {
+	env := newTestEnv(t)
+	hitTarget := filepath.Join(env.home, "disabled-hit", "cache.bin")
+	missTarget := filepath.Join(env.home, "disabled-miss", "cache.bin")
+	enabledTarget := filepath.Join(env.home, "enabled", "cache.bin")
+	writeFile(t, hitTarget, "0123456789")
+	writeFile(t, enabledTarget, "0123456789")
+
+	enabled := fsEntry("enabled-in-cat", "Enabled In Cat", registry.KindCleanup, "disabled-cat", registry.RiskSafe, enabledTarget)
+	hit := fsEntry("disabled-hit", "Disabled Hit", registry.KindCleanup, "disabled-cat", registry.RiskCaution, hitTarget)
+	hit.EnabledByDefault = false
+	miss := fsEntry("disabled-miss", "Disabled Miss", registry.KindCleanup, "disabled-cat", registry.RiskCaution, missTarget)
+	miss.EnabledByDefault = false
+
+	cfgPath := env.configPath()
+	cfg := newConfig()
+	cfg.Entries = []registry.Entry{enabled, hit, miss}
+	writeConfig(t, cfgPath, cfg)
+
+	// Default human scan keeps disabled entries out of the results but hints at
+	// the default-off entry that actually holds reclaimable space.
+	human := runCLI(t, env.opts("scan", "--config", cfgPath, "--category", "disabled-cat"))
+	if human.err != nil {
+		t.Fatalf("scan human: %v (stderr %s)", human.err, human.stderr)
+	}
+	for _, want := range []string{"disabled by default", "disabled-hit", "10 B", "--include-disabled"} {
+		if !strings.Contains(human.stdout, want) {
+			t.Errorf("default scan hint missing %q:\n%s", want, human.stdout)
+		}
+	}
+	if strings.Contains(human.stdout, "disabled-miss") {
+		t.Errorf("default scan hint listed absent disabled entry:\n%s", human.stdout)
+	}
+	if strings.Contains(human.stdout, "Disabled Hit") {
+		t.Errorf("default scan rendered disabled entry as a result:\n%s", human.stdout)
+	}
+
+	// --include-disabled surfaces disabled entries as regular results and
+	// suppresses the hint.
+	inc := runCLI(t, env.opts("scan", "--config", cfgPath, "--category", "disabled-cat", "--include-disabled"))
+	if inc.err != nil {
+		t.Fatalf("scan --include-disabled: %v (stderr %s)", inc.err, inc.stderr)
+	}
+	for _, want := range []string{"disabled-hit", "Disabled Hit", hitTarget} {
+		if !strings.Contains(inc.stdout, want) {
+			t.Errorf("--include-disabled output missing %q:\n%s", want, inc.stdout)
+		}
+	}
+	if strings.Contains(inc.stdout, "pass --include-disabled") {
+		t.Errorf("--include-disabled still printed the hint:\n%s", inc.stdout)
+	}
+
+	// JSON default excludes disabled entries; --include-disabled includes them.
+	defJSON := runCLI(t, env.opts("scan", "--json", "--config", cfgPath, "--category", "disabled-cat"))
+	if defJSON.err != nil {
+		t.Fatalf("scan --json: %v", defJSON.err)
+	}
+	defOut := parseJSON[scanOutput](t, defJSON.stdout)
+	if len(defOut.Entries) != 1 || defOut.Entries[0].ID != "enabled-in-cat" {
+		t.Fatalf("default JSON entries = %+v, want only enabled-in-cat", defOut.Entries)
+	}
+	if strings.Contains(defJSON.stdout, "disabled-hit") {
+		t.Fatalf("default JSON leaked disabled entry: %s", defJSON.stdout)
+	}
+
+	incJSON := runCLI(t, env.opts("scan", "--json", "--config", cfgPath, "--category", "disabled-cat", "--include-disabled"))
+	if incJSON.err != nil {
+		t.Fatalf("scan --json --include-disabled: %v", incJSON.err)
+	}
+	incOut := parseJSON[scanOutput](t, incJSON.stdout)
+	if len(incOut.Entries) != 3 {
+		t.Fatalf("--include-disabled JSON entries = %d, want 3", len(incOut.Entries))
+	}
+	byID := make(map[string]scanEntryOutput, len(incOut.Entries))
+	for _, e := range incOut.Entries {
+		byID[e.ID] = e
+	}
+	gotHit, ok := byID["disabled-hit"]
+	if !ok || gotHit.EnabledByDefault || gotHit.Status != engine.ScanStatusScanned || gotHit.TotalBytes != 10 {
+		t.Fatalf("disabled-hit JSON = %+v (present=%v)", gotHit, ok)
+	}
+}

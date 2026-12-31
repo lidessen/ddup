@@ -1,9 +1,11 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"sort"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -13,7 +15,7 @@ import (
 )
 
 func newScanCommand(st *cliState) *cobra.Command {
-	var cleanup, upgrade, showAll, verbose bool
+	var cleanup, upgrade, showAll, verbose, includeDisabled bool
 	var categories, ids []string
 
 	cmd := &cobra.Command{
@@ -62,7 +64,7 @@ permissions are surfaced as explicit diagnostics.`,
 				EntryIDs:        ids,
 				Kind:            kind,
 				Categories:      categories,
-				IncludeDisabled: len(ids) > 0,
+				IncludeDisabled: len(ids) > 0 || includeDisabled,
 				OnProgress:      prog.OnProgress,
 			})
 			prog.Stop()
@@ -75,6 +77,9 @@ permissions are surfaced as explicit diagnostics.`,
 					return err
 				}
 			} else {
+				if !includeDisabled && len(ids) == 0 && scanErr == nil {
+					out.disabledHints = disabledSpaceHints(cmd.Context(), eng, entries, kind, categories)
+				}
 				writeScanHuman(st.out(), out, showAll || len(ids) > 0, verbose, st.palette(), st.displayHome())
 			}
 			if scanErr != nil {
@@ -90,7 +95,73 @@ permissions are surfaced as explicit diagnostics.`,
 	cmd.Flags().StringSliceVar(&ids, "id", nil, "Only scan these entry IDs (repeatable or comma-separated)")
 	cmd.Flags().BoolVar(&showAll, "all", false, "Include skipped and empty entries in human output")
 	cmd.Flags().BoolVar(&verbose, "verbose", false, "Show every matched file/item without collapsing long lists")
+	cmd.Flags().BoolVar(&includeDisabled, "include-disabled", false, "Also scan entries disabled by default")
 	return cmd
+}
+
+// disabledSpaceHint summarizes a default-off entry that has reclaimable space
+// on this machine, without listing the noisy absent entries from --all.
+type disabledSpaceHint struct {
+	ID    string
+	Bytes int64
+}
+
+// disabledSpaceHints scans only the resolved default-off entries matching the
+// active filters, strictly read-only, so a default scan can point at
+// reclaimable space hidden behind enabled_by_default false. Entries that do
+// not apply locally or hold no bytes are omitted.
+func disabledSpaceHints(ctx context.Context, eng *engine.Engine, entries []registry.Entry, kind registry.Kind, categories []string) []disabledSpaceHint {
+	var ids []string
+	for _, e := range entries {
+		if e.EnabledByDefault {
+			continue
+		}
+		if kind != "" && e.Kind != kind {
+			continue
+		}
+		if len(categories) > 0 && !containsCategory(categories, e.Category) {
+			continue
+		}
+		ids = append(ids, e.ID)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	report, err := eng.Scan(ctx, engine.ScanRequest{
+		EntryIDs:        ids,
+		Kind:            kind,
+		Categories:      categories,
+		IncludeDisabled: true,
+	})
+	if err != nil || report == nil {
+		return nil
+	}
+	var hints []disabledSpaceHint
+	for _, es := range report.Entries {
+		if es.Status != engine.ScanStatusScanned || es.Result == nil {
+			continue
+		}
+		if len(es.Result.Items) == 0 || es.Result.TotalBytes <= 0 {
+			continue
+		}
+		hints = append(hints, disabledSpaceHint{ID: es.Entry.ID, Bytes: es.Result.TotalBytes})
+	}
+	sort.SliceStable(hints, func(i, j int) bool {
+		if hints[i].Bytes != hints[j].Bytes {
+			return hints[i].Bytes > hints[j].Bytes
+		}
+		return hints[i].ID < hints[j].ID
+	})
+	return hints
+}
+
+func containsCategory(categories []string, want string) bool {
+	for _, category := range categories {
+		if category == want {
+			return true
+		}
+	}
+	return false
 }
 
 // validateExplicitIDs checks --id selectors against the resolved registry so
@@ -282,5 +353,14 @@ func writeScanHuman(out io.Writer, res scanOutput, showAll, verbose bool, pal cl
 	}
 	if res.Degraded {
 		writeLine(out, "%s", pal.Warn("degraded: one or more entries reported diagnostics; see diagnostics above"))
+	}
+	if len(res.disabledHints) > 0 {
+		parts := make([]string, 0, len(res.disabledHints))
+		for _, h := range res.disabledHints {
+			parts = append(parts, fmt.Sprintf("%s (%s)", h.ID, formatBytes(h.Bytes)))
+		}
+		writeLine(out, "%s", pal.Muted(fmt.Sprintf(
+			"disabled by default: %d with reclaimable space: %s (pass --include-disabled to scan)",
+			len(res.disabledHints), strings.Join(parts, ", "))))
 	}
 }

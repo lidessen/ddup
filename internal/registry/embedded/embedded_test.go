@@ -1,7 +1,9 @@
 package embedded_test
 
 import (
+	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
@@ -9,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/lidessen/ddup/internal/config"
+	"github.com/lidessen/ddup/internal/engine"
 	"github.com/lidessen/ddup/internal/registry"
 	"github.com/lidessen/ddup/internal/registry/embedded"
 	"github.com/lidessen/ddup/internal/safety"
@@ -60,6 +63,7 @@ var (
 		"xcode-ios-device-support",
 		"xcode-archives",
 		"ios-ipsw-firmware",
+		"rust-incremental-cache",
 	}
 )
 
@@ -515,6 +519,7 @@ func TestBuiltinCleanupSemantics(t *testing.T) {
 		{"xcode-ios-device-support", []string{"~/Library/Developer/Xcode/iOS DeviceSupport"}, nil, registry.RiskCaution, true, false, true},
 		{"xcode-archives", []string{"~/Library/Developer/Xcode/Archives"}, nil, registry.RiskDestructive, true, false, false},
 		{"ios-ipsw-firmware", []string{"~/Library/iTunes/iPhone Software Updates", "~/Library/iTunes/iPad Software Updates"}, []string{"*.ipsw"}, registry.RiskCaution, false, false, true},
+		{"rust-incremental-cache", []string{"~/workspaces/*/target/*/incremental", "~/Projects/*/target/*/incremental", "~/Developer/*/target/*/incremental"}, nil, registry.RiskCaution, true, false, false},
 	}
 	for _, tc := range fsCases {
 		t.Run(tc.id, func(t *testing.T) {
@@ -872,6 +877,64 @@ func assertNoShell(t *testing.T, entryID, field, command string, args []string) 
 	for _, arg := range args {
 		if arg == "-c" {
 			t.Errorf("%s %s args %v contain shell -c flag", entryID, field, args)
+		}
+	}
+}
+
+func TestRustIncrementalCacheTargetsOnlyIncrementalDirs(t *testing.T) {
+	home := t.TempDir()
+	workspace := filepath.Join(home, "workspaces", "demo")
+	incremental := filepath.Join(workspace, "target", "debug", "incremental")
+	deps := filepath.Join(workspace, "target", "debug", "deps")
+	artifact := filepath.Join(workspace, "target", "debug", "demo")
+	files := []string{
+		filepath.Join(incremental, "cache.bin"),
+		filepath.Join(deps, "lib.rlib"),
+		artifact,
+	}
+	for _, f := range files {
+		if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", filepath.Dir(f), err)
+		}
+		if err := os.WriteFile(f, []byte("0123456789"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", f, err)
+		}
+	}
+
+	eng, err := engine.New(engine.Options{
+		HomeDir:  home,
+		TrashDir: filepath.Join(home, ".Trash"),
+		OS:       "darwin",
+	})
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	report, err := eng.Scan(context.Background(), engine.ScanRequest{
+		EntryIDs:        []string{"rust-incremental-cache"},
+		IncludeDisabled: true,
+	})
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if len(report.Entries) != 1 {
+		t.Fatalf("entries = %d, want 1", len(report.Entries))
+	}
+	es := report.Entries[0]
+	if es.Status != "scanned" || es.Result == nil {
+		t.Fatalf("entry scan = %+v, want scanned", es)
+	}
+	if len(es.Result.Items) != 1 || es.Result.Items[0].Target != incremental {
+		t.Fatalf("items = %+v, want only %s", es.Result.Items, incremental)
+	}
+	for _, item := range es.Result.Items {
+		if strings.Contains(item.Target, string(filepath.Separator)+"deps"+string(filepath.Separator)) ||
+			item.Target == filepath.Join(workspace, "target") {
+			t.Errorf("item %q would touch deps/ or target/ root", item.Target)
+		}
+	}
+	for _, keep := range []string{deps, artifact} {
+		if _, err := os.Stat(keep); err != nil {
+			t.Errorf("scan mutated or missed %s: %v", keep, err)
 		}
 	}
 }
