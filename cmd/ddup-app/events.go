@@ -9,17 +9,19 @@ import (
 // Event names sent from the Go bridge to web pages. They are declared with
 // mygo.NewEvent so `--generate-ts` includes them in the TypeScript client.
 const (
-	EventProgress  = "ddup:progress"
-	EventTelemetry = "ddup:telemetry"
-	EventAwake     = "ddup:awake"
-	EventNavigate  = "ddup:navigate"
+	EventProgress    = "ddup:progress"
+	EventTelemetry   = "ddup:telemetry"
+	EventAwake       = "ddup:awake"
+	EventNavigate    = "ddup:navigate"
+	EventRunningApps = "ddup:running-apps"
 )
 
 var (
-	progressEvent  = mygo.NewEvent[ProgressEventDTO](EventProgress)
-	telemetryEvent = mygo.NewEvent[TelemetryEventDTO](EventTelemetry)
-	awakeEvent     = mygo.NewEvent[awake.Status](EventAwake)
-	navigateEvent  = mygo.NewEvent[string](EventNavigate)
+	progressEvent    = mygo.NewEvent[ProgressEventDTO](EventProgress)
+	telemetryEvent   = mygo.NewEvent[TelemetryEventDTO](EventTelemetry)
+	awakeEvent       = mygo.NewEvent[awake.Status](EventAwake)
+	navigateEvent    = mygo.NewEvent[string](EventNavigate)
+	runningAppsEvent = mygo.NewEvent[RunningAppsSnapshotDTO](EventRunningApps)
 )
 
 // broadcastEvent is the default bridge emitter: it fans an event out to every
@@ -42,6 +44,10 @@ func broadcastEvent(name string, payload any) {
 	case EventNavigate:
 		if p, ok := payload.(string); ok {
 			_ = navigateEvent.Broadcast(p)
+		}
+	case EventRunningApps:
+		if p, ok := payload.(RunningAppsSnapshotDTO); ok {
+			_ = runningAppsEvent.Broadcast(p)
 		}
 	}
 }

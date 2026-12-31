@@ -100,6 +100,14 @@ export function Sprite() {
           <rect width="18" height="11" x="3" y="11" rx="2" ry="2" />
           <path d="M7 11V7a5 5 0 0 1 10 0v4" />
         </symbol>
+        <symbol id="ddup-ico-unlock" viewBox="0 0 24 24" stroke-width="2">
+          <rect width="18" height="11" x="3" y="11" rx="2" ry="2" />
+          <path d="M7 11V7a5 5 0 0 1 9.6-2" />
+        </symbol>
+        <symbol id="ddup-ico-power" viewBox="0 0 24 24" stroke-width="2">
+          <path d="M12 2v10" />
+          <path d="M18.4 6.6a9 9 0 1 1-12.8 0" />
+        </symbol>
         <symbol id="ddup-ico-trash" viewBox="0 0 24 24" stroke-width="2">
           <path d="M3 6h18" />
           <path d="M8 6V4h8v2" />

@@ -32,18 +32,28 @@ import type {
   PlanSummaryDTO,
   ProcessInfo,
   ProgressEventDTO,
+  LockCurrentAppsRequestDTO,
   RegistryCountsDTO,
   RegistryEntryDTO,
   RegistryViewDTO,
+  RunningAppDTO,
+  RunningAppsSnapshotDTO,
+  RunningAppsSummaryDTO,
+  AppLockDTO,
   SafetyConfigDTO,
   SaveConfigRequestDTO,
   SaveConfigResultDTO,
   ScanEntryDTO,
   ScanReportDTO,
   ScanRequestDTO,
+  SetAppLockRequestDTO,
   SetAwakeRequestDTO,
   Snapshot,
   Status,
+  SweepAppsRequestDTO,
+  SweepReportDTO,
+  SweepResultDTO,
+  SweepSkippedDTO,
   TelemetryEventDTO,
   ThermalStats,
   ToggleAwakeRequestDTO,
@@ -103,6 +113,7 @@ const progressListeners = new Set<Listener<ProgressEventDTO>>();
 const telemetryListeners = new Set<Listener<TelemetryEventDTO>>();
 const awakeListeners = new Set<Listener<Status>>();
 const navigateListeners = new Set<Listener<string>>();
+const runningAppsListeners = new Set<Listener<RunningAppsSnapshotDTO>>();
 
 function emitProgress(event: ProgressEventDTO): void {
   for (const listener of [...progressListeners]) listener(clone(event));
@@ -118,6 +129,10 @@ function emitAwake(status: Status): void {
 
 function emitNavigate(view: string): void {
   for (const listener of [...navigateListeners]) listener(view);
+}
+
+function emitRunningApps(snapshot: RunningAppsSnapshotDTO): void {
+  for (const listener of [...runningAppsListeners]) listener(clone(snapshot));
 }
 
 export function onProgress(listener: Listener<ProgressEventDTO>): () => void {
@@ -145,6 +160,13 @@ export function onNavigate(listener: Listener<string>): () => void {
   navigateListeners.add(listener);
   return () => {
     navigateListeners.delete(listener);
+  };
+}
+
+export function onRunningApps(listener: Listener<RunningAppsSnapshotDTO>): () => void {
+  runningAppsListeners.add(listener);
+  return () => {
+    runningAppsListeners.delete(listener);
   };
 }
 
@@ -597,6 +619,8 @@ interface PreviewState {
   monitorTick: number;
   bootTime: number;
   lastOpenedView: string | null;
+  runningApps: RunningAppDTO[];
+  runningLocks: Map<string, AppLockDTO>;
 }
 
 function initialConfigState(): PreviewConfigState {
@@ -661,6 +685,106 @@ function seedAuditRecords(nowMs: number): AuditRecord[] {
   return rows;
 }
 
+function previewRunningApp(
+  pid: number,
+  name: string,
+  bundleId: string,
+  lockKey: string,
+  rssBytes: number,
+  extra: Partial<RunningAppDTO> = {},
+): RunningAppDTO {
+  return {
+    pid,
+    name,
+    bundleId,
+    bundlePath: `/Applications/${name}.app`,
+    execPath: `/Applications/${name}.app/Contents/MacOS/${name}`,
+    type: "foreground",
+    hidden: false,
+    inFront: false,
+    cpuPercent: 0,
+    rssBytes,
+    lockKey,
+    locked: false,
+    protected: false,
+    ...extra,
+  };
+}
+
+function initialRunningApps(): RunningAppDTO[] {
+  return [
+    previewRunningApp(500, "Finder", "com.apple.finder", "bundle:com.apple.finder", 180 * MIB, {
+      bundlePath: "/System/Library/CoreServices/Finder.app",
+      execPath: "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder",
+      protected: true,
+      protectReason: "system app",
+    }),
+    previewRunningApp(900, "Terminal", "com.apple.Terminal", "bundle:com.apple.Terminal", 220 * MIB, {
+      bundlePath: "/System/Applications/Utilities/Terminal.app",
+      execPath: "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
+      protected: true,
+      protectReason: "hosts the current terminal session",
+    }),
+    previewRunningApp(700, "Safari", "com.apple.Safari", "bundle:com.apple.Safari", 1320 * MIB, {
+      bundlePath: "/Applications/Safari.app",
+      execPath: "/Applications/Safari.app/Contents/MacOS/Safari",
+      inFront: true,
+    }),
+    previewRunningApp(701, "Preview Notes", "com.preview.notes", "bundle:com.preview.notes", 320 * MIB, {
+      bundlePath: "/Applications/Preview Notes.app",
+      execPath: "/Applications/Preview Notes.app/Contents/MacOS/Preview Notes",
+    }),
+    previewRunningApp(702, "Music", "com.apple.Music", "bundle:com.apple.Music", 480 * MIB, {
+      bundlePath: "/System/Applications/Music.app",
+      execPath: "/System/Applications/Music.app/Contents/MacOS/Music",
+      hidden: true,
+    }),
+    previewRunningApp(703, "Preview Helper", "com.preview.helper", "bundle:com.preview.helper", 60 * MIB, {
+      bundlePath: "/Applications/Preview Helper.app",
+      execPath: "/Applications/Preview Helper.app/Contents/MacOS/Preview Helper",
+      hidden: true,
+    }),
+    previewRunningApp(704, "Preview Helper", "com.preview.helper", "bundle:com.preview.helper", 90 * MIB, {
+      bundlePath: "/Applications/Preview Helper.app",
+      execPath: "/Applications/Preview Helper.app/Contents/MacOS/Preview Helper",
+    }),
+    previewRunningApp(705, "Stuck Utility", "com.preview.stuck", "bundle:com.preview.stuck", 120 * MIB, {
+      bundlePath: "/Applications/Stuck Utility.app",
+      execPath: "/Applications/Stuck Utility.app/Contents/MacOS/Stuck Utility",
+    }),
+    previewRunningApp(706, "Kept Notes", "com.preview.kept", "bundle:com.preview.kept", 200 * MIB, {
+      bundlePath: "/Applications/Kept Notes.app",
+      execPath: "/Applications/Kept Notes.app/Contents/MacOS/Kept Notes",
+    }),
+  ];
+}
+
+function initialRunningLocks(nowMs: number): Map<string, AppLockDTO> {
+  const createdAt = new Date(nowMs - 2 * 3600 * 1000).toISOString();
+  return new Map<string, AppLockDTO>([
+    [
+      "bundle:com.preview.kept",
+      {
+        lockKey: "bundle:com.preview.kept",
+        bundleId: "com.preview.kept",
+        appName: "Kept Notes",
+        bundlePath: "/Applications/Kept Notes.app",
+        createdAt,
+      },
+    ],
+    [
+      "bundle:com.preview.legacy",
+      {
+        lockKey: "bundle:com.preview.legacy",
+        bundleId: "com.preview.legacy",
+        appName: "Legacy Editor",
+        bundlePath: "/Applications/Legacy Editor.app",
+        createdAt,
+      },
+    ],
+  ]);
+}
+
 function createInitialState(): PreviewState {
   const now = Date.now();
   return {
@@ -677,6 +801,8 @@ function createInitialState(): PreviewState {
     monitorTick: 0,
     bootTime: now - (3 * 24 * 3600 + 5 * 3600 + 42 * 60 + 17) * 1000,
     lastOpenedView: null,
+    runningApps: initialRunningApps(),
+    runningLocks: initialRunningLocks(now),
   };
 }
 
@@ -688,6 +814,7 @@ export function resetPreviewBridgeState(): void {
   telemetryListeners.clear();
   awakeListeners.clear();
   navigateListeners.clear();
+  runningAppsListeners.clear();
 }
 
 /** Test helper: simulate (or clear) a single-file config conflict. */
@@ -2259,4 +2386,177 @@ export async function openMainWindow(view: string): Promise<void> {
   const target = view || "overview";
   state.lastOpenedView = target;
   emitNavigate(target);
+}
+
+
+// ---- Running Apps preview --------------------------------------------------
+
+function previewRunningSnapshot(): RunningAppsSnapshotDTO {
+  const locks = [...state.runningLocks.values()]
+    .map(lock => clone(lock))
+    .sort((a, b) => a.appName.localeCompare(b.appName));
+  const lockedKeys = new Set(locks.map(lock => lock.lockKey));
+  const apps = state.runningApps
+    .filter(app => app.type === "foreground")
+    .map(app => ({ ...clone(app), locked: lockedKeys.has(app.lockKey) }));
+  const groups = new Map<string, { locked: boolean; protected: boolean; bytes: number }>();
+  for (const app of apps) {
+    const key = app.lockKey || `pid:${app.pid}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = { locked: false, protected: false, bytes: 0 };
+      groups.set(key, group);
+    }
+    group.locked = group.locked || app.locked;
+    group.protected = group.protected || app.protected;
+    group.bytes += app.rssBytes;
+  }
+  const summary: RunningAppsSummaryDTO = {
+    total: groups.size,
+    locked: 0,
+    protected: 0,
+    unlocked: 0,
+    reclaimableBytes: 0,
+  };
+  for (const group of groups.values()) {
+    if (group.locked) summary.locked++;
+    if (group.protected) summary.protected++;
+    if (!group.locked && !group.protected) {
+      summary.unlocked++;
+      summary.reclaimableBytes += group.bytes;
+    }
+  }
+  return {
+    apps,
+    locks,
+    summary,
+    supported: true,
+    platform: "darwin",
+    scannedAt: nowIso(),
+  };
+}
+
+function previewRunningKey(req: SetAppLockRequestDTO): string {
+  if (req.lockKey) return req.lockKey;
+  if (req.pid) {
+    const match = state.runningApps.find(app => app.pid === req.pid);
+    if (match) return match.lockKey;
+  }
+  return "";
+}
+
+export async function getRunningApps(): Promise<RunningAppsSnapshotDTO> {
+  return previewRunningSnapshot();
+}
+
+export async function setAppLock(req: SetAppLockRequestDTO): Promise<RunningAppsSnapshotDTO> {
+  const key = previewRunningKey(req);
+  if (req.locked) {
+    const app = state.runningApps.find(candidate => candidate.lockKey === key && candidate.type === "foreground");
+    if (!app) throw new Error(`running app not found: ${key || req.pid || "unknown"}`);
+    if (!state.runningLocks.has(key)) {
+      state.runningLocks.set(key, {
+        lockKey: key,
+        bundleId: app.bundleId,
+        appName: app.name,
+        bundlePath: app.bundlePath,
+        createdAt: nowIso(),
+      });
+    }
+  } else {
+    if (!key) throw new Error("lock key is required");
+    state.runningLocks.delete(key);
+  }
+  const snapshot = previewRunningSnapshot();
+  emitRunningApps(snapshot);
+  return snapshot;
+}
+
+export async function lockCurrentApps(req: LockCurrentAppsRequestDTO): Promise<RunningAppsSnapshotDTO> {
+  const excluded = new Set(req.excludeKeys ?? []);
+  const now = nowIso();
+  for (const app of state.runningApps) {
+    if (app.type !== "foreground" || app.protected || excluded.has(app.lockKey) || state.runningLocks.has(app.lockKey)) {
+      continue;
+    }
+    state.runningLocks.set(app.lockKey, {
+      lockKey: app.lockKey,
+      bundleId: app.bundleId,
+      appName: app.name,
+      bundlePath: app.bundlePath,
+      createdAt: now,
+    });
+  }
+  const snapshot = previewRunningSnapshot();
+  emitRunningApps(snapshot);
+  return snapshot;
+}
+
+export async function sweepApps(req: SweepAppsRequestDTO): Promise<SweepReportDTO> {
+  const dryRun = Boolean(req.dryRun);
+  const force = Boolean(req.force);
+  const only = new Set(req.onlyKeys ?? []);
+  const excluded = new Set(req.excludeKeys ?? []);
+  const locks = previewRunningSnapshot();
+  const lockedKeys = new Set(locks.locks.map(lock => lock.lockKey));
+  const targets: RunningAppDTO[] = [];
+  const skipped: SweepSkippedDTO[] = [];
+  for (const app of state.runningApps) {
+    if (app.type !== "foreground") {
+      skipped.push({ app: clone(app), reason: "not_foreground" });
+    } else if (app.protected) {
+      skipped.push({ app: clone(app), reason: "protected", detail: app.protectReason });
+    } else if (lockedKeys.has(app.lockKey)) {
+      skipped.push({ app: clone(app), reason: "locked", detail: app.lockKey });
+    } else if (excluded.has(app.lockKey)) {
+      skipped.push({ app: clone(app), reason: "excluded", detail: app.lockKey });
+    } else if (only.size > 0 && !only.has(app.lockKey)) {
+      skipped.push({ app: clone(app), reason: "not_selected", detail: app.lockKey });
+    } else {
+      targets.push({ ...clone(app), locked: false });
+    }
+  }
+  const timeoutMs = req.timeoutMs && req.timeoutMs > 0 ? req.timeoutMs : force ? 1500 : 3000;
+  const report: SweepReportDTO = {
+    dryRun,
+    supported: true,
+    force,
+    timeoutMs,
+    targets,
+    skipped,
+    results: [],
+    needsAttention: [],
+    terminated: 0,
+    forceQuit: 0,
+    alreadyExited: 0,
+    failed: 0,
+  };
+  if (dryRun) return report;
+
+  const removed = new Set<number>();
+  const results: SweepResultDTO[] = [];
+  for (const target of targets) {
+    if (!force && target.lockKey === "bundle:com.preview.stuck") {
+      const result: SweepResultDTO = {
+        pid: target.pid,
+        lockKey: target.lockKey,
+        status: "needs_attention",
+        detail: "still running after graceful quit",
+      };
+      results.push(result);
+      report.needsAttention.push(result);
+      continue;
+    }
+    const status = force ? "force_quit" : "terminated";
+    results.push({ pid: target.pid, lockKey: target.lockKey, status });
+    removed.add(target.pid);
+    if (force) report.forceQuit++;
+    else report.terminated++;
+  }
+  report.results = results;
+  if (removed.size > 0) {
+    state.runningApps = state.runningApps.filter(app => !removed.has(app.pid));
+  }
+  emitRunningApps(previewRunningSnapshot());
+  return report;
 }

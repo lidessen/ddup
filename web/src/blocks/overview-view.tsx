@@ -38,6 +38,7 @@ import type {
 } from "../types";
 import { Icon } from "./icons";
 import { KeepAwakeCard } from "./keep-awake";
+import { OverviewRunningAppsCard } from "./running-apps";
 import { BluetoothBar, DiagnosticsDisclosure, ProgressBar, Sparkline, StatusBadge, ariaBool } from "./shared";
 
 let scoreExpanded = false;
@@ -629,6 +630,7 @@ function OverviewContent({ snapshot: snap }: { snapshot: Snapshot }) {
         <TopProcessesCard snapshot={snap} />
         <div class="ov-side-col">
           <BluetoothBar bluetooth={snap.bluetooth} />
+          <OverviewRunningAppsCard />
           <KeepAwakeCard />
           <MaintenanceCard snapshot={snap} />
         </div>

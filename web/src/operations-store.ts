@@ -4,6 +4,7 @@ import { signal } from "meowjsx/signal";
 import * as bridgeApi from "./bridge";
 import { errorMessage, formatBytes } from "./format";
 import { applyNavigateEvent } from "./navigation";
+import { applyRunningAppsSnapshot } from "./running-store";
 import { applyAwake, applyTelemetryEvent } from "./telemetry-store";
 import type { ProgressEventDTO } from "./types";
 
@@ -61,7 +62,7 @@ function statusWord(phase: string): string {
   return phase.charAt(0).toUpperCase() + phase.slice(1);
 }
 
-/** Subscribes to the four bridge events. Returns a cleanup that detaches
+/** Subscribes to the five bridge events. Returns a cleanup that detaches
  * every listener. */
 export function installEventSubscriptions(): () => void {
   const disposers: (() => void)[] = [
@@ -75,6 +76,7 @@ export function installEventSubscriptions(): () => void {
     bridgeApi.onTelemetry(event => applyTelemetryEvent(event)),
     bridgeApi.onAwake(status => applyAwake(status)),
     bridgeApi.onNavigate(view => applyNavigateEvent(view)),
+    bridgeApi.onRunningApps(snapshot => applyRunningAppsSnapshot(snapshot)),
   ];
   return () => {
     for (const dispose of disposers) {

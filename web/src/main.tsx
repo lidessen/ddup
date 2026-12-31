@@ -15,6 +15,7 @@ import { loadHistory } from "./history-store";
 import { activeView, parseView, syncView, type View } from "./navigation";
 import { installEventSubscriptions } from "./operations-store";
 import { ensureConfigLoaded, ensureRegistryLoaded } from "./registry-store";
+import { loadRunningApps } from "./running-store";
 import { initSettings } from "./settings-store";
 import { refreshSnapshot, refreshTelemetry, resetAwakeControlsToDefaults, tickClock } from "./telemetry-store";
 
@@ -33,6 +34,10 @@ function loadForView(view: View): void {
       break;
     case "settings":
       void ensureConfigLoaded();
+      break;
+    case "overview":
+    case "popover":
+      void loadRunningApps();
       break;
     default:
       break;

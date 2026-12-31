@@ -49,6 +49,7 @@ import { resetSettingsState, setInterfaceFont, setThemeMode } from "./settings-s
 import { applySnapshot, refreshTelemetry, resetTelemetryState, snapshot } from "./telemetry-store";
 import { resetOperationsState } from "./operations-store";
 import { resetMaintenanceState } from "./maintenance-store";
+import { resetRunningState } from "./running-store";
 
 beforeEach(() => {
   preview.resetPreviewBridgeState();
@@ -60,6 +61,7 @@ beforeEach(() => {
   resetTelemetryState();
   resetOperationsState();
   resetMaintenanceState();
+  resetRunningState();
   resetDisclosures();
   activeView.value = "overview";
 });

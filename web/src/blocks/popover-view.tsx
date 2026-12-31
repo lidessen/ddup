@@ -36,6 +36,7 @@ import {
 } from "../telemetry-store";
 import type { CPUStats, CapabilityStatus, DiskStats, GPUStats, MemoryStats, NetworkStats, Snapshot, ThermalStats } from "../types";
 import { DdupMark, Icon } from "./icons";
+import { PopoverRunningApps } from "./running-apps";
 import { BluetoothBar, DiagnosticsDisclosure, MediaPill, Sparkline, ariaBool } from "./shared";
 
 function clampPercent(value: number): number {
@@ -508,6 +509,7 @@ function PopoverContent({ snap }: { snap: Snapshot }) {
           <ThermalCell thermal={snap.thermal} />
         </div>
         <BluetoothBar bluetooth={snap.bluetooth} compact />
+        <PopoverRunningApps />
         <PopoverProcesses snap={snap} />
       </div>
       <div class="popover-footer">

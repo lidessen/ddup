@@ -403,3 +403,113 @@ type ToggleAwakeRequestDTO struct {
 	PreventDisplay  bool `json:"preventDisplay,omitempty"`
 	DurationSeconds int  `json:"durationSeconds,omitempty"`
 }
+
+// --- Running Apps ----------------------------------------------------------
+
+// RunningAppDTO is one running macOS Foreground app instance. Multiple
+// instances of the same bundle share LockKey and are aggregated by the UI.
+type RunningAppDTO struct {
+	PID           int     `json:"pid"`
+	Name          string  `json:"name"`
+	BundleID      string  `json:"bundleId"`
+	BundlePath    string  `json:"bundlePath"`
+	ExecPath      string  `json:"execPath"`
+	Type          string  `json:"type"`
+	Hidden        bool    `json:"hidden"`
+	InFront       bool    `json:"inFront"`
+	CPUPercent    float64 `json:"cpuPercent"`
+	RSSBytes      int64   `json:"rssBytes"`
+	LockKey       string  `json:"lockKey"`
+	Locked        bool    `json:"locked"`
+	Protected     bool    `json:"protected"`
+	ProtectReason string  `json:"protectReason,omitempty"`
+}
+
+// AppLockDTO is a durable user lock on an application. It survives app exit
+// so a locked app stays protected across restarts.
+type AppLockDTO struct {
+	LockKey    string    `json:"lockKey"`
+	BundleID   string    `json:"bundleId"`
+	AppName    string    `json:"appName"`
+	BundlePath string    `json:"bundlePath"`
+	CreatedAt  time.Time `json:"createdAt"`
+}
+
+// RunningAppsSummaryDTO aggregates the Foreground app snapshot. Counts are
+// per unique lock key (multiple instances of one app count once).
+type RunningAppsSummaryDTO struct {
+	Total            int   `json:"total"`
+	Locked           int   `json:"locked"`
+	Protected        int   `json:"protected"`
+	Unlocked         int   `json:"unlocked"`
+	ReclaimableBytes int64 `json:"reclaimableBytes"`
+}
+
+// RunningAppsSnapshotDTO is returned by GetRunningApps, SetAppLock, and
+// LockCurrentApps, and is the "ddup:running-apps" event payload.
+type RunningAppsSnapshotDTO struct {
+	Apps       []RunningAppDTO       `json:"apps"`
+	Locks      []AppLockDTO          `json:"locks"`
+	Summary    RunningAppsSummaryDTO `json:"summary"`
+	Supported  bool                  `json:"supported"`
+	Diagnostic string                `json:"diagnostic,omitempty"`
+	Platform   string                `json:"platform"`
+	ScannedAt  time.Time             `json:"scannedAt"`
+}
+
+// SetAppLockRequestDTO locks or unlocks one app. LockKey is the canonical key
+// returned in RunningAppDTO/AppLockDTO; PID is an optional fallback target.
+type SetAppLockRequestDTO struct {
+	LockKey string `json:"lockKey,omitempty"`
+	PID     int    `json:"pid,omitempty"`
+	Locked  bool   `json:"locked"`
+}
+
+// LockCurrentAppsRequestDTO locks all current non-hard-protected Foreground
+// apps, optionally excluding keys.
+type LockCurrentAppsRequestDTO struct {
+	ExcludeKeys []string `json:"excludeKeys,omitempty"`
+}
+
+// SweepAppsRequestDTO requests a preview (DryRun) or execution of the safe
+// unlocked Foreground app sweep. OnlyKeys restricts the sweep to specific
+// lock keys (single quit or Force Quit on needs_attention items).
+type SweepAppsRequestDTO struct {
+	DryRun      bool     `json:"dryRun,omitempty"`
+	Force       bool     `json:"force,omitempty"`
+	OnlyKeys    []string `json:"onlyKeys,omitempty"`
+	ExcludeKeys []string `json:"excludeKeys,omitempty"`
+	TimeoutMs   int      `json:"timeoutMs,omitempty"`
+}
+
+// SweepSkippedDTO records an app deliberately omitted from a sweep plan.
+type SweepSkippedDTO struct {
+	App    RunningAppDTO `json:"app"`
+	Reason string        `json:"reason"`
+	Detail string        `json:"detail,omitempty"`
+}
+
+// SweepResultDTO is the termination outcome for one planned target.
+type SweepResultDTO struct {
+	PID     int    `json:"pid"`
+	LockKey string `json:"lockKey"`
+	Status  string `json:"status"`
+	Detail  string `json:"detail,omitempty"`
+}
+
+// SweepReportDTO is the dry-run plan or execution outcome of SweepApps.
+type SweepReportDTO struct {
+	DryRun         bool              `json:"dryRun"`
+	Supported      bool              `json:"supported"`
+	Diagnostic     string            `json:"diagnostic,omitempty"`
+	Force          bool              `json:"force"`
+	TimeoutMs      int64             `json:"timeoutMs"`
+	Targets        []RunningAppDTO   `json:"targets"`
+	Skipped        []SweepSkippedDTO `json:"skipped"`
+	Results        []SweepResultDTO  `json:"results"`
+	NeedsAttention []SweepResultDTO  `json:"needsAttention"`
+	Terminated     int               `json:"terminated"`
+	ForceQuit      int               `json:"forceQuit"`
+	AlreadyExited  int               `json:"alreadyExited"`
+	Failed         int               `json:"failed"`
+}

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import * as preview from "./preview-bridge";
-import type { ProgressEventDTO, Status, TelemetryEventDTO } from "./types";
+import type { ProgressEventDTO, RunningAppsSnapshotDTO, Status, TelemetryEventDTO } from "./types";
 import { DEFAULT_SAFETY } from "./preview-config";
 
 beforeEach(() => {
@@ -29,7 +29,7 @@ describe("preview bridge events", () => {
     expect(planEvents.some(event => event.phase === "execute")).toBe(true);
   });
 
-  test("telemetry, awake and navigate events emit and detach", async () => {
+  test("telemetry, awake, navigate and running-apps events emit and detach", async () => {
     const telemetry: TelemetryEventDTO[] = [];
     const awake: Status[] = [];
     const navigated: string[] = [];
@@ -509,5 +509,96 @@ describe("openMainWindow", () => {
     expect(preview.previewLastOpenedView()).toBe("registry");
     await preview.openMainWindow("");
     expect(preview.previewLastOpenedView()).toBe("overview");
+  });
+});
+
+describe("Running Apps", () => {
+  test("snapshot includes foreground apps, saved locks and summary counts", async () => {
+    const snap = await preview.getRunningApps();
+    expect(snap.supported).toBe(true);
+    expect(snap.platform).toBe("darwin");
+    expect(snap.apps.length).toBeGreaterThan(3);
+    expect(snap.apps.every(app => app.type === "foreground")).toBe(true);
+    expect(snap.locks.map(lock => lock.lockKey)).toContain("bundle:com.preview.kept");
+    expect(snap.locks.map(lock => lock.lockKey)).toContain("bundle:com.preview.legacy");
+    expect(snap.summary.total).toBeGreaterThan(0);
+    expect(snap.summary.protected).toBe(2);
+    expect(snap.summary.unlocked).toBeGreaterThan(0);
+    expect(snap.summary.reclaimableBytes).toBeGreaterThan(0);
+    const kept = snap.apps.find(app => app.lockKey === "bundle:com.preview.kept");
+    expect(kept?.locked).toBe(true);
+  });
+
+  test("setAppLock locks/unlocks single apps and emits snapshots", async () => {
+    const events: RunningAppsSnapshotDTO[] = [];
+    const off = preview.onRunningApps(snapshot => events.push(snapshot));
+    const locked = await preview.setAppLock({ lockKey: "bundle:com.apple.Safari", locked: true });
+    expect(locked.summary.locked).toBe(2);
+    expect(locked.apps.find(app => app.lockKey === "bundle:com.apple.Safari")?.locked).toBe(true);
+    expect(events).toHaveLength(1);
+
+    const unlocked = await preview.setAppLock({ lockKey: "bundle:com.preview.legacy", locked: false });
+    expect(unlocked.locks.map(lock => lock.lockKey)).not.toContain("bundle:com.preview.legacy");
+    expect(unlocked.summary.locked).toBe(2);
+    expect(events).toHaveLength(2);
+
+    await expect(preview.setAppLock({ lockKey: "bundle:missing", locked: true })).rejects.toThrow("running app not found");
+    off();
+    await preview.setAppLock({ pid: 700, locked: false });
+    expect(events).toHaveLength(2);
+  });
+
+  test("lockCurrentApps locks all non-protected unlocked apps with exclusions", async () => {
+    const events: RunningAppsSnapshotDTO[] = [];
+    const off = preview.onRunningApps(snapshot => events.push(snapshot));
+    const snap = await preview.lockCurrentApps({ excludeKeys: ["bundle:com.apple.Safari"] });
+    expect(snap.summary.unlocked).toBe(1);
+    expect(snap.apps.find(app => app.lockKey === "bundle:com.apple.Safari")?.locked).toBe(false);
+    expect(snap.apps.find(app => app.lockKey === "bundle:com.apple.finder")?.locked).toBe(false);
+    expect(snap.apps.find(app => app.lockKey === "bundle:com.preview.stuck")?.locked).toBe(true);
+    expect(events).toHaveLength(1);
+    off();
+  });
+
+  test("sweepApps previews, skips protected/locked/excluded, and force-quits only needs_attention", async () => {
+    const events: RunningAppsSnapshotDTO[] = [];
+    const off = preview.onRunningApps(snapshot => events.push(snapshot));
+    const before = await preview.getRunningApps();
+
+    const dry = await preview.sweepApps({
+      dryRun: true,
+      excludeKeys: ["bundle:com.apple.Safari"],
+    });
+    expect(dry.dryRun).toBe(true);
+    expect(dry.results).toEqual([]);
+    expect(dry.targets.map(app => app.lockKey)).not.toContain("bundle:com.apple.Safari");
+    expect(dry.targets.map(app => app.lockKey)).not.toContain("bundle:com.preview.kept");
+    expect(dry.targets.map(app => app.lockKey)).not.toContain("bundle:com.apple.finder");
+    expect(dry.skipped.some(skip => skip.reason === "protected")).toBe(true);
+    expect(dry.skipped.some(skip => skip.reason === "locked")).toBe(true);
+    expect(events).toHaveLength(0);
+
+    const real = await preview.sweepApps({});
+    expect(real.dryRun).toBe(false);
+    expect(real.results.length).toBeGreaterThan(0);
+    expect(real.needsAttention.map(item => item.lockKey)).toEqual(["bundle:com.preview.stuck"]);
+    expect(real.terminated).toBeGreaterThan(0);
+    expect(events).toHaveLength(1);
+
+    const after = await preview.getRunningApps();
+    expect(after.summary.total).toBeLessThan(before.summary.total);
+    expect(after.apps.some(app => app.lockKey === "bundle:com.apple.Safari")).toBe(false);
+    expect(after.apps.some(app => app.lockKey === "bundle:com.preview.stuck")).toBe(true);
+
+    const forced = await preview.sweepApps({
+      force: true,
+      onlyKeys: ["bundle:com.preview.stuck"],
+    });
+    expect(forced.force).toBe(true);
+    expect(forced.forceQuit).toBe(1);
+    expect(forced.needsAttention).toEqual([]);
+    expect(events).toHaveLength(2);
+    expect((await preview.getRunningApps()).apps.some(app => app.lockKey === "bundle:com.preview.stuck")).toBe(false);
+    off();
   });
 });

@@ -45,10 +45,15 @@ func TestGenerateTypeScriptBindings(t *testing.T) {
 		`setAwake: bind<[SetAwakeRequestDTO], Status>("Bridge.SetAwake"`,
 		`toggleAwake: bind<[ToggleAwakeRequestDTO], Status>("Bridge.ToggleAwake"`,
 		`openMainWindow: bind<[string], void>("Bridge.OpenMainWindow"`,
+		`getRunningApps: bind<[], RunningAppsSnapshotDTO>("Bridge.GetRunningApps"`,
+		`setAppLock: bind<[SetAppLockRequestDTO], RunningAppsSnapshotDTO>("Bridge.SetAppLock"`,
+		`lockCurrentApps: bind<[LockCurrentAppsRequestDTO], RunningAppsSnapshotDTO>("Bridge.LockCurrentApps"`,
+		`sweepApps: bind<[SweepAppsRequestDTO], SweepReportDTO>("Bridge.SweepApps"`,
 		`ddupProgress: event<ProgressEventDTO>("ddup:progress")`,
 		`ddupTelemetry: event<TelemetryEventDTO>("ddup:telemetry")`,
 		`ddupAwake: event<Status>("ddup:awake")`,
 		`ddupNavigate: event<string>("ddup:navigate")`,
+		`ddupRunningApps: event<RunningAppsSnapshotDTO>("ddup:running-apps")`,
 	} {
 		if !strings.Contains(src, want) {
 			t.Errorf("generated TypeScript missing %q", want)
@@ -73,6 +78,16 @@ func TestGenerateTypeScriptBindings(t *testing.T) {
 		"export interface TelemetryEventDTO {",
 		"export interface SetAwakeRequestDTO {",
 		"export interface ToggleAwakeRequestDTO {",
+		"export interface RunningAppDTO {",
+		"export interface AppLockDTO {",
+		"export interface RunningAppsSummaryDTO {",
+		"export interface RunningAppsSnapshotDTO {",
+		"export interface SetAppLockRequestDTO {",
+		"export interface LockCurrentAppsRequestDTO {",
+		"export interface SweepAppsRequestDTO {",
+		"export interface SweepSkippedDTO {",
+		"export interface SweepResultDTO {",
+		"export interface SweepReportDTO {",
 		"export interface Snapshot {",
 		"export interface Status {",
 		"export interface AuditRecord {",
@@ -83,22 +98,23 @@ func TestGenerateTypeScriptBindings(t *testing.T) {
 		}
 	}
 
-	// Exactly 13 bridge methods and 4 events are bound, and unexported
+	// Exactly 17 bridge methods and 5 events are bound, and unexported
 	// helpers such as close are not exposed.
 	methodRe := regexp.MustCompile(`(?m)^  ([A-Za-z0-9]+): bind<`)
 	methods := methodRe.FindAllStringSubmatch(src, -1)
-	if len(methods) != 13 {
+	if len(methods) != 17 {
 		names := make([]string, 0, len(methods))
 		for _, m := range methods {
 			names = append(names, m[1])
 		}
-		t.Fatalf("bridge methods = %d (%v), want 13", len(methods), names)
+		t.Fatalf("bridge methods = %d (%v), want 17", len(methods), names)
 	}
 	wantMethods := map[string]bool{
 		"scan": true, "plan": true, "executeCleanup": true, "executeUpgrade": true,
 		"getRegistry": true, "getConfig": true, "validateAndSaveConfig": true,
 		"getHistory": true, "getMonitorSnapshot": true, "getAwakeStatus": true,
 		"setAwake": true, "toggleAwake": true, "openMainWindow": true,
+		"getRunningApps": true, "setAppLock": true, "lockCurrentApps": true, "sweepApps": true,
 	}
 	for _, m := range methods {
 		if !wantMethods[m[1]] {
@@ -115,8 +131,8 @@ func TestGenerateTypeScriptBindings(t *testing.T) {
 
 	eventRe := regexp.MustCompile(`(?m)^  ([A-Za-z0-9]+): event<`)
 	events := eventRe.FindAllStringSubmatch(src, -1)
-	if len(events) != 4 {
-		t.Fatalf("events = %d, want 4", len(events))
+	if len(events) != 5 {
+		t.Fatalf("events = %d, want 5", len(events))
 	}
 }
 

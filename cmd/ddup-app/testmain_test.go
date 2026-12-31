@@ -16,6 +16,7 @@ import (
 	"github.com/lidessen/ddup/internal/monitor"
 	"github.com/lidessen/ddup/internal/primitives"
 	"github.com/lidessen/ddup/internal/registry"
+	"github.com/lidessen/ddup/internal/running"
 )
 
 func TestMain(m *testing.M) {
@@ -235,6 +236,16 @@ func newTestBridge(t *testing.T, opts BridgeOptions) *Bridge {
 	}
 	if opts.AwakeBackend == nil && len(opts.AwakeOptions) == 0 {
 		opts.AwakeBackend = newFakeAwakeBackend()
+	}
+	if opts.RunningService == nil {
+		opts.RunningService = &scriptedRunningService{
+			scanResult: running.ScanResult{
+				Platform:  "darwin",
+				Supported: true,
+				ScannedAt: testClock(),
+				Apps:      []running.App{},
+			},
+		}
 	}
 	b, err := NewBridge(opts)
 	if err != nil {

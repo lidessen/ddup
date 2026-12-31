@@ -16,6 +16,7 @@ import (
 	"github.com/lidessen/ddup/internal/monitor"
 	"github.com/lidessen/ddup/internal/primitives"
 	"github.com/lidessen/ddup/internal/registry"
+	"github.com/lidessen/ddup/internal/running"
 	"github.com/lidessen/ddup/internal/safety"
 	"github.com/lidessen/ddup/internal/store"
 )
@@ -56,6 +57,10 @@ type BridgeOptions struct {
 	AwakeOptions []awake.ManagerOption
 	// AwakeBackend is a convenience for awake.WithBackend.
 	AwakeBackend awake.Backend
+	// RunningService overrides the running-app service (defaults to a macOS
+	// running.Service wired to the bridge store). Tests inject a deterministic
+	// fake so discovery and process signalling never touch real processes.
+	RunningService RunningService
 	// Emit overrides event delivery (mainly for tests). Nil broadcasts via
 	// the package's MyGo events.
 	Emit func(name string, payload any)
@@ -92,6 +97,7 @@ type Bridge struct {
 	store          *store.Store
 	monitor        *monitor.Monitor
 	awake          *awake.Manager
+	running        RunningService
 
 	scans        map[string]*storedScan
 	latestScanID string
@@ -236,6 +242,19 @@ func NewBridge(opts BridgeOptions) (*Bridge, error) {
 	}
 	b.awake = awake.New(awakeOpts...)
 
+	if opts.RunningService != nil {
+		b.running = opts.RunningService
+	} else {
+		runningOpts := []running.Option{
+			running.WithStore(st),
+			running.WithGetenv(b.getenv),
+		}
+		if opts.Now != nil {
+			runningOpts = append(runningOpts, running.WithNow(opts.Now))
+		}
+		b.running = running.NewService(runningOpts...)
+	}
+
 	return b, nil
 }
 
@@ -294,8 +313,14 @@ func (b *Bridge) close() error {
 		b.execWG.Wait()
 		b.mu.RLock()
 		aw := b.awake
+		rs := b.running
 		st := b.store
 		b.mu.RUnlock()
+		if closer, ok := rs.(interface{ Close() error }); ok {
+			if err := closer.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
 		if aw != nil {
 			if err := aw.Close(); err != nil {
 				errs = append(errs, err)

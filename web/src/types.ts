@@ -540,6 +540,96 @@ export interface ToggleAwakeRequestDTO {
   durationSeconds?: number;
 }
 
+export interface RunningAppDTO {
+  pid: number;
+  name: string;
+  bundleId: string;
+  bundlePath: string;
+  execPath: string;
+  type: string;
+  hidden: boolean;
+  inFront: boolean;
+  cpuPercent: number;
+  rssBytes: number;
+  lockKey: string;
+  locked: boolean;
+  protected: boolean;
+  protectReason?: string;
+}
+
+export interface AppLockDTO {
+  lockKey: string;
+  bundleId: string;
+  appName: string;
+  bundlePath: string;
+  createdAt: string;
+}
+
+export interface RunningAppsSummaryDTO {
+  total: number;
+  locked: number;
+  protected: number;
+  unlocked: number;
+  reclaimableBytes: number;
+}
+
+export interface RunningAppsSnapshotDTO {
+  apps: RunningAppDTO[];
+  locks: AppLockDTO[];
+  summary: RunningAppsSummaryDTO;
+  supported: boolean;
+  diagnostic?: string;
+  platform: string;
+  scannedAt: string;
+}
+
+export interface SetAppLockRequestDTO {
+  lockKey?: string;
+  pid?: number;
+  locked: boolean;
+}
+
+export interface LockCurrentAppsRequestDTO {
+  excludeKeys?: string[];
+}
+
+export interface SweepAppsRequestDTO {
+  dryRun?: boolean;
+  force?: boolean;
+  onlyKeys?: string[];
+  excludeKeys?: string[];
+  timeoutMs?: number;
+}
+
+export interface SweepSkippedDTO {
+  app: RunningAppDTO;
+  reason: string;
+  detail?: string;
+}
+
+export interface SweepResultDTO {
+  pid: number;
+  lockKey: string;
+  status: string;
+  detail?: string;
+}
+
+export interface SweepReportDTO {
+  dryRun: boolean;
+  supported: boolean;
+  diagnostic?: string;
+  force: boolean;
+  timeoutMs: number;
+  targets: RunningAppDTO[];
+  skipped: SweepSkippedDTO[];
+  results: SweepResultDTO[];
+  needsAttention: SweepResultDTO[];
+  terminated: number;
+  forceQuit: number;
+  alreadyExited: number;
+  failed: number;
+}
+
 // ---- MyGo page runtime -----------------------------------------------------
 
 /** The subset of the MyGo page runtime this client relies on. */

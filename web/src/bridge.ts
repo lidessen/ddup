@@ -1,4 +1,4 @@
-// Typed access to the 13 MyGo Bridge methods and 4 DDUP events. When the
+// Typed access to the 17 MyGo Bridge methods and 5 DDUP events. When the
 // MyGo runtime is unavailable (plain browser, dev preview, unit tests) every
 // call and subscription transparently falls back to preview-bridge.ts.
 
@@ -9,17 +9,22 @@ import type {
   ExecuteRequestDTO,
   HistoryQueryDTO,
   HistoryResponseDTO,
+  LockCurrentAppsRequestDTO,
   PlanDTO,
   PlanRequestDTO,
   ProgressEventDTO,
   RegistryViewDTO,
+  RunningAppsSnapshotDTO,
   SaveConfigRequestDTO,
   SaveConfigResultDTO,
   ScanReportDTO,
   ScanRequestDTO,
+  SetAppLockRequestDTO,
   SetAwakeRequestDTO,
   Snapshot,
   Status,
+  SweepAppsRequestDTO,
+  SweepReportDTO,
   TelemetryEventDTO,
   ToggleAwakeRequestDTO,
 } from "./types";
@@ -78,6 +83,10 @@ export interface DdupBridge {
   setAwake(req: SetAwakeRequestDTO): Promise<Status>;
   toggleAwake(req: ToggleAwakeRequestDTO): Promise<Status>;
   openMainWindow(view: string): Promise<void>;
+  getRunningApps(): Promise<RunningAppsSnapshotDTO>;
+  setAppLock(req: SetAppLockRequestDTO): Promise<RunningAppsSnapshotDTO>;
+  lockCurrentApps(req: LockCurrentAppsRequestDTO): Promise<RunningAppsSnapshotDTO>;
+  sweepApps(req: SweepAppsRequestDTO): Promise<SweepReportDTO>;
 }
 
 export const bridge: DdupBridge = {
@@ -101,6 +110,16 @@ export const bridge: DdupBridge = {
   toggleAwake: req => (isPreviewMode() ? preview.toggleAwake(req) : callLive<Status>("Bridge.ToggleAwake", req)),
   openMainWindow: view =>
     isPreviewMode() ? preview.openMainWindow(view) : callLive<void>("Bridge.OpenMainWindow", view),
+  getRunningApps: () =>
+    isPreviewMode() ? preview.getRunningApps() : callLive<RunningAppsSnapshotDTO>("Bridge.GetRunningApps"),
+  setAppLock: req =>
+    isPreviewMode() ? preview.setAppLock(req) : callLive<RunningAppsSnapshotDTO>("Bridge.SetAppLock", req),
+  lockCurrentApps: req =>
+    isPreviewMode()
+      ? preview.lockCurrentApps(req)
+      : callLive<RunningAppsSnapshotDTO>("Bridge.LockCurrentApps", req),
+  sweepApps: req =>
+    isPreviewMode() ? preview.sweepApps(req) : callLive<SweepReportDTO>("Bridge.SweepApps", req),
 };
 
 export const scan = (req: ScanRequestDTO): Promise<ScanReportDTO> => bridge.scan(req);
@@ -117,6 +136,11 @@ export const getAwakeStatus = (): Promise<Status> => bridge.getAwakeStatus();
 export const setAwake = (req: SetAwakeRequestDTO): Promise<Status> => bridge.setAwake(req);
 export const toggleAwake = (req: ToggleAwakeRequestDTO): Promise<Status> => bridge.toggleAwake(req);
 export const openMainWindow = (view: string): Promise<void> => bridge.openMainWindow(view);
+export const getRunningApps = (): Promise<RunningAppsSnapshotDTO> => bridge.getRunningApps();
+export const setAppLock = (req: SetAppLockRequestDTO): Promise<RunningAppsSnapshotDTO> => bridge.setAppLock(req);
+export const lockCurrentApps = (req: LockCurrentAppsRequestDTO): Promise<RunningAppsSnapshotDTO> =>
+  bridge.lockCurrentApps(req);
+export const sweepApps = (req: SweepAppsRequestDTO): Promise<SweepReportDTO> => bridge.sweepApps(req);
 
 function subscribeLive<T>(eventName: string, listener: (payload: T) => void): () => void {
   const mygo = typeof window !== "undefined" ? window.mygo : undefined;
@@ -140,7 +164,11 @@ export function onNavigate(listener: (payload: string) => void): () => void {
   return isPreviewMode() ? preview.onNavigate(listener) : subscribeLive("ddup:navigate", listener);
 }
 
-export const events = { onProgress, onTelemetry, onAwake, onNavigate } as const;
+export function onRunningApps(listener: (payload: RunningAppsSnapshotDTO) => void): () => void {
+  return isPreviewMode() ? preview.onRunningApps(listener) : subscribeLive("ddup:running-apps", listener);
+}
+
+export const events = { onProgress, onTelemetry, onAwake, onNavigate, onRunningApps } as const;
 
 /** Seed GPU utilization history for the preview sparkline; live mode starts
  * from genuinely observed samples only. */
