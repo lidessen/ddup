@@ -13,9 +13,16 @@ import (
 	"time"
 
 	"github.com/lidessen/ddup/internal/registry"
+	"github.com/lidessen/ddup/internal/safety"
 )
 
 const defaultGitMaxDepth = 3
+
+// externalManagedRoots are home-relative roots owned by external worktree
+// managers (for example ~/.workcells). Worktrees below them stay visible to
+// scans, but DDUP marks them externally managed and refuses to remove or prune
+// them: doing so directly would bypass the owning tool's state machine.
+var externalManagedRoots = []string{"~/.workcells"}
 
 type gitWorktreePrimitive struct {
 	deps Dependencies
@@ -147,6 +154,95 @@ func newestTime(a, b time.Time) time.Time {
 func isExitError(err error) bool {
 	var ee *ExitError
 	return errors.As(err, &ee)
+}
+
+// externalManagedRoot reports whether path lies under a root owned by an
+// external worktree manager, returning that root. Both lexical and
+// symlink-resolved spellings are checked so a symlinked workspace cannot hide
+// an externally managed checkout.
+func externalManagedRoot(guard *safety.PathGuard, path string) (string, bool) {
+	if guard == nil || path == "" {
+		return "", false
+	}
+	candidates := scopeVariants(path)
+	if assessment, err := guard.Assess(path); err == nil {
+		candidates = append(candidates, assessment.Expanded, assessment.Resolved)
+	}
+	for _, rawRoot := range externalManagedRoots {
+		root, err := guard.Expand(rawRoot)
+		if err != nil {
+			continue
+		}
+		for _, rootVariant := range scopeVariants(root) {
+			for _, candidate := range candidates {
+				if underPathFold(rootVariant, candidate) {
+					return rootVariant, true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+func externalManagedReason(root string) string {
+	return fmt.Sprintf("worktree is managed by an external tool at %q", root)
+}
+
+// patchEquivalentMerged reports whether every commit reachable from head but
+// not from upstream is patch-equivalent to a commit in upstream, as reported by
+// `git cherry`. This recognizes commits integrated into a linear history via
+// rebase or cherry-pick, where the original commit is not an ancestor of
+// upstream. It returns false on malformed output so callers stay conservative.
+func patchEquivalentMerged(ctx context.Context, runner ExecRunner, dir, upstream, head string) (bool, error) {
+	out, err := runGitReadOnly(ctx, runner, dir, "cherry", upstream, head)
+	if err != nil {
+		return false, err
+	}
+	equivalent := false
+	for _, rawLine := range strings.Split(string(out.Stdout), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if !strings.HasPrefix(line, "-") {
+			return false, nil
+		}
+		equivalent = true
+	}
+	return equivalent, nil
+}
+
+// remoteUpstreamRef maps baseRef to its remote-tracking counterpart so
+// patch-equivalence checks are measured against commits actually shared with a
+// remote, never against a local-only branch.
+func (p *gitWorktreePrimitive) remoteUpstreamRef(ctx context.Context, dir, baseRef, remotes string) string {
+	if baseRef == "" {
+		return ""
+	}
+	symbolic := func(args ...string) string {
+		out, err := runGitReadOnly(ctx, p.deps.ExecRunner, dir, append([]string{"rev-parse", "--symbolic-full-name"}, args...)...)
+		if err != nil {
+			return ""
+		}
+		full := strings.TrimSpace(string(out.Stdout))
+		if strings.HasPrefix(full, "refs/remotes/") {
+			return full
+		}
+		return ""
+	}
+	if full := symbolic(baseRef); full != "" {
+		return full
+	}
+	if full := symbolic(baseRef + "@{u}"); full != "" {
+		return full
+	}
+	for _, remote := range strings.Fields(remotes) {
+		candidate := "refs/remotes/" + remote + "/" + baseRef
+		if out, err := runGitReadOnly(ctx, p.deps.ExecRunner, dir, "rev-parse", "--verify", "--quiet", candidate+"^{commit}"); err == nil && strings.TrimSpace(string(out.Stdout)) != "" {
+			return candidate
+		}
+	}
+	return ""
 }
 
 func commandErrorDetail(err error, out ExecOutput) string {
@@ -373,9 +469,10 @@ func (p *gitWorktreePrimitive) verifyWorktreeState(ctx context.Context, repo, wt
 	if remotesErr != nil {
 		return dirty, false, fmt.Errorf("git remote: %s", commandErrorDetail(remotesErr, remotesOut))
 	}
+	remotes := strings.TrimSpace(string(remotesOut.Stdout))
 	var args []string
 	switch {
-	case strings.TrimSpace(string(remotesOut.Stdout)) != "":
+	case remotes != "":
 		// The repository has remotes, so "pushed" means reachable from a
 		// remote-tracking ref. Reachability from a local branch proves
 		// nothing: a commit merged into local main but never pushed is
@@ -396,6 +493,25 @@ func (p *gitWorktreePrimitive) verifyWorktreeState(ctx context.Context, repo, wt
 	n, parseErr := strconv.Atoi(strings.TrimSpace(string(countOut.Stdout)))
 	if parseErr != nil {
 		return dirty, false, fmt.Errorf("parse rev-list count %q: %w", string(countOut.Stdout), parseErr)
+	}
+	if n > 0 {
+		// Commits integrated into a linear history by rebase or cherry-pick
+		// are not reachable by hash from the base/remote refs, but their
+		// patches are already there. Measure patch equivalence against a
+		// remote-tracking ref when remotes exist so a local-only merge can
+		// never masquerade as pushed.
+		upstream := baseRef
+		if remotes != "" {
+			upstream = p.remoteUpstreamRef(ctx, wtPath, baseRef, remotes)
+		}
+		if upstream != "" {
+			if equivalent, cherryErr := patchEquivalentMerged(ctx, runner, wtPath, upstream, head); cherryErr == nil && equivalent {
+				n = 0
+			}
+		}
+		if ctx.Err() != nil {
+			return dirty, false, ctx.Err()
+		}
 	}
 	return dirty, n > 0, nil
 }
@@ -508,7 +624,16 @@ func (p *gitWorktreePrimitive) Scan(ctx context.Context, entry registry.Entry) (
 					return nil, ctx.Err()
 				}
 				merged = mergeErr == nil
+				if !merged {
+					if equivalent, cherryErr := patchEquivalentMerged(ctx, p.deps.ExecRunner, repo, baseRef, wt.HEAD); cherryErr == nil && equivalent {
+						merged = true
+					}
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+				}
 			}
+			externalRoot, externalManaged := externalManagedRoot(p.deps.Guard, wt.Path)
 
 			matched := false
 			var reasons []string
@@ -569,6 +694,10 @@ func (p *gitWorktreePrimitive) Scan(ctx context.Context, entry registry.Entry) (
 				blocked = true
 				blockReasons = append(blockReasons, fmt.Sprintf("worktree contains protected path %q", protectedRoot))
 			}
+			if externalManaged {
+				blocked = true
+				blockReasons = append(blockReasons, externalManagedReason(externalRoot))
+			}
 			if verifyErr != nil {
 				blocked = true
 				blockReasons = append(blockReasons, "unable to verify worktree state: "+verifyErr.Error())
@@ -607,15 +736,16 @@ func (p *gitWorktreePrimitive) Scan(ctx context.Context, entry registry.Entry) (
 				Blocked:     blocked,
 				BlockReason: strings.Join(blockReasons, "; "),
 				Metadata: map[string]string{
-					"repo":     repo,
-					"branch":   wt.Branch,
-					"head":     wt.HEAD,
-					"prunable": boolStr(prunable),
-					"merged":   boolStr(merged),
-					"stale":    boolStr(stale),
-					"dirty":    boolStr(dirty),
-					"unpushed": boolStr(unpushed),
-					"command":  spec.Command,
+					"repo":             repo,
+					"branch":           wt.Branch,
+					"head":             wt.HEAD,
+					"prunable":         boolStr(prunable),
+					"merged":           boolStr(merged),
+					"stale":            boolStr(stale),
+					"dirty":            boolStr(dirty),
+					"unpushed":         boolStr(unpushed),
+					"external_managed": boolStr(externalManaged),
+					"command":          spec.Command,
 				},
 			})
 		}
@@ -633,10 +763,13 @@ func sameCleanPath(a, b string) bool {
 	return filepath.Clean(a) == filepath.Clean(b)
 }
 
-// worktreeDirSize estimates the recursive byte size of a linked worktree
-// checkout without following symlinks.
+// worktreeDirSize estimates the recursive disk usage of a linked worktree
+// checkout without following symlinks. It matches internal/analyze: physical
+// allocated blocks (allocatedBytes) are counted, and hard-linked files sharing
+// one inode are counted once.
 func worktreeDirSize(ctx context.Context, root string) int64 {
 	var total int64
+	seen := make(map[fileIdentity]struct{})
 	_ = filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -654,8 +787,16 @@ func worktreeDirSize(ctx context.Context, root string) int64 {
 		if infoErr != nil {
 			return nil
 		}
-		if info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
-			total += info.Size()
+		if info.Mode().IsRegular() {
+			if id, ok := statIdentity(info); ok {
+				if _, dup := seen[id]; dup {
+					return nil
+				}
+				seen[id] = struct{}{}
+			}
+			total += allocatedBytes(info)
+		} else if info.Mode()&os.ModeSymlink != 0 {
+			total += allocatedBytes(info)
 		}
 		return nil
 	})
@@ -785,6 +926,15 @@ func (p *gitWorktreePrimitive) executeItem(ctx context.Context, entry registry.E
 			r.Error = err.Error()
 			addDiag(Diagnostic{Level: LevelError, Code: CodeInvalidPath, Message: err.Error(), Target: target})
 		}
+		return r
+	}
+	// Externally managed worktrees belong to another tool's state machine.
+	// Refuse before touching the checkout or repository metadata, even for
+	// stale/tampered plans or forced execution.
+	if externalRoot, externalManaged := externalManagedRoot(p.deps.Guard, target); externalManaged {
+		r.Status = StatusBlocked
+		r.Error = externalManagedReason(externalRoot)
+		addDiag(Diagnostic{Level: LevelWarn, Code: CodeWorktreeBlocked, Message: r.Error, Target: target})
 		return r
 	}
 	// Re-validate the worktree against the descriptor's own scope: items may

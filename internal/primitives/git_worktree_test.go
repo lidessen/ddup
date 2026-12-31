@@ -1022,3 +1022,286 @@ func TestGitWorktreeSymlinkedWorkspaceRootScanAndExecute(t *testing.T) {
 		t.Error("worktree still exists after removal through the symlinked root")
 	}
 }
+
+func TestGitWorktreeLinearRebaseMergeRecognition(t *testing.T) {
+	set, home, _ := newTestSet(t)
+	ctx := context.Background()
+	workspaces := filepath.Join(home, "workspaces")
+	repo := filepath.Join(workspaces, "repo")
+	initTestRepo(t, repo)
+
+	wtRebased := filepath.Join(workspaces, "wt-rebased")
+	addWorktree(t, repo, "feature/rebased", wtRebased)
+	commitInWorktree(t, wtRebased, "rebased.txt", "rebased\n", "rebased feature")
+	rebasedHead := gitTest(t, wtRebased, "rev-parse", "HEAD")
+
+	// Advance main independently so cherry-pick produces a new commit id and
+	// linear (non-ancestor) history.
+	writeTestFile(t, filepath.Join(repo, "main.txt"), "main\n")
+	gitTest(t, repo, "add", "main.txt")
+	gitTest(t, repo, "commit", "-m", "main advances")
+	gitTest(t, repo, "cherry-pick", rebasedHead)
+
+	wtPartial := filepath.Join(workspaces, "wt-partial")
+	addWorktree(t, repo, "feature/partial", wtPartial)
+	commitInWorktree(t, wtPartial, "partial1.txt", "p1\n", "partial one")
+	partialOne := gitTest(t, wtPartial, "rev-parse", "HEAD")
+	commitInWorktree(t, wtPartial, "partial2.txt", "p2\n", "partial two")
+	gitTest(t, repo, "cherry-pick", partialOne)
+
+	entry := gitEntry("worktrees", &registry.GitWorktreeSpec{
+		Paths:   []string{"~/workspaces"},
+		Command: "remove-and-prune",
+	})
+	scan, err := set.gitWorktree.Scan(ctx, entry)
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	rebased, ok := itemByID(scan.Items, resolvedPath(t, wtRebased))
+	if !ok {
+		t.Fatalf("missing rebase-merged worktree in %+v", scan.Items)
+	}
+	if rebased.Blocked || rebased.Metadata["merged"] != "true" || rebased.Metadata["unpushed"] != "false" || rebased.Reason != "merged" {
+		t.Errorf("rebased item = %+v metadata=%+v, want unblocked merged", rebased, rebased.Metadata)
+	}
+	if _, ok := itemByID(scan.Items, resolvedPath(t, wtPartial)); ok {
+		t.Errorf("partially cherry-picked worktree must not be selected as merged: %+v", scan.Items)
+	}
+	dirty, unpushed, err := set.gitWorktree.verifyWorktreeState(ctx, repo, resolvedPath(t, wtPartial), "main")
+	if err != nil {
+		t.Fatalf("verifyWorktreeState partial: %v", err)
+	}
+	if dirty || !unpushed {
+		t.Errorf("partial worktree dirty=%v unpushed=%v, want clean with unpushed commits", dirty, unpushed)
+	}
+
+	res, err := set.gitWorktree.Execute(ctx, entry, scan.Items, ExecuteOptions{})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	r, ok := resultByID(res.Results, rebased.ID)
+	if !ok || r.Status != StatusOK {
+		t.Fatalf("rebased result = %+v ok=%v, want ok", r, ok)
+	}
+	if pathExists(wtRebased) {
+		t.Error("rebase-merged worktree still exists after removal")
+	}
+}
+
+func TestGitWorktreeLinearRebaseMergeWithRemote(t *testing.T) {
+	set, home, _ := newTestSet(t)
+	ctx := context.Background()
+	workspaces := filepath.Join(home, "workspaces")
+	repo := filepath.Join(workspaces, "repo")
+	initTestRepo(t, repo)
+
+	remote := filepath.Join(t.TempDir(), "remote.git")
+	if err := os.MkdirAll(remote, 0o755); err != nil {
+		t.Fatalf("MkdirAll(remote): %v", err)
+	}
+	gitTest(t, remote, "init", "--bare", "-b", "main")
+	gitTest(t, repo, "remote", "add", "origin", remote)
+	gitTest(t, repo, "push", "-u", "origin", "main")
+
+	wt := filepath.Join(workspaces, "wt-rebased-remote")
+	addWorktree(t, repo, "feature/rebased-remote", wt)
+	commitInWorktree(t, wt, "rebased-remote.txt", "remote patch\n", "rebased remote feature")
+	head := gitTest(t, wt, "rev-parse", "HEAD")
+
+	writeTestFile(t, filepath.Join(repo, "main.txt"), "main\n")
+	gitTest(t, repo, "add", "main.txt")
+	gitTest(t, repo, "commit", "-m", "main advances")
+	gitTest(t, repo, "cherry-pick", head)
+
+	wtPath := resolvedPath(t, wt)
+	// A local-only cherry-pick is still unpushed: the remote lacks the patch.
+	dirty, unpushed, err := set.gitWorktree.verifyWorktreeState(ctx, repo, wtPath, "main")
+	if err != nil {
+		t.Fatalf("verifyWorktreeState local cherry-pick: %v", err)
+	}
+	if dirty || !unpushed {
+		t.Fatalf("dirty=%v unpushed=%v, want clean worktree with unpushed commits before remote push", dirty, unpushed)
+	}
+
+	gitTest(t, repo, "push", "origin", "main")
+	dirty, unpushed, err = set.gitWorktree.verifyWorktreeState(ctx, repo, wtPath, "main")
+	if err != nil {
+		t.Fatalf("verifyWorktreeState after push: %v", err)
+	}
+	if dirty || unpushed {
+		t.Fatalf("after push dirty=%v unpushed=%v, want clean", dirty, unpushed)
+	}
+	dirty, unpushed, err = set.gitWorktree.verifyWorktreeState(ctx, repo, wtPath, "origin/main")
+	if err != nil {
+		t.Fatalf("verifyWorktreeState remote base: %v", err)
+	}
+	if dirty || unpushed {
+		t.Fatalf("with remote base dirty=%v unpushed=%v, want clean", dirty, unpushed)
+	}
+
+	entry := gitEntry("worktrees", &registry.GitWorktreeSpec{
+		Paths:   []string{"~/workspaces"},
+		Command: "remove-and-prune",
+	})
+	scan, err := set.gitWorktree.Scan(ctx, entry)
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	item, ok := itemByID(scan.Items, wtPath)
+	if !ok || item.Blocked || item.Metadata["merged"] != "true" || item.Metadata["unpushed"] != "false" {
+		t.Fatalf("item = %+v ok=%v metadata=%+v, want unblocked rebase-merged worktree", item, ok, item.Metadata)
+	}
+}
+
+func TestGitWorktreeExternalManagedProtection(t *testing.T) {
+	set, home, _ := newTestSet(t)
+	ctx := context.Background()
+	workspaces := filepath.Join(home, "workspaces")
+	repo := filepath.Join(workspaces, "repo")
+	initTestRepo(t, repo)
+
+	externalRoot := filepath.Join(home, ".workcells")
+	wtExt := filepath.Join(externalRoot, "state", "copies", "wt-external")
+	if err := os.MkdirAll(filepath.Dir(wtExt), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	addWorktree(t, repo, "feature/external", wtExt)
+	commitInWorktree(t, wtExt, "ext.txt", "ext\n", "external change")
+	gitTest(t, repo, "merge", "--ff-only", "feature/external")
+
+	wtLocal := filepath.Join(workspaces, "wt-local")
+	addWorktree(t, repo, "feature/local", wtLocal)
+
+	spec := &registry.GitWorktreeSpec{
+		Paths:   []string{"~/workspaces", "~/.workcells"},
+		Command: "remove-and-prune",
+	}
+	entry := gitEntry("worktrees", spec)
+	scan, err := set.gitWorktree.Scan(ctx, entry)
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	extID := resolvedPath(t, wtExt)
+	extItem, ok := itemByID(scan.Items, extID)
+	if !ok {
+		t.Fatalf("externally managed worktree must stay visible in scan: %+v", scan.Items)
+	}
+	if !extItem.Blocked || !strings.Contains(extItem.BlockReason, "external") || extItem.Metadata["external_managed"] != "true" {
+		t.Errorf("external item = %+v metadata=%+v, want blocked and marked externally managed", extItem, extItem.Metadata)
+	}
+	localItem, ok := itemByID(scan.Items, resolvedPath(t, wtLocal))
+	if !ok || localItem.Blocked || localItem.Metadata["external_managed"] != "false" {
+		t.Errorf("local item = %+v ok=%v, want unblocked non-external", localItem, ok)
+	}
+	if !hasDiagnostic(scan.Diagnostics, CodeWorktreeBlocked) {
+		t.Errorf("diagnostics = %+v, want %s", scan.Diagnostics, CodeWorktreeBlocked)
+	}
+
+	// Execution must refuse external worktrees even for a stale/tampered plan
+	// and even when force is enabled on both spec and options.
+	forcedEntry := gitEntry("worktrees", &registry.GitWorktreeSpec{
+		Paths:   []string{"~/workspaces", "~/.workcells"},
+		Command: "remove-and-prune",
+		Force:   true,
+	})
+	tampered := Item{ID: extID, Target: extID, Metadata: map[string]string{"repo": repo}}
+	res, err := set.gitWorktree.Execute(ctx, forcedEntry, []Item{tampered}, ExecuteOptions{Force: true})
+	if err != nil {
+		t.Fatalf("Execute forced external: %v", err)
+	}
+	if res.Results[0].Status != StatusBlocked || !strings.Contains(res.Results[0].Error, "external") {
+		t.Fatalf("forced external result = %+v, want blocked", res.Results[0])
+	}
+	if !pathExists(wtExt) {
+		t.Fatal("externally managed worktree was removed")
+	}
+	list := gitTest(t, repo, "worktree", "list", "--porcelain")
+	if !strings.Contains(list, filepath.Base(wtExt)) {
+		t.Errorf("repository metadata lost externally managed worktree:\n%s", list)
+	}
+
+	// Pruning metadata for a missing external checkout is also refused.
+	wtGone := filepath.Join(externalRoot, "state", "copies", "wt-external-gone")
+	addWorktree(t, repo, "feature/external-gone", wtGone)
+	if err := os.RemoveAll(wtGone); err != nil {
+		t.Fatalf("RemoveAll: %v", err)
+	}
+	pruneEntry := gitEntry("worktrees", &registry.GitWorktreeSpec{
+		Paths:   []string{"~/workspaces", "~/.workcells"},
+		Command: "prune",
+	})
+	pruneScan, err := set.gitWorktree.Scan(ctx, pruneEntry)
+	if err != nil {
+		t.Fatalf("Scan prune: %v", err)
+	}
+	goneItem, ok := itemByID(pruneScan.Items, resolvedPath(t, wtGone))
+	if !ok {
+		t.Fatalf("missing prunable external worktree in %+v", pruneScan.Items)
+	}
+	if !goneItem.Blocked || goneItem.Metadata["prunable"] != "true" || goneItem.Metadata["external_managed"] != "true" {
+		t.Errorf("prunable external item = %+v metadata=%+v", goneItem, goneItem.Metadata)
+	}
+	pruneRes, err := set.gitWorktree.Execute(ctx, pruneEntry, pruneScan.Items, ExecuteOptions{})
+	if err != nil {
+		t.Fatalf("Execute prune: %v", err)
+	}
+	r, _ := resultByID(pruneRes.Results, goneItem.ID)
+	if r.Status != StatusBlocked || !strings.Contains(r.Error, "external") {
+		t.Errorf("prune external result = %+v, want blocked", r)
+	}
+	list = gitTest(t, repo, "worktree", "list", "--porcelain")
+	if !strings.Contains(list, filepath.Base(wtGone)) || !strings.Contains(list, "prunable") {
+		t.Errorf("external prunable metadata was pruned:\n%s", list)
+	}
+}
+
+func TestWorktreeDirSizeAllocatedBlocksAndInodeDedup(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	orig := filepath.Join(root, "data.bin")
+	if err := os.WriteFile(orig, []byte(strings.Repeat("x", 64*1024)), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	link := filepath.Join(root, "data-link.bin")
+	if err := os.Link(orig, link); err != nil {
+		t.Skipf("hardlinks unsupported: %v", err)
+	}
+	info, err := os.Lstat(orig)
+	if err != nil {
+		t.Fatalf("Lstat: %v", err)
+	}
+	single := allocatedBytes(info)
+	if single <= 0 {
+		t.Fatalf("allocatedBytes = %d, want > 0", single)
+	}
+	got := worktreeDirSize(ctx, root)
+	if got < single || got >= single*2 {
+		t.Fatalf("worktreeDirSize = %d, want one allocation of %d (hardlink deduplicated)", got, single)
+	}
+
+	// When the filesystem reports a sparse allocation distinct from logical
+	// size, worktreeDirSize must use the allocated blocks, not info.Size().
+	sparseRoot := t.TempDir()
+	sparse := filepath.Join(sparseRoot, "sparse.bin")
+	f, err := os.Create(sparse)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if _, err := f.WriteAt([]byte("x"), 8<<20); err != nil {
+		f.Close()
+		t.Fatalf("WriteAt: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	sparseInfo, err := os.Lstat(sparse)
+	if err != nil {
+		t.Fatalf("Lstat sparse: %v", err)
+	}
+	alloc := allocatedBytes(sparseInfo)
+	if alloc > 0 && alloc < sparseInfo.Size() {
+		if got := worktreeDirSize(ctx, sparseRoot); got != alloc {
+			t.Fatalf("sparse worktreeDirSize = %d, want allocated %d (logical %d)", got, alloc, sparseInfo.Size())
+		}
+	}
+}
