@@ -1305,3 +1305,176 @@ func TestWorktreeDirSizeAllocatedBlocksAndInodeDedup(t *testing.T) {
 		}
 	}
 }
+
+func TestGitWorktreeLocalRemoveSkipsPruneWhenExternalPrunableExists(t *testing.T) {
+	set, home, _ := newTestSet(t)
+	ctx := context.Background()
+	workspaces := filepath.Join(home, "workspaces")
+	repo := filepath.Join(workspaces, "repo")
+	initTestRepo(t, repo)
+
+	// An externally managed worktree whose checkout is gone becomes prunable
+	// in the repository metadata.
+	externalRoot := filepath.Join(home, ".workcells")
+	wtExtGone := filepath.Join(externalRoot, "state", "copies", "wt-external-gone")
+	if err := os.MkdirAll(filepath.Dir(wtExtGone), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	addWorktree(t, repo, "feature/external-gone", wtExtGone)
+	if err := os.RemoveAll(wtExtGone); err != nil {
+		t.Fatalf("RemoveAll external: %v", err)
+	}
+
+	// A normal local worktree that is merged into main.
+	wtLocal := filepath.Join(workspaces, "wt-local")
+	addWorktree(t, repo, "feature/local", wtLocal)
+	commitInWorktree(t, wtLocal, "local.txt", "local\n", "local feature")
+	gitTest(t, repo, "merge", "--ff-only", "feature/local")
+
+	// Another local worktree whose checkout is missing, to exercise prune-only.
+	wtLocalGone := filepath.Join(workspaces, "wt-local-gone")
+	addWorktree(t, repo, "feature/local-gone", wtLocalGone)
+	if err := os.RemoveAll(wtLocalGone); err != nil {
+		t.Fatalf("RemoveAll local: %v", err)
+	}
+
+	entry := gitEntry("worktrees", &registry.GitWorktreeSpec{
+		Paths:   []string{"~/workspaces", "~/.workcells"},
+		Command: "remove-and-prune",
+	})
+	scan, err := set.gitWorktree.Scan(ctx, entry)
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	localItem, ok := itemByID(scan.Items, resolvedPath(t, wtLocal))
+	if !ok || localItem.Blocked {
+		t.Fatalf("local item = %+v ok=%v, want selectable merged worktree", localItem, ok)
+	}
+
+	// Processing the ordinary local worktree must still remove it, but must
+	// skip the repository-wide prune that would delete external metadata.
+	res, err := set.gitWorktree.Execute(ctx, entry, scan.Items, ExecuteOptions{})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	r, ok := resultByID(res.Results, localItem.ID)
+	if !ok || r.Status != StatusOK {
+		t.Fatalf("local result = %+v ok=%v, want ok", r, ok)
+	}
+	if !strings.Contains(r.Output, "prune skipped") {
+		t.Errorf("local result output = %q, want skipped prune note", r.Output)
+	}
+	if r.Action != ActionWorktreeRemove {
+		t.Errorf("local action = %q, want %q", r.Action, ActionWorktreeRemove)
+	}
+	if pathExists(wtLocal) {
+		t.Error("local worktree still exists after removal")
+	}
+	list := gitTest(t, repo, "worktree", "list", "--porcelain")
+	if !strings.Contains(list, filepath.Base(wtExtGone)) || !strings.Contains(list, "prunable") {
+		t.Fatalf("external prunable metadata was pruned by local removal:\n%s", list)
+	}
+	if !strings.Contains(list, filepath.Base(wtLocalGone)) {
+		t.Fatalf("local prunable metadata unexpectedly pruned:\n%s", list)
+	}
+
+	// A prune-only action must be blocked while an external prunable entry
+	// exists, even when its target is an ordinary local worktree.
+	pruneEntry := gitEntry("worktrees-prune", &registry.GitWorktreeSpec{
+		Paths:   []string{"~/workspaces", "~/.workcells"},
+		Command: "prune",
+	})
+	pruneScan, err := set.gitWorktree.Scan(ctx, pruneEntry)
+	if err != nil {
+		t.Fatalf("Scan prune: %v", err)
+	}
+	localGoneItem, ok := itemByID(pruneScan.Items, resolvedPath(t, wtLocalGone))
+	if !ok {
+		t.Fatalf("missing local prunable worktree in %+v", pruneScan.Items)
+	}
+	if localGoneItem.Blocked {
+		t.Fatalf("local prunable item unexpectedly blocked at scan: %+v", localGoneItem)
+	}
+	pruneRes, err := set.gitWorktree.Execute(ctx, pruneEntry, []Item{localGoneItem}, ExecuteOptions{})
+	if err != nil {
+		t.Fatalf("Execute prune: %v", err)
+	}
+	pr, _ := resultByID(pruneRes.Results, localGoneItem.ID)
+	if pr.Status != StatusBlocked || !strings.Contains(pr.Error, "external") {
+		t.Fatalf("prune-only result = %+v, want blocked due to external prunable worktree", pr)
+	}
+	list = gitTest(t, repo, "worktree", "list", "--porcelain")
+	if !strings.Contains(list, filepath.Base(wtExtGone)) || !strings.Contains(list, filepath.Base(wtLocalGone)) {
+		t.Fatalf("prune-only changed worktree metadata despite external prunable entry:\n%s", list)
+	}
+}
+
+func TestGitWorktreePatchEquivalenceRejectsMergeCommits(t *testing.T) {
+	set, home, _ := newTestSet(t)
+	ctx := context.Background()
+	workspaces := filepath.Join(home, "workspaces")
+	repo := filepath.Join(workspaces, "repo")
+	initTestRepo(t, repo)
+
+	remote := filepath.Join(t.TempDir(), "remote.git")
+	if err := os.MkdirAll(remote, 0o755); err != nil {
+		t.Fatalf("MkdirAll remote: %v", err)
+	}
+	gitTest(t, remote, "init", "--bare", "-b", "main")
+	gitTest(t, repo, "remote", "add", "origin", remote)
+
+	wt := filepath.Join(workspaces, "wt-merge")
+	addWorktree(t, repo, "feature/merge", wt)
+	commitInWorktree(t, wt, "linear.txt", "linear\n", "linear feature")
+	linearHead := gitTest(t, wt, "rev-parse", "HEAD")
+
+	// Upstream main carries a cherry-pick of the feature's linear commit.
+	writeTestFile(t, filepath.Join(repo, "main.txt"), "main\n")
+	gitTest(t, repo, "add", "main.txt")
+	gitTest(t, repo, "commit", "-m", "main advances")
+	gitTest(t, repo, "cherry-pick", linearHead)
+	gitTest(t, repo, "push", "-u", "origin", "main")
+
+	// Merge main back into the feature branch, adding an independent change
+	// in the merge commit itself. `git cherry` skips merge commits, so only
+	// the --merges guard prevents classifying the branch as integrated.
+	gitTest(t, wt, "merge", "--no-ff", "--no-commit", "main")
+	writeTestFile(t, filepath.Join(wt, "merge-only.txt"), "independent\n")
+	gitTest(t, wt, "add", "merge-only.txt")
+	gitTest(t, wt, "commit", "-m", "merge main with independent change")
+	head := gitTest(t, wt, "rev-parse", "HEAD")
+
+	if merges := gitTest(t, repo, "rev-list", "--merges", "--count", "origin/main.."+head); merges != "1" {
+		t.Fatalf("rev-list --merges --count = %s, want 1", merges)
+	}
+	equivalent, err := patchEquivalentMerged(ctx, set.deps.ExecRunner, repo, "origin/main", head)
+	if err != nil {
+		t.Fatalf("patchEquivalentMerged: %v", err)
+	}
+	if equivalent {
+		t.Fatal("branch with merge commit must not be treated as patch-equivalent")
+	}
+
+	wtPath := resolvedPath(t, wt)
+	for _, base := range []string{"main", "origin/main"} {
+		dirty, unpushed, err := set.gitWorktree.verifyWorktreeState(ctx, repo, wtPath, base)
+		if err != nil {
+			t.Fatalf("verifyWorktreeState(%s): %v", base, err)
+		}
+		if dirty || !unpushed {
+			t.Errorf("verifyWorktreeState(%s) dirty=%v unpushed=%v, want clean with unpushed commits", base, dirty, unpushed)
+		}
+	}
+
+	entry := gitEntry("worktrees", &registry.GitWorktreeSpec{
+		Paths:   []string{"~/workspaces"},
+		Command: "remove-and-prune",
+	})
+	scan, err := set.gitWorktree.Scan(ctx, entry)
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if item, ok := itemByID(scan.Items, wtPath); ok {
+		t.Fatalf("merge-containing worktree must not be selected as merged: %+v", item)
+	}
+}

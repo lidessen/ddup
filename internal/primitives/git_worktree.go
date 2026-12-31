@@ -192,8 +192,19 @@ func externalManagedReason(root string) string {
 // not from upstream is patch-equivalent to a commit in upstream, as reported by
 // `git cherry`. This recognizes commits integrated into a linear history via
 // rebase or cherry-pick, where the original commit is not an ancestor of
-// upstream. It returns false on malformed output so callers stay conservative.
+// upstream. `git cherry` skips merge commits entirely, so any merge on
+// upstream..head disqualifies the branch: a merge can carry independent
+// changes that cherry never sees. It returns false on malformed output so
+// callers stay conservative.
 func patchEquivalentMerged(ctx context.Context, runner ExecRunner, dir, upstream, head string) (bool, error) {
+	mergesOut, err := runGitReadOnly(ctx, runner, dir, "rev-list", "--merges", "--count", upstream+".."+head)
+	if err != nil {
+		return false, err
+	}
+	merges, parseErr := strconv.Atoi(strings.TrimSpace(string(mergesOut.Stdout)))
+	if parseErr != nil || merges != 0 {
+		return false, nil
+	}
 	out, err := runGitReadOnly(ctx, runner, dir, "cherry", upstream, head)
 	if err != nil {
 		return false, err
@@ -204,7 +215,13 @@ func patchEquivalentMerged(ctx context.Context, runner ExecRunner, dir, upstream
 		if line == "" {
 			continue
 		}
-		if !strings.HasPrefix(line, "-") {
+		// git cherry prefixes each commit with "- " (patch-equivalent) or
+		// "+ " (not equivalent). Require the full two-character prefix so
+		// malformed output is never mistaken for equivalence.
+		if strings.HasPrefix(line, "+ ") {
+			return false, nil
+		}
+		if !strings.HasPrefix(line, "- ") {
 			return false, nil
 		}
 		equivalent = true
@@ -818,28 +835,34 @@ func (p *gitWorktreePrimitive) resolveRepoForWorktree(ctx context.Context, wtPat
 	return filepath.Dir(filepath.Clean(common)), nil
 }
 
-// repoWorktreeEntry reports whether target is a linked worktree of repo
-// according to the repository's live worktree list, and whether that entry is
-// marked prunable. The main worktree (the first entry) never counts: it is
-// the repository itself. Unconditional verification keeps `git worktree
-// remove/prune` scoped to real linked worktrees of the resolved repository, so
-// an ordinary directory or a stale/tampered plan can never trigger metadata
-// changes in a repository that does not own it.
-func (p *gitWorktreePrimitive) repoWorktreeEntry(ctx context.Context, repo, target string) (listed bool, prunable bool, err error) {
+// repoWorktrees returns the repository's live worktree list. Unconditional
+// verification keeps `git worktree remove/prune` scoped to real linked
+// worktrees of the resolved repository, so an ordinary directory or a
+// stale/tampered plan can never trigger metadata changes in a repository that
+// does not own it.
+func (p *gitWorktreePrimitive) repoWorktrees(ctx context.Context, repo string) ([]porcelainWorktree, error) {
 	out, err := runGitReadOnly(ctx, p.deps.ExecRunner, repo, "worktree", "list", "--porcelain")
 	if err != nil {
-		return false, false, fmt.Errorf("git worktree list in %s: %s", repo, commandErrorDetail(err, out))
+		return nil, fmt.Errorf("git worktree list in %s: %s", repo, commandErrorDetail(err, out))
 	}
-	entries := parseWorktreePorcelain(out.Stdout)
+	return parseWorktreePorcelain(out.Stdout), nil
+}
+
+// externalPrunableWorktree reports the external-manager root of any prunable
+// linked worktree in the repository, if one exists. A repository-wide `git
+// worktree prune` deletes metadata for every prunable entry, so it must not
+// run while an externally managed prunable entry is listed: that would silently
+// destroy the owning tool's state.
+func (p *gitWorktreePrimitive) externalPrunableWorktree(entries []porcelainWorktree) (string, bool) {
 	for i, wt := range entries {
-		if i == 0 {
+		if i == 0 || !wt.Prunable {
 			continue
 		}
-		if samePathVariants(wt.Path, target) {
-			return true, wt.Prunable, nil
+		if root, ok := externalManagedRoot(p.deps.Guard, wt.Path); ok {
+			return root, true
 		}
 	}
-	return false, false, nil
+	return "", false
 }
 
 // samePathVariants compares two paths lexically and, when both resolve, by
@@ -865,12 +888,19 @@ func (p *gitWorktreePrimitive) removeCommandArgs(target string, force bool) []st
 	return append(args, target)
 }
 
-func (p *gitWorktreePrimitive) dryRunRemoveOutput(repo, target string, force bool, command string) string {
+func (p *gitWorktreePrimitive) dryRunRemoveOutput(repo, target string, force bool, command string, skipPrune bool, skipReason string) string {
 	remove := formatCommandLine("git", append([]string{"-C", repo}, p.removeCommandArgs(target, force)...))
 	if command == "remove-and-prune" {
+		if skipPrune {
+			return remove + " (repository-wide prune skipped: " + skipReason + ")"
+		}
 		return remove + "; " + formatCommandLine("git", []string{"-C", repo, "worktree", "prune"})
 	}
 	return remove
+}
+
+func externalPrunableReason(root string) string {
+	return fmt.Sprintf("repository lists a prunable worktree managed by an external tool at %q; repository-wide prune would delete its metadata", root)
 }
 
 // Execute re-checks every guardrail and worktree state before mutating.
@@ -1038,7 +1068,7 @@ func (p *gitWorktreePrimitive) executeItem(ctx context.Context, entry registry.E
 	}
 	// The target must be a linked worktree of repo according to its live
 	// worktree list, whether or not the checkout still exists on disk.
-	listed, listedPrunable, err := p.repoWorktreeEntry(ctx, repo, target)
+	repoEntries, err := p.repoWorktrees(ctx, repo)
 	if err != nil {
 		r.Status = StatusFailed
 		r.Error = err.Error()
@@ -1046,6 +1076,18 @@ func (p *gitWorktreePrimitive) executeItem(ctx context.Context, entry registry.E
 			addDiag(Diagnostic{Level: LevelError, Code: CodeGitError, Message: err.Error(), Target: repo})
 		}
 		return r
+	}
+	listed := false
+	listedPrunable := false
+	for i, wt := range repoEntries {
+		if i == 0 {
+			continue
+		}
+		if samePathVariants(wt.Path, target) {
+			listed = true
+			listedPrunable = wt.Prunable
+			break
+		}
 	}
 	if !listed {
 		r.Status = StatusBlocked
@@ -1085,6 +1127,30 @@ func (p *gitWorktreePrimitive) executeItem(ctx context.Context, entry registry.E
 		}
 	}
 
+	// A repository-wide `git worktree prune` removes metadata for every
+	// prunable entry, including externally managed worktrees whose checkout is
+	// missing. Never run it in that situation: for a local remove-and-prune the
+	// local removal still proceeds and only the prune is skipped; a prune-only
+	// action is blocked because skipping the prune would leave nothing to do.
+	skipRepoPrune := false
+	skipPruneReason := ""
+	if runPrune {
+		if root, ok := p.externalPrunableWorktree(repoEntries); ok {
+			if !runRemove {
+				r.Status = StatusBlocked
+				r.Error = "refusing repository-wide worktree prune: " + externalPrunableReason(root)
+				addDiag(Diagnostic{Level: LevelWarn, Code: CodeWorktreeBlocked, Message: r.Error, Target: target})
+				return r
+			}
+			skipRepoPrune = true
+			skipPruneReason = externalPrunableReason(root)
+			runPrune = false
+			if r.Action == ActionWorktreeRemoveAndPrune {
+				r.Action = ActionWorktreeRemove
+			}
+		}
+	}
+
 	forceAllowed := opts.Force && spec.Force
 
 	if runRemove {
@@ -1116,7 +1182,7 @@ func (p *gitWorktreePrimitive) executeItem(ctx context.Context, entry registry.E
 		}
 		if opts.DryRun {
 			r.Status = StatusDryRun
-			r.Output = p.dryRunRemoveOutput(repo, target, forceAllowed, spec.Command)
+			r.Output = p.dryRunRemoveOutput(repo, target, forceAllowed, spec.Command, skipRepoPrune, skipPruneReason)
 			return r
 		}
 		removeOut, removeErr := runGit(ctx, p.deps.ExecRunner, repo, p.removeCommandArgs(target, forceAllowed)...)
@@ -1133,6 +1199,15 @@ func (p *gitWorktreePrimitive) executeItem(ctx context.Context, entry registry.E
 		}
 		r.Output = combineOutput(removeOut)
 		if !runPrune {
+			if skipRepoPrune {
+				note := "repository-wide prune skipped: " + skipPruneReason
+				if r.Output == "" {
+					r.Output = note
+				} else {
+					r.Output += "\n" + note
+				}
+				addDiag(Diagnostic{Level: LevelInfo, Code: CodeWorktreeBlocked, Message: note, Target: repo})
+			}
 			r.Status = StatusOK
 			return r
 		}
