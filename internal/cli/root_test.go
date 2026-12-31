@@ -47,7 +47,7 @@ func TestRootNonTTYJSONSummary(t *testing.T) {
 	if out.TUI {
 		t.Fatal("json summary must report tui=false")
 	}
-	for _, cmd := range []string{"scan", "clean", "upgrade", "registry", "history", "migrate", "monitor", "awake"} {
+	for _, cmd := range []string{"scan", "clean", "uninstall", "sweep", "upgrade", "registry", "history", "migrate", "monitor", "awake"} {
 		if !containsString(out.Commands, cmd) {
 			t.Errorf("summary commands missing %q: %v", cmd, out.Commands)
 		}

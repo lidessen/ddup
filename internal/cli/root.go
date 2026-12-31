@@ -23,6 +23,7 @@ var commandOrder = []string{
 	"scan",
 	"clean",
 	"uninstall",
+	"sweep",
 	"upgrade",
 	"registry",
 	"history",
@@ -120,10 +121,11 @@ func buildRoot(st *cliState) *cobra.Command {
 upgrade, and system utility workbench.
 
 Running ddup in a terminal opens the interactive workbench. Mutating commands
-(clean, upgrade, uninstall) open interactive selection/confirmation in a
-terminal, execute directly non-interactively (or with -y/--yes), and accept
+(clean, upgrade, uninstall, sweep, quit) open interactive selection/confirmation
+in a terminal, execute directly non-interactively (or with -y/--yes), and accept
 -n/--dry-run for a pure zero-mutation preview. Deletions are Trash-first by
-default and all executions are audited in ~/.ddup/state.db.`,
+default and all executions are audited in ~/.ddup/state.db. Running-app locks
+and sweeps live under 'ddup apps' with a top-level 'ddup sweep' shortcut.`,
 		Args:         cobra.NoArgs,
 		SilenceUsage: true,
 		PersistentPreRunE: func(*cobra.Command, []string) error {
@@ -154,6 +156,7 @@ default and all executions are audited in ~/.ddup/state.db.`,
 		newScanCommand(st),
 		newCleanCommand(st),
 		newUninstallCommand(st),
+		newSweepCommand(st),
 		newUpgradeCommand(st),
 		newRegistryCommand(st),
 		newHistoryCommand(st),
@@ -232,7 +235,7 @@ func runRootSummary(st *cliState, asJSON bool) error {
 	}
 	writeLine(w, "state:   %s", summary.StorePath)
 	writeLine(w, "entries: %d (%d cleanup, %d upgrade)", summary.EntryCount, summary.CleanupEntries, summary.UpgradeEntries)
-	writeLine(w, "commands: analyze, apps, scan, clean, uninstall, upgrade, registry, history, migrate, monitor, awake")
+	writeLine(w, "commands: %s", strings.Join(commandOrder, ", "))
 	writeLine(w, "run `ddup <command> --help` for details, or `ddup --json` for machine-readable output")
 	return nil
 }

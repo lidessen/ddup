@@ -41,7 +41,7 @@ M6/#2277 and M5/#2267).
 
 | Path | Responsibility |
 | --- | --- |
-| `internal/cli` | Cobra + Fang command surface: `analyze`, `apps` (`list`, `info`, `uninstall`), `scan`, `clean`, `uninstall`, `upgrade`, `registry` (`list`, `show`, `validate`, `config-path`, `init`), `history`, `migrate`, `monitor`, `awake`, `tui`; persistent `--json` and `--config`; dry-run-by-default mutation previews; JSON error envelopes. |
+| `internal/cli` | Cobra + Fang command surface: `analyze`, `apps` (`list`, `info`, `uninstall`, `running`/`ps`/`open`, `lock`/`pin`, `unlock`/`unpin`, `locks`/`pinned`, `sweep`, `quit`), `scan`, `clean`, `uninstall`, `sweep` (top-level shortcut), `upgrade`, `registry` (`list`, `show`, `validate`, `config-path`, `init`), `history`, `migrate`, `monitor`, `awake`; persistent `--json` and `--config`; dry-run-by-default mutation previews; JSON error envelopes. Read-only running-app commands and `--dry-run` never create state.db. |
 | `internal/tui` | Bubble Tea v2 terminal workbench: Overview, Cleanup, Upgrades, Registry, and History tabs; live telemetry, modal confirmation/detail dialogs, fuzzy search, and shared-core integration. |
 
 ## M4 — MyGo macOS App (implemented)
@@ -64,6 +64,14 @@ M6/#2277 and M5/#2267).
 | `internal/monitor` | System Monitor telemetry snapshot: host identity, CPU (usage, per-core, user/system split, temperature), GPU, memory pressure, disk, network throughput, thermal/power, Bluetooth battery, media in-use state, top processes, maintenance summary, and deterministic 0–100 health score. Unsupported or permission-limited probes report explicit degraded/unavailable diagnostics. |
 | `internal/awake` | Keep Awake manager: reversible macOS `IOPMAssertion`-style assertion via `/usr/bin/caffeinate -i|-di -w <pid>` tied to host process lifetime, with timed expiry, toggle, idempotent stop, status snapshots, and honest unsupported-platform diagnostics. |
 
+## M7 — Running App Care (#2395) (implemented)
+
+| Path | Responsibility |
+| --- | --- |
+| `internal/store` (app_locks schema v2) | Durable user app locks keyed by canonical `bundle:<id>` or `path:<path>` lock keys, plus read-only lock loading that never creates state.db when it is missing. |
+| `internal/running` | Shared macOS running-app core: `lsappinfo` + `ps` discovery with coalition/process aggregation, hard/host/TERM_PROGRAM protection, durable lock CRUD, target resolution, conservative sweep planning/execution, single-app `PlanQuit`/`ExecuteQuit`, and honest unsupported-platform diagnostics. |
+| `internal/cli` running surfaces | `ddup apps running` (alias `ps`/`open`, `--all`/`--locked`/`--unlocked`), `apps lock` (`pin`, `--current`, `--except`, offline bundle ID/.app path), `apps unlock` (`unpin`, `--all`, `-y`), `apps locks` (`pinned`), `apps sweep` and top-level `ddup sweep` (`-n`/`-y`/`--force`/`--except`/`--timeout`), and `apps quit` (`-n`/`-y`/`--force`/`--timeout`). All support global `--json` with no ANSI codes and accept an injectable `*running.Service` via `cli.Options`. |
+
 ## Dependency Direction
 
 `cmd/ddup` → `internal/cli` + `internal/tui`; `cmd/ddup-app` → the shared core
@@ -78,5 +86,8 @@ plus the embedded `web/` frontend. Both surfaces consume `internal/engine` +
   `internal/safety`.
 - `internal/monitor` depends only on `internal/store` (maintenance summary);
   `internal/awake` depends on the standard library alone.
+- `internal/running` depends on `internal/store` for durable app locks and uses
+  SLICE-1 shared protection/termination logic; `internal/cli` consumes it for
+  running-app commands.
 - `internal/safety` and `internal/store` are leaves: they never import higher
   layers, so no surface or descriptor can bypass guardrails, locking, or audit.

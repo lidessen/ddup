@@ -48,7 +48,11 @@ with disk usage and last-used timestamps.
 Running ` + "`ddup apps`" + ` with no subcommand lists installed software. Use
 ` + "`ddup apps info <target>`" + ` to inspect leftovers and ` + "`ddup apps uninstall [target...]`" + `
 (interactive in a terminal; pass -n/--dry-run to preview or -y/--yes to skip confirmation)
-to safely uninstall.`,
+to safely uninstall.
+
+Running-app care lives under ` + "`ddup apps running|lock|unlock|locks|sweep|quit`" + `:
+pin apps you want to keep open, then quit all unlocked Foreground apps in one
+shot with ` + "`ddup sweep`" + ` (or ` + "`ddup apps sweep`" + `).`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runAppsList(cmd, st, listFlags)
@@ -60,6 +64,12 @@ to safely uninstall.`,
 		newAppsListSubcommand(st),
 		newAppsInfoSubcommand(st),
 		newAppsUninstallSubcommand(st, "uninstall"),
+		newAppsRunningSubcommand(st),
+		newAppsLockSubcommand(st),
+		newAppsUnlockSubcommand(st),
+		newAppsLocksSubcommand(st),
+		newAppsSweepSubcommand(st),
+		newAppsQuitSubcommand(st),
 	)
 	return cmd
 }

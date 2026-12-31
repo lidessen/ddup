@@ -17,6 +17,7 @@ import (
 	"github.com/lidessen/ddup/internal/monitor"
 	"github.com/lidessen/ddup/internal/registry"
 	"github.com/lidessen/ddup/internal/registry/embedded"
+	"github.com/lidessen/ddup/internal/running"
 	"github.com/lidessen/ddup/internal/store"
 )
 
@@ -116,6 +117,9 @@ type Options struct {
 	Monitor *monitor.Monitor
 	// Awake overrides the awake manager constructed for the `awake` command.
 	Awake *awake.Manager
+	// Running overrides the running-app service constructed for app running,
+	// lock, unlock, locks, sweep, and quit commands (useful for side-effect-free tests).
+	Running *running.Service
 
 	// OS overrides runtime.GOOS for scanning and engine construction.
 	OS string
