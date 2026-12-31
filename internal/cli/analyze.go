@@ -218,4 +218,7 @@ func writeAnalyzeEntryLine(out io.Writer, e analyze.Entry, totalBytes int64, pal
 	} else {
 		writeLine(out, "  %s%s  %s  %s%s", sizeStr, pct, pal.Muted(fmt.Sprintf("%8d files", e.Files)), label, suffix)
 	}
+	if e.Hint != "" {
+		writeLine(out, "    %s", pal.Muted(e.Hint))
+	}
 }

@@ -3,9 +3,13 @@ package analyze_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/lidessen/ddup/internal/analyze"
 	"github.com/lidessen/ddup/internal/registry"
@@ -148,5 +152,178 @@ func TestAnalyzeOverviewAndCacheDirTag(t *testing.T) {
 	}
 	if !foundGoBuild {
 		t.Errorf("Go Build Cache missing from overview insights: %+v", rep.Insights)
+	}
+}
+
+const dockerDFFixture = `{"Type":"Images","TotalCount":"12","Active":"2","Size":"5.781GB","Reclaimable":"5.756GB (99%)"}
+{"Type":"Containers","TotalCount":"3","Active":"1","Size":"98.86MB","Reclaimable":"0B"}
+{"Type":"Local Volumes","TotalCount":"2","Active":"1","Size":"98.17GB","Reclaimable":"37.14GB (37%)"}
+{"Type":"Build Cache","TotalCount":"8","Active":"0","Size":"8.009GB","Reclaimable":"8.009GB"}`
+
+func TestAnalyzeOverviewAddsDockerSystemDFHintToContainerInsights(t *testing.T) {
+	home := t.TempDir()
+	writeSizedFile(t, filepath.Join(home, "Library", "Containers", "com.docker.docker", "Data", "disk.img"), 8*1024)
+	writeSizedFile(t, filepath.Join(home, "Library", "Group Containers", "ABCDE.dev.orbstack", "data", "disk.img"), 8*1024)
+
+	var calls int
+	var gotName string
+	var gotArgs []string
+	runner := analyze.CommandRunnerFunc(func(_ context.Context, name string, args ...string) ([]byte, error) {
+		calls++
+		gotName = name
+		gotArgs = append([]string(nil), args...)
+		return []byte(dockerDFFixture), nil
+	})
+
+	rep, err := analyze.AnalyzeOverview(context.Background(), analyze.Options{
+		HomeDir:       home,
+		CommandRunner: runner,
+	}, false)
+	if err != nil {
+		t.Fatalf("AnalyzeOverview: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("docker probe called %d times, want 1", calls)
+	}
+	if gotName != "docker" || !slices.Equal(gotArgs, []string{"system", "df", "--format", "{{json .}}"}) {
+		t.Fatalf("docker probe invocation = %s %v", gotName, gotArgs)
+	}
+
+	foundDocker, foundOrbstack := false, false
+	for _, ins := range rep.Insights {
+		switch ins.Name {
+		case "Docker Desktop Data":
+			foundDocker = true
+		case "OrbStack Data":
+			foundOrbstack = true
+		default:
+			continue
+		}
+		for _, want := range []string{
+			"docker system df:",
+			"Images (12 total, 2 active) 5.781GB, reclaimable 5.756GB (99%)",
+			"Containers (3 total, 1 active) 98.86MB, reclaimable 0B",
+			"Local Volumes (2 total, 1 active) 98.17GB, reclaimable 37.14GB (37%)",
+			"Build Cache (8 total, 0 active) 8.009GB, reclaimable 8.009GB",
+		} {
+			if !strings.Contains(ins.Hint, want) {
+				t.Errorf("%s hint missing %q: %q", ins.Name, want, ins.Hint)
+			}
+		}
+	}
+	if !foundDocker || !foundOrbstack {
+		t.Fatalf("expected both Docker Desktop Data and OrbStack Data insights, got %+v", rep.Insights)
+	}
+}
+
+func TestAnalyzeOverviewSkipsDockerProbeWithoutContainerInsight(t *testing.T) {
+	home := t.TempDir()
+	writeSizedFile(t, filepath.Join(home, "Library", "Caches", "go-build", "obj.a"), 8*1024)
+
+	var calls int
+	runner := analyze.CommandRunnerFunc(func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+		calls++
+		return []byte(dockerDFFixture), nil
+	})
+	rep, err := analyze.AnalyzeOverview(context.Background(), analyze.Options{
+		HomeDir:       home,
+		CommandRunner: runner,
+	}, false)
+	if err != nil {
+		t.Fatalf("AnalyzeOverview: %v", err)
+	}
+	if calls != 0 {
+		t.Fatalf("docker probe called %d times without container insight, want 0", calls)
+	}
+	for _, ins := range rep.Insights {
+		if ins.Hint != "" {
+			t.Errorf("unexpected hint on %s: %q", ins.Name, ins.Hint)
+		}
+	}
+}
+
+func TestAnalyzeOverviewDockerSummarySilentlyDegrades(t *testing.T) {
+	cases := []struct {
+		name   string
+		runner analyze.CommandRunner
+	}{
+		{
+			name: "not installed",
+			runner: analyze.CommandRunnerFunc(func(context.Context, string, ...string) ([]byte, error) {
+				return nil, errors.New("exec: docker: executable file not found in $PATH")
+			}),
+		},
+		{
+			name: "daemon unavailable",
+			runner: analyze.CommandRunnerFunc(func(context.Context, string, ...string) ([]byte, error) {
+				return nil, errors.New("Cannot connect to the Docker daemon")
+			}),
+		},
+		{
+			name: "empty output",
+			runner: analyze.CommandRunnerFunc(func(context.Context, string, ...string) ([]byte, error) {
+				return nil, nil
+			}),
+		},
+		{
+			name: "invalid output",
+			runner: analyze.CommandRunnerFunc(func(context.Context, string, ...string) ([]byte, error) {
+				return []byte("not-json\n"), nil
+			}),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			writeSizedFile(t, filepath.Join(home, "Library", "Group Containers", "ABCDE.dev.orbstack", "data", "disk.img"), 8*1024)
+
+			rep, err := analyze.AnalyzeOverview(context.Background(), analyze.Options{
+				HomeDir:       home,
+				CommandRunner: tc.runner,
+			}, false)
+			if err != nil {
+				t.Fatalf("AnalyzeOverview: %v", err)
+			}
+			found := false
+			for _, ins := range rep.Insights {
+				if ins.Name == "OrbStack Data" {
+					found = true
+					if ins.Hint != "" {
+						t.Errorf("expected silent degrade with empty hint, got %q", ins.Hint)
+					}
+				}
+			}
+			if !found {
+				t.Fatalf("OrbStack Data insight missing: %+v", rep.Insights)
+			}
+		})
+	}
+}
+
+func TestAnalyzeOverviewDockerSummaryTimeoutSilentlyDegrades(t *testing.T) {
+	home := t.TempDir()
+	writeSizedFile(t, filepath.Join(home, "Library", "Group Containers", "ABCDE.dev.orbstack", "data", "disk.img"), 8*1024)
+
+	runner := analyze.CommandRunnerFunc(func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	started := time.Now()
+	rep, err := analyze.AnalyzeOverview(context.Background(), analyze.Options{
+		HomeDir:       home,
+		Timeout:       150 * time.Millisecond,
+		CommandRunner: runner,
+	}, false)
+	if err != nil {
+		t.Fatalf("AnalyzeOverview: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("timeout did not bound docker summary: elapsed %s", elapsed)
+	}
+	for _, ins := range rep.Insights {
+		if ins.Name == "OrbStack Data" && ins.Hint != "" {
+			t.Errorf("expected empty hint after timeout, got %q", ins.Hint)
+		}
 	}
 }

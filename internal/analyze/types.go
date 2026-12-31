@@ -37,6 +37,7 @@ type Entry struct {
 	Cleanable      bool      `json:"cleanable,omitempty"`
 	ArtifactKind   string    `json:"artifact_kind,omitempty"`
 	MatchedEntries []string  `json:"matched_entries,omitempty"`
+	Hint           string    `json:"hint,omitempty"`
 	ModTime        time.Time `json:"mod_time,omitzero"`
 	Error          string    `json:"error,omitempty"`
 }
@@ -72,4 +73,7 @@ type Options struct {
 	Timeout         time.Duration
 	MaxWorkers      int
 	RegistryEntries []registry.Entry
+	// CommandRunner overrides the runner used for optional read-only helper
+	// probes (such as `docker system df`). Nil uses os/exec directly.
+	CommandRunner CommandRunner
 }

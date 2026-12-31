@@ -93,6 +93,29 @@ func TestAnalyzeOverviewJSON(t *testing.T) {
 	}
 }
 
+func TestWriteAnalyzeHumanRendersEntryHint(t *testing.T) {
+	var buf bytes.Buffer
+	rep := &analyze.Report{
+		Path:       "/tmp/home",
+		Overview:   true,
+		ScanStatus: analyze.StatusComplete,
+		Insights: []analyze.Entry{{
+			Name:    "OrbStack Data",
+			Path:    "/tmp/home/Library/Group Containers/ABCDE.dev.orbstack/data",
+			Size:    1024,
+			IsDir:   true,
+			Status:  analyze.StatusComplete,
+			Insight: true,
+			Hint:    "docker system df: Images 5.781GB, reclaimable 5.756GB (99%)",
+		}},
+	}
+	writeAnalyzeHuman(&buf, rep, cliPalette{}, "/tmp/home")
+	want := "docker system df: Images 5.781GB, reclaimable 5.756GB (99%)"
+	if !strings.Contains(buf.String(), want) {
+		t.Errorf("analyze human output missing hint %q:\n%s", want, buf.String())
+	}
+}
+
 func TestParseSizeFlagAndFormatBytes(t *testing.T) {
 	if got := formatBytes(1500000000); got != "1.50 GB" {
 		t.Errorf("formatBytes(1.5e9) = %q, want 1.50 GB", got)

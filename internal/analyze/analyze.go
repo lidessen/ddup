@@ -289,6 +289,14 @@ func AnalyzeOverview(ctx context.Context, opts Options, includeSystemRoots bool)
 	// Curated developer / AI / container / macOS insight hotspots.
 	insightTargets := buildInsightTargets(home)
 
+	var dockerHintCh chan string
+	if hasContainerRuntimeInsight(insightTargets) {
+		dockerHintCh = make(chan string, 1)
+		go func() {
+			dockerHintCh <- dockerDFSummary(ctx, opts.CommandRunner)
+		}()
+	}
+
 	sem := make(chan struct{}, opts.MaxWorkers)
 	var anyPartial atomic.Bool
 
@@ -319,6 +327,16 @@ func AnalyzeOverview(ctx context.Context, opts Options, includeSystemRoots bool)
 		}(i, t.name, t.path)
 	}
 	wg.Wait()
+
+	if dockerHintCh != nil {
+		if hint := <-dockerHintCh; hint != "" {
+			for i, t := range insightTargets {
+				if isContainerRuntimeInsightName(t.name) {
+					insightEntries[i].Hint = hint
+				}
+			}
+		}
+	}
 
 	var totalBytes, totalFiles int64
 	filteredTop := make([]Entry, 0, len(topEntries))
@@ -356,6 +374,19 @@ func AnalyzeOverview(ctx context.Context, opts Options, includeSystemRoots bool)
 type insightSpec struct {
 	name string
 	path string
+}
+
+func isContainerRuntimeInsightName(name string) bool {
+	return name == "Docker Desktop Data" || name == "OrbStack Data"
+}
+
+func hasContainerRuntimeInsight(specs []insightSpec) bool {
+	for _, spec := range specs {
+		if isContainerRuntimeInsightName(spec.name) {
+			return true
+		}
+	}
+	return false
 }
 
 func buildInsightTargets(home string) []insightSpec {

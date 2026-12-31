@@ -231,6 +231,9 @@ func (t *diskTab) detailCmd() tea.Cmd {
 		} else if e.ArtifactKind != "" {
 			lines = append(lines, "Hint:   cleanable "+e.ArtifactKind)
 		}
+		if e.Hint != "" {
+			lines = append(lines, "Hint:   "+e.Hint)
+		}
 		lines = append(lines, "")
 	}
 	if len(t.report.Insights) > 0 {
@@ -241,6 +244,9 @@ func (t *diskTab) detailCmd() tea.Cmd {
 				hint = " [" + strings.Join(ins.MatchedEntries, ",") + "]"
 			}
 			lines = append(lines, fmt.Sprintf("  %10s  %-24s %s%s", formatBytes(ins.Size), ins.Name, ins.Path, hint))
+			if ins.Hint != "" {
+				lines = append(lines, "    "+ins.Hint)
+			}
 		}
 	}
 	if len(t.report.LargeFiles) > 0 {
