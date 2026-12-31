@@ -26,7 +26,7 @@ entries:
           args: ["outdated", "--formula", "--json=v2"]
           timeout_seconds: 120
           parser: json
-          json_path: formulas
+          json_path: formulae
           name_field: name
           current_field: installed_versions
           latest_field: current_version
@@ -128,7 +128,7 @@ entries:
     platforms: [darwin, linux]
     tags: [rust, rustup, toolchain, upgrade]
     requires_fda: false
-    notes: Uses rustup check for read-only discovery before running rustup update.
+    notes: Uses rustup check for read-only discovery before running rustup update; rustup check exits 100 when updates are available.
     detect:
       binaries: [rustup]
     primitive:
@@ -139,8 +139,9 @@ entries:
           args: ["check"]
           timeout_seconds: 120
           parser: lines
-          pattern: '^(?P<name>\S+)\s+-\s+Update available'
+          pattern: '^(?P<name>\S+)\s+-\s+update available'
           name_field: name
+          allow_non_zero_exit: true
         run:
           command: rustup
           args: ["update"]
@@ -156,7 +157,7 @@ entries:
     platforms: [darwin, linux]
     tags: [bun, javascript, upgrade]
     requires_fda: false
-    notes: Uses bun outdated for read-only discovery before running bun update.
+    notes: Uses bun --version for read-only discovery before running bun upgrade; works without a package.json.
     detect:
       binaries: [bun]
     primitive:
@@ -164,16 +165,12 @@ entries:
       cmd:
         probe:
           command: bun
-          args: ["outdated"]
-          timeout_seconds: 120
-          parser: lines
-          pattern: '^(?P<name>\S+)\s+(?P<current>\S+)\s+(?P<latest>\S+)$'
-          name_field: name
-          current_field: current
-          latest_field: latest
+          args: ["--version"]
+          timeout_seconds: 30
+          parser: semver
         run:
           command: bun
-          args: ["update"]
+          args: ["upgrade"]
           timeout_seconds: 600
 
   - id: npm-global

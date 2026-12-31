@@ -94,11 +94,21 @@ func TestFSScanIncludeDirs(t *testing.T) {
 	derived := filepath.Join(home, "DerivedData")
 	projA := filepath.Join(derived, "ProjectA")
 	projB := filepath.Join(derived, "ProjectB")
+	projC := filepath.Join(derived, "ProjectC")
 	writeTestFile(t, filepath.Join(projA, "nested", "a.o"), "12345")
 	writeTestFile(t, filepath.Join(projB, "b.o"), "123456")
+	writeTestFile(t, filepath.Join(projC, "fresh.o"), "1234567")
 	old := now.Add(-30 * 24 * time.Hour)
+	recent := now.Add(-1 * 24 * time.Hour)
+	chtimes(t, filepath.Join(projA, "nested", "a.o"), old)
+	chtimes(t, filepath.Join(projA, "nested"), old)
 	chtimes(t, projA, old)
+	chtimes(t, filepath.Join(projB, "b.o"), old)
 	chtimes(t, projB, old)
+	// ProjectC itself and its subdirectory are old, but a freshly written file
+	// inside keeps the tree active and must exclude the directory.
+	chtimes(t, filepath.Join(projC, "fresh.o"), recent)
+	chtimes(t, projC, old)
 
 	entry := fsEntry("derived", "Derived", &registry.FSSpec{
 		Paths:       []string{"~/DerivedData"},
@@ -128,10 +138,49 @@ func TestFSScanIncludeDirs(t *testing.T) {
 	if !ok || b.Bytes != 6 {
 		t.Errorf("ProjectB = %+v ok=%v, want 6 bytes", b, ok)
 	}
+	if _, ok := byTarget[projC]; ok {
+		t.Errorf("ProjectC with a fresh nested file should not be matched: %+v", res.Items)
+	}
 	for _, it := range res.Items {
 		if strings.Contains(it.Target, "nested") {
 			t.Errorf("unexpected nested item %q", it.Target)
 		}
+	}
+}
+
+func TestFSScanGlobDirMinAgeUsesNewestTreeModTime(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	set, home, _ := newTestSet(t, withNow(now))
+	old := now.Add(-30 * 24 * time.Hour)
+	recent := now.Add(-1 * 24 * time.Hour)
+
+	staleTarget := filepath.Join(home, "workspaces", "stale", "target")
+	freshTarget := filepath.Join(home, "workspaces", "fresh", "target")
+	writeTestFile(t, filepath.Join(staleTarget, "debug", "app"), "stale")
+	writeTestFile(t, filepath.Join(freshTarget, "debug", "app"), "fresh")
+	chtimes(t, filepath.Join(staleTarget, "debug", "app"), old)
+	chtimes(t, filepath.Join(staleTarget, "debug"), old)
+	chtimes(t, staleTarget, old)
+	// Only the leaf file is recent; the target/ directory itself looks old.
+	chtimes(t, filepath.Join(freshTarget, "debug", "app"), recent)
+	chtimes(t, filepath.Join(freshTarget, "debug"), old)
+	chtimes(t, freshTarget, old)
+
+	entry := fsEntry("targets", "Targets", &registry.FSSpec{
+		Paths:       []string{"~/workspaces/*/target"},
+		IncludeDirs: true,
+		MinAgeDays:  7,
+		Action:      "trash",
+	})
+	res, err := set.fs.Scan(context.Background(), entry)
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if len(res.Items) != 1 || res.Items[0].Target != staleTarget {
+		t.Fatalf("items = %+v, want only %s", res.Items, staleTarget)
+	}
+	if res.Items[0].Bytes != 5 {
+		t.Errorf("stale target bytes = %d, want 5", res.Items[0].Bytes)
 	}
 }
 

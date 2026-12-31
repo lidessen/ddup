@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
@@ -137,6 +138,36 @@ func TestScanHumanOutput(t *testing.T) {
 		if !strings.Contains(res.stdout, want) {
 			t.Errorf("scan human output missing %q: %q", want, res.stdout)
 		}
+	}
+}
+
+func TestScanHumanDiagnosticsIncludeTarget(t *testing.T) {
+	out := scanOutput{
+		OS:           "darwin",
+		TotalEntries: 1,
+		Entries: []scanEntryOutput{{
+			ID:       "worktrees",
+			Name:     "Worktrees",
+			Kind:     string(registry.KindCleanup),
+			Category: "dev-tools",
+			Risk:     string(registry.RiskCaution),
+			Status:   engine.ScanStatusScanned,
+			Diagnostics: []diagnosticOutput{
+				{Level: "warn", Code: "worktree_blocked", Target: "/code/repo-a", Message: "uncommitted changes"},
+				{Level: "warn", Code: "worktree_blocked", Target: "/code/repo-b", Message: "uncommitted changes"},
+			},
+		}},
+	}
+	var buf bytes.Buffer
+	writeScanHuman(&buf, out, false, false, newCLIPalette(false), "")
+	text := buf.String()
+	for _, target := range []string{"/code/repo-a", "/code/repo-b"} {
+		if !strings.Contains(text, target) {
+			t.Errorf("diagnostic output missing target %q:\n%s", target, text)
+		}
+	}
+	if strings.Count(text, "worktree_blocked /code/repo-") != 2 {
+		t.Errorf("expected two distinguishable worktree_blocked diagnostics:\n%s", text)
 	}
 }
 

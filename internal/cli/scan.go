@@ -270,7 +270,11 @@ func writeScanHuman(out io.Writer, res scanOutput, showAll, verbose bool, pal cl
 				pal.Danger("["+e.Status+"]"), e.ID, pal.Muted("—"), e.Name, pal.Danger(e.Error))
 		}
 		for _, d := range e.Diagnostics {
-			writeLine(out, "      %s %s %s: %s", pal.Warn("!"), pal.DiagLevel(d.Level), d.Code, d.Message)
+			target := ""
+			if d.Target != "" {
+				target = " " + d.Target
+			}
+			writeLine(out, "      %s %s %s%s: %s", pal.Warn("!"), pal.DiagLevel(d.Level), d.Code, target, d.Message)
 		}
 	}
 	if hiddenSkipped > 0 || hiddenEmpty > 0 {

@@ -311,7 +311,8 @@ func TestBuiltinUpgradeSemantics(t *testing.T) {
 	requireCmd(t, brewF, "probe")
 	if brewF.Primitive.Cmd.Probe.Command != "brew" ||
 		!reflect.DeepEqual(brewF.Primitive.Cmd.Probe.Args, []string{"outdated", "--formula", "--json=v2"}) ||
-		brewF.Primitive.Cmd.Probe.Parser != "json" {
+		brewF.Primitive.Cmd.Probe.Parser != "json" ||
+		brewF.Primitive.Cmd.Probe.JSONPath != "formulae" {
 		t.Errorf("brew-formulae probe = %+v", brewF.Primitive.Cmd.Probe)
 	}
 	if brewF.Primitive.Cmd.Run.Command != "brew" ||
@@ -366,8 +367,8 @@ func TestBuiltinUpgradeSemantics(t *testing.T) {
 		allowNonZero  bool
 		wantProbeArgs []string
 	}{
-		{"rustup-toolchain", "rustup", "rustup", false, nil},
-		{"bun-cli", "bun", "bun", false, nil},
+		{"rustup-toolchain", "rustup", "rustup", true, []string{"check"}},
+		{"bun-cli", "bun", "bun", false, []string{"--version"}},
 		{"npm-global", "npm", "npm", true, []string{"outdated", "-g", "--json"}},
 		{"pnpm-global", "pnpm", "pnpm", true, []string{"outdated", "-g", "--format", "json"}},
 		{"uv-tools", "uv", "uv", false, nil},
@@ -404,6 +405,22 @@ func TestBuiltinUpgradeSemantics(t *testing.T) {
 				t.Error("probe parser is empty")
 			}
 		})
+	}
+
+	// rustup check reports available updates with a lowercase phrase and exits
+	// 100 when updates exist, so the probe must accept non-zero exits.
+	rustup := byID["rustup-toolchain"]
+	if got := rustup.Primitive.Cmd.Probe.Pattern; got != `^(?P<name>\S+)\s+-\s+update available` {
+		t.Errorf("rustup-toolchain probe pattern = %q", got)
+	}
+
+	// bun-cli probes the CLI version without requiring a package.json.
+	bun := byID["bun-cli"]
+	if bun.Primitive.Cmd.Probe.Parser != "semver" {
+		t.Errorf("bun-cli probe parser = %q, want semver", bun.Primitive.Cmd.Probe.Parser)
+	}
+	if !reflect.DeepEqual(bun.Primitive.Cmd.Run.Args, []string{"upgrade"}) {
+		t.Errorf("bun-cli run args = %v, want [upgrade]", bun.Primitive.Cmd.Run.Args)
 	}
 }
 

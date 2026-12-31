@@ -136,8 +136,8 @@ func (p *fsPrimitive) Scan(ctx context.Context, entry registry.Entry) (*ScanResu
 				addDiag(protectedDescendantDiagnostic(entry, expanded, root))
 				continue
 			}
-			size := p.dirSize(ctx, expanded, entry, addDiag)
-			p.recordItem(entry, spec, expanded, size, info.ModTime(), res, seen)
+			stats := p.dirStats(ctx, expanded, entry, addDiag)
+			p.recordItem(entry, spec, expanded, stats.size, stats.modTime(info.ModTime()), res, seen)
 			continue
 		}
 		if walkErr := p.walkRoot(ctx, entry, spec, expanded, cutoff, res, seen, addDiag); walkErr != nil {
@@ -202,16 +202,19 @@ func (p *fsPrimitive) considerGlobMatch(ctx context.Context, entry registry.Entr
 		return
 	}
 	size := info.Size()
+	modTime := info.ModTime()
 	if isDir {
-		size = p.dirSize(ctx, target, entry, addDiag)
+		stats := p.dirStats(ctx, target, entry, addDiag)
+		size = stats.size
+		modTime = stats.modTime(modTime)
 	}
 	if spec.MinSizeBytes > 0 && size < spec.MinSizeBytes {
 		return
 	}
-	if spec.MinAgeDays > 0 && info.ModTime().After(cutoff) {
+	if spec.MinAgeDays > 0 && modTime.After(cutoff) {
 		return
 	}
-	p.recordItem(entry, spec, target, size, info.ModTime(), res, seen)
+	p.recordItem(entry, spec, target, size, modTime, res, seen)
 }
 
 func (p *fsPrimitive) walkRoot(ctx context.Context, entry registry.Entry, spec *registry.FSSpec, root string, cutoff time.Time, res *ScanResult, seen map[string]struct{}, addDiag func(Diagnostic)) error {
@@ -288,12 +291,15 @@ func (p *fsPrimitive) walkRoot(ctx context.Context, entry registry.Entry, spec *
 			return nil
 		}
 		size := info.Size()
+		modTime := info.ModTime()
 		if isDir {
 			if root, protected := protectedDescendant(p.deps.Guard, current); protected {
 				addDiag(protectedDescendantDiagnostic(entry, current, root))
 				return filepath.SkipDir
 			}
-			size = p.dirSize(ctx, current, entry, addDiag)
+			stats := p.dirStats(ctx, current, entry, addDiag)
+			size = stats.size
+			modTime = stats.modTime(modTime)
 		}
 		if spec.MinSizeBytes > 0 && size < spec.MinSizeBytes {
 			if isDir {
@@ -301,13 +307,13 @@ func (p *fsPrimitive) walkRoot(ctx context.Context, entry registry.Entry, spec *
 			}
 			return nil
 		}
-		if spec.MinAgeDays > 0 && info.ModTime().After(cutoff) {
+		if spec.MinAgeDays > 0 && modTime.After(cutoff) {
 			if isDir {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		p.recordItem(entry, spec, current, size, info.ModTime(), res, seen)
+		p.recordItem(entry, spec, current, size, modTime, res, seen)
 		if isDir {
 			return filepath.SkipDir
 		}
@@ -405,10 +411,33 @@ func protectedDescendantDiagnostic(entry registry.Entry, dir, root string) Diagn
 	}
 }
 
-// dirSize computes the recursive byte size of root without following symlinks
-// out of the tree. Permission failures are reported as degraded diagnostics.
-func (p *fsPrimitive) dirSize(ctx context.Context, root string, entry registry.Entry, addDiag func(Diagnostic)) int64 {
-	var total int64
+// dirStats computes the recursive byte size of root and the newest modification
+// time anywhere in its tree without following symlinks out of the tree.
+// Permission failures are reported as degraded diagnostics.
+type dirStats struct {
+	size   int64
+	newest time.Time
+}
+
+// modTime returns the newest observed modification time, falling back to
+// fallback when the tree could not be inspected.
+func (s dirStats) modTime(fallback time.Time) time.Time {
+	if s.newest.IsZero() {
+		return fallback
+	}
+	return s.newest
+}
+
+func (p *fsPrimitive) dirStats(ctx context.Context, root string, entry registry.Entry, addDiag func(Diagnostic)) dirStats {
+	var stats dirStats
+	track := func(t time.Time) {
+		if stats.newest.IsZero() || t.After(stats.newest) {
+			stats.newest = t
+		}
+	}
+	if info, err := os.Lstat(root); err == nil {
+		track(info.ModTime())
+	}
 	_ = filepath.WalkDir(root, func(current string, d fs.DirEntry, err error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -422,9 +451,6 @@ func (p *fsPrimitive) dirSize(ctx context.Context, root string, entry registry.E
 			}
 			return nil
 		}
-		if d.IsDir() {
-			return nil
-		}
 		info, infoErr := d.Info()
 		if infoErr != nil {
 			if isPermissionErr(infoErr) {
@@ -432,12 +458,22 @@ func (p *fsPrimitive) dirSize(ctx context.Context, root string, entry registry.E
 			}
 			return nil
 		}
+		track(info.ModTime())
+		if d.IsDir() {
+			return nil
+		}
 		if info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
-			total += info.Size()
+			stats.size += info.Size()
 		}
 		return nil
 	})
-	return total
+	return stats
+}
+
+// dirSize computes the recursive byte size of root without following symlinks
+// out of the tree. Permission failures are reported as degraded diagnostics.
+func (p *fsPrimitive) dirSize(ctx context.Context, root string, entry registry.Entry, addDiag func(Diagnostic)) int64 {
+	return p.dirStats(ctx, root, entry, addDiag).size
 }
 
 // Execute trashes or permanently removes the selected filesystem targets.

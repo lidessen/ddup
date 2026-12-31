@@ -161,7 +161,7 @@ func TestGetRegistryBuiltins(t *testing.T) {
 	if !ok {
 		t.Fatalf("brew-formulae probe spec = %#v", brew.Primitive.Spec["probe"])
 	}
-	if probe["command"] != "brew" || probe["jsonPath"] != "formulas" {
+	if probe["command"] != "brew" || probe["jsonPath"] != "formulae" {
 		t.Fatalf("brew-formulae probe = %#v", probe)
 	}
 	run, ok := brew.Primitive.Spec["run"].(map[string]any)
