@@ -20,7 +20,6 @@ Authoritative docs:
 ```bash
 go build ./...
 go vet ./...
-go test -race ./...
 go test ./internal/registry ./internal/config ./internal/safety ./internal/store
 ```
 
@@ -41,9 +40,20 @@ Do not implement M2+ packages ahead of their milestone; reserve names in
 `internal/store` stay leaf packages so no surface or descriptor can bypass
 them.
 
-## Testing Approach
+## Testing & Verification
 
-Deterministic unit tests per package using `t.TempDir()` and injectable
-paths/clocks. Run `go vet ./...`, `go test -race ./...`, and `go build ./...`
-before committing. Platform is macOS-first; tests must not depend on real
-user directories.
+Follow `/Users/lidessen/workspaces/standards/testing.md` (three orthogonal layers:
+minimal deterministic guardrails × broadened multi-model/multi-family review ×
+real-surface acceptance; no coverage targets). Repo landing points:
+
+- Guard hard invariants at real boundaries: path safety, zero-side-effect dry-run,
+  cleanup/upgrade engine transactions, graceful-exit audit.
+- Never scrape headless HTML/CSS/copy for UI acceptance; trim `web/src/views.test.ts`
+  when touched. Group tests by long-lived domain, not milestone/PR (`m3_test.go`
+  folds into its domain package on touch).
+- T0: local compile + narrowest single test. T1: `go vet ./...` + affected-package
+  `go test`; `-race` only on touched concurrent/stateful paths (`engine`/`awake`
+  and upstream callers). Respect Go test cache; no habitual `-count=1` (only flaky
+  or external-binary/fixture cache blind spots); docs/comments-only changes run zero tests.
+- T2/T3: reuse a valid same-tree T1 receipt without rerunning unchanged suites.
+  T4 (CI/release/cross-core): full `go test -race ./...` + real desktop/TUI/install acceptance.
