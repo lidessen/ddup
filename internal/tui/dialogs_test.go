@@ -626,3 +626,20 @@ func TestDrawBoxBoundsAndFormatting(t *testing.T) {
 		t.Fatalf("contentRect = %v, %v", area, ok)
 	}
 }
+
+func TestConfirmContentDisclosesPermanentDeletionWithoutDestructiveWarning(t *testing.T) {
+	plan := samplePlan(false)
+	plan.Entries[0].Risk = safety.RiskCaution
+	plan.Entries[0].DeletionMode = safety.DeletionPermanent
+	content := buildConfirmContent(plan, true)
+	summary := strings.Join(content.summary, "\n")
+	if !strings.Contains(summary, "Deletion mode: Permanent") {
+		t.Fatalf("permanent deletion mode not disclosed:\n%s", summary)
+	}
+	if len(content.warning) != 0 {
+		t.Fatalf("caution-only plan showed destructive warning: %v", content.warning)
+	}
+	if body := strings.Join(content.body, "\n"); !strings.Contains(body, "[caution] cache") {
+		t.Fatalf("caution risk badge missing:\n%s", body)
+	}
+}

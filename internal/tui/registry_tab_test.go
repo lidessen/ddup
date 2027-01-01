@@ -6,6 +6,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/lidessen/ddup/internal/config"
 	"github.com/lidessen/ddup/internal/registry"
 )
 
@@ -202,4 +203,66 @@ func TestRegistryTabFuzzySearch(t *testing.T) {
 	if tab.searchStr != "" || len(tab.filtered()) != 5 {
 		t.Fatalf("esc did not clear registry search: str=%q len=%d", tab.searchStr, len(tab.filtered()))
 	}
+}
+
+func TestRegistryTabDiagnosticsReflectConfigHealth(t *testing.T) {
+	disabled := false
+	cfg := config.DefaultConfig()
+	cfg.Overrides = map[string]registry.Override{"cache": {Enabled: &disabled}}
+	m := newTestModel(t, Options{
+		Config:       cfg,
+		ConfigPath:   "/tmp/config.yaml",
+		ConfigExists: true,
+		Entries:      sampleEntries(),
+	})
+	press(m, "4")
+	valid := m.tabs[tabRegistry].(*registryTab).diagnostics
+	if valid.status() != "OK" || len(valid.Warnings) != 0 || len(valid.Errors) != 0 {
+		t.Fatalf("valid config diagnostics = %+v", valid)
+	}
+	if valid.ValidEntries != 5 || valid.BuiltinEntries != 3 || valid.CustomEntries != 2 ||
+		valid.OverrideCount != 1 || !valid.ConfigValid || valid.ConfigLabel != "/tmp/config.yaml" {
+		t.Fatalf("valid config diagnostics fields = %+v", valid)
+	}
+	if view := plainView(m); !strings.Contains(view, "VALIDATION DIAGNOSTICS: OK") {
+		t.Fatalf("diagnostics status not rendered:\n%s", view)
+	}
+
+	// Invalid config reports explicit errors.
+	bad := config.DefaultConfig()
+	bad.Safety.MaxConcurrency = 0
+	m2 := newTestModel(t, Options{
+		Config:       bad,
+		ConfigPath:   "/tmp/bad.yaml",
+		ConfigExists: true,
+		Entries:      sampleEntries(),
+	})
+	press(m2, "4")
+	invalid := m2.tabs[tabRegistry].(*registryTab).diagnostics
+	if invalid.status() != "FAILED" || invalid.ConfigValid {
+		t.Fatalf("invalid config diagnostics = %+v", invalid)
+	}
+	if len(invalid.Errors) == 0 || !strings.Contains(strings.Join(invalid.Errors, "\n"), "max_concurrency") {
+		t.Fatalf("invalid config errors = %v", invalid.Errors)
+	}
+
+	// A missing config file and an unmatched override surface warnings.
+	missing := config.DefaultConfig()
+	missing.Overrides = map[string]registry.Override{"ghost-entry": {Enabled: &disabled}}
+	m3 := newTestModel(t, Options{
+		Config:       missing,
+		ConfigPath:   "/tmp/missing.yaml",
+		ConfigExists: false,
+		Entries:      sampleEntries(),
+	})
+	press(m3, "4")
+	warnings := m3.tabs[tabRegistry].(*registryTab).diagnostics
+	if warnings.status() != "ATTENTION" || warnings.ConfigValid {
+		t.Fatalf("missing config diagnostics = %+v", warnings)
+	}
+	joined := strings.Join(warnings.Warnings, "\n")
+	if !strings.Contains(joined, "missing: /tmp/missing.yaml") || !strings.Contains(joined, "ghost-entry") {
+		t.Fatalf("missing config warnings = %v", warnings.Warnings)
+	}
+	assertViewFits(t, m3)
 }

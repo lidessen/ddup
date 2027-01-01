@@ -11,6 +11,7 @@ import (
 
 	"github.com/lidessen/ddup/internal/awake"
 	"github.com/lidessen/ddup/internal/config"
+	"github.com/lidessen/ddup/internal/engine"
 	"github.com/lidessen/ddup/internal/monitor"
 )
 
@@ -309,4 +310,208 @@ func TestOverviewTwoColumnCardsOnWideTerminal(t *testing.T) {
 		t.Errorf("expected 2 symmetrical card rows with paired bottom borders, got %d:\n%s", bottomLines, view)
 	}
 	assertViewFits(t, m)
+}
+
+func TestOverviewTopProcessesStates(t *testing.T) {
+	snap := testSnapshot()
+	snap.TopProcesses = monitor.ProcessStats{
+		Limit:  2,
+		Status: monitor.StatusAvailable,
+		ByCPU: []monitor.ProcessInfo{
+			{PID: 101, Name: "Safari", CPUPercent: 12.5, MemoryBytes: 512 << 20},
+		},
+		ByMemory: []monitor.ProcessInfo{
+			{PID: 202, Name: "Xcode", CPUPercent: 4.0, MemoryBytes: 2 << 30},
+		},
+	}
+	mon := &fakeMonitor{sampleFn: func(context.Context) (monitor.Snapshot, error) { return snap, nil }}
+	m := newTestModel(t, Options{Entries: sampleEntries(), Monitor: mon})
+	pump(t, m, m.Init())
+	view := plainView(m)
+	for _, want := range []string{"Safari", "Xcode", "512 MB", "2.0 GB"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("top processes missing %q:\n%s", want, view)
+		}
+	}
+
+	// Unavailable capability surfaces its diagnostic instead of stale samples.
+	snap.TopProcesses = monitor.ProcessStats{
+		Status:     monitor.StatusUnavailable,
+		Diagnostic: "ps failed",
+	}
+	mon.sampleFn = func(context.Context) (monitor.Snapshot, error) { return snap, nil }
+	pump(t, m, press(m, "r"))
+	view = plainView(m)
+	if !strings.Contains(view, "ps failed") {
+		t.Fatalf("unavailable top processes diagnostic missing:\n%s", view)
+	}
+	if strings.Contains(view, "Safari") || strings.Contains(view, "Xcode") {
+		t.Fatalf("unavailable top processes showed stale samples:\n%s", view)
+	}
+
+	// An available but empty sample degrades without fabricating processes.
+	snap.TopProcesses = monitor.ProcessStats{Status: monitor.StatusAvailable}
+	mon.sampleFn = func(context.Context) (monitor.Snapshot, error) { return snap, nil }
+	pump(t, m, press(m, "r"))
+	view = plainView(m)
+	if strings.Contains(view, "Safari") || strings.Contains(view, "Xcode") {
+		t.Fatalf("empty top processes showed stale samples:\n%s", view)
+	}
+}
+
+func runBatchMessages(t *testing.T, cmd tea.Cmd) []tea.Msg {
+	t.Helper()
+	if cmd == nil {
+		return nil
+	}
+	msg := cmd()
+	if msg == nil {
+		return nil
+	}
+	batch, ok := msg.(tea.BatchMsg)
+	if !ok {
+		return []tea.Msg{msg}
+	}
+	var out []tea.Msg
+	for _, c := range batch {
+		if c == nil {
+			continue
+		}
+		done := make(chan tea.Msg, 1)
+		go func(c tea.Cmd) { done <- c() }(c)
+		select {
+		case m := <-done:
+			if m != nil {
+				out = append(out, m)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("batch command timed out")
+		}
+	}
+	return out
+}
+
+func TestOverviewPeriodicTelemetryTick(t *testing.T) {
+	oldInterval := overviewTickInterval
+	overviewTickInterval = 5 * time.Millisecond
+	t.Cleanup(func() { overviewTickInterval = oldInterval })
+
+	mon := &fakeMonitor{sampleFn: func(context.Context) (monitor.Snapshot, error) {
+		return testSnapshot(), nil
+	}}
+	m := newTestModel(t, Options{Entries: sampleEntries(), Monitor: mon})
+	pump(t, m, m.Init())
+	if mon.callCount() != 1 {
+		t.Fatalf("monitor calls after init = %d, want 1", mon.callCount())
+	}
+	if !m.overviewTickScheduled || m.overviewTickGen == 0 {
+		t.Fatalf("overview tick not scheduled: scheduled=%v gen=%d", m.overviewTickScheduled, m.overviewTickGen)
+	}
+
+	gen := m.overviewTickGen
+	cmd := send(m, overviewTickMsg{gen: gen})
+	if cmd == nil {
+		t.Fatal("overview tick returned nil command")
+	}
+	if mon.callCount() != 1 {
+		t.Fatalf("Update(tick) performed blocking telemetry IO: calls=%d", mon.callCount())
+	}
+	msgs := runBatchMessages(t, cmd)
+	var sampleMsg tea.Msg
+	var gotTick bool
+	for _, msg := range msgs {
+		switch msg.(type) {
+		case overviewSampleMsg:
+			sampleMsg = msg
+		case overviewTickMsg:
+			gotTick = true
+		}
+	}
+	if sampleMsg == nil || !gotTick {
+		t.Fatalf("tick batch did not return sample+next tick: %#v", msgs)
+	}
+	m.Update(sampleMsg)
+	if mon.callCount() != 2 {
+		t.Fatalf("monitor calls after tick sample = %d, want 2", mon.callCount())
+	}
+
+	// Stale ticks are ignored once the user leaves Overview.
+	press(m, "2")
+	before := mon.callCount()
+	if cmd := send(m, overviewTickMsg{gen: m.overviewTickGen}); cmd != nil {
+		t.Fatalf("tick off Overview returned a command: %T", cmd())
+	}
+	if mon.callCount() != before {
+		t.Fatalf("tick off Overview sampled telemetry: %d -> %d", before, mon.callCount())
+	}
+
+	// Quitting stops the tick loop.
+	press(m, "1")
+	if cmd := press(m, "q"); cmd == nil {
+		t.Fatal("q returned nil command")
+	}
+	if m.overviewTickScheduled {
+		t.Fatal("tick still scheduled after quit")
+	}
+	if cmd := send(m, overviewTickMsg{gen: m.overviewTickGen}); cmd != nil {
+		t.Fatal("tick after quit returned a command")
+	}
+}
+
+func TestOverviewFreshScanHotkey(t *testing.T) {
+	entries := sampleEntries()
+	eng := &fakeEngine{}
+	eng.scanFn = func(_ context.Context, req engine.ScanRequest) (*engine.ScanReport, error) {
+		return &engine.ScanReport{
+			OS:         "darwin",
+			Entries:    make([]engine.EntryScan, len(entries)),
+			TotalItems: 4,
+			TotalBytes: 2048,
+		}, nil
+	}
+	m := newTestModel(t, Options{Entries: entries, Engine: eng})
+	ov := m.tabs[tabOverview].(*overviewTab)
+
+	cmd := press(m, "s")
+	if cmd == nil {
+		t.Fatal("s returned nil scan command")
+	}
+	if !ov.scanning {
+		t.Fatal("overview not marked scanning")
+	}
+	if len(eng.scans()) != 0 {
+		t.Fatalf("scan ran synchronously inside Update: %d", len(eng.scans()))
+	}
+
+	msg := cmd()
+	if _, ok := msg.(overviewScanResultMsg); !ok {
+		t.Fatalf("scan command returned %T", msg)
+	}
+	send(m, msg)
+	scans := eng.scans()
+	if len(scans) != 1 {
+		t.Fatalf("scan calls = %d, want 1", len(scans))
+	}
+	if scans[0].Kind != "" || !scans[0].IncludeDisabled || scans[0].UseCache {
+		t.Fatalf("overview scan request = %+v, want all kinds fresh scan", scans[0])
+	}
+	if ov.scanning {
+		t.Fatal("overview still scanning after result")
+	}
+	if ov.scanReport == nil || ov.scanReport.TotalItems != 4 || ov.scanReport.TotalBytes != 2048 {
+		t.Fatalf("overview scan report = %+v", ov.scanReport)
+	}
+	if ov.scanErr != nil {
+		t.Fatalf("overview scan error = %v", ov.scanErr)
+	}
+
+	// Scan failures are retained in state for the SCAN section.
+	scanErr := errors.New("scan boom")
+	eng.scanFn = func(context.Context, engine.ScanRequest) (*engine.ScanReport, error) {
+		return nil, scanErr
+	}
+	pump(t, m, press(m, "s"))
+	if ov.scanning || !errors.Is(ov.scanErr, scanErr) {
+		t.Fatalf("overview scan failure state: scanning=%v err=%v", ov.scanning, ov.scanErr)
+	}
 }

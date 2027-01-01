@@ -12,7 +12,9 @@ import (
 )
 
 func TestDiskTabLazyScanAndDrillDown(t *testing.T) {
-	home := t.TempDir()
+	// Keep the fixture home under a /T/ path so macOS overview scans stay
+	// isolated from real /Applications regardless of the host TMPDIR.
+	home := filepath.Join(t.TempDir(), "T", "home")
 	sub := filepath.Join(home, "big-folder")
 	if err := os.MkdirAll(sub, 0o755); err != nil {
 		t.Fatal(err)

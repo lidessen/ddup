@@ -765,3 +765,329 @@ func TestMutationNarrowViewFits(t *testing.T) {
 	plainView(m)
 	assertViewFits(t, m)
 }
+
+func visibleEntryIDs(tab *mutationTab) string {
+	entries := tab.visibleEntries()
+	ids := make([]string, len(entries))
+	for i, e := range entries {
+		ids[i] = e.ID
+	}
+	return strings.Join(ids, ",")
+}
+
+func TestCleanupCategoryFilterAndFuzzySearch(t *testing.T) {
+	eng := &fakeEngine{scanFn: func(context.Context, engine.ScanRequest) (*engine.ScanReport, error) {
+		return sampleScanReport(), nil
+	}}
+	m := newTestModel(t, Options{Entries: sampleEntries(), Engine: eng})
+	press(m, "2")
+	tab := cleanupTab(m)
+
+	if tab.currentCategory() != "all" || visibleEntryIDs(tab) != "big,cache,logs" {
+		t.Fatalf("initial filter = %q visible=%q", tab.currentCategory(), visibleEntryIDs(tab))
+	}
+
+	// 'c' cycles all -> dev -> system -> all.
+	press(m, "c")
+	if tab.currentCategory() != "dev" || visibleEntryIDs(tab) != "cache" {
+		t.Fatalf("dev filter = %q visible=%q", tab.currentCategory(), visibleEntryIDs(tab))
+	}
+	press(m, "c")
+	if tab.currentCategory() != "system" || visibleEntryIDs(tab) != "big,logs" {
+		t.Fatalf("system filter = %q visible=%q", tab.currentCategory(), visibleEntryIDs(tab))
+	}
+	press(m, "c")
+	if tab.currentCategory() != "all" || visibleEntryIDs(tab) != "big,cache,logs" {
+		t.Fatalf("wrapped filter = %q visible=%q", tab.currentCategory(), visibleEntryIDs(tab))
+	}
+
+	// '/' enters fuzzy search: single-letter hotkeys type instead of firing.
+	scansBefore := len(eng.scans())
+	press(m, "/")
+	if !tab.searchActive {
+		t.Fatal("/ did not enter search mode")
+	}
+	press(m, "r")
+	if len(eng.scans()) != scansBefore {
+		t.Fatal("r hotkey triggered a scan while typing a search query")
+	}
+	if tab.searchQuery != "r" {
+		t.Fatalf("search query = %q, want r", tab.searchQuery)
+	}
+	press(m, "backspace")
+	if tab.searchQuery != "" {
+		t.Fatalf("backspace did not edit query: %q", tab.searchQuery)
+	}
+	for _, ch := range []string{"o", "l", "d"} {
+		press(m, ch)
+	}
+	if tab.searchQuery != "old" || visibleEntryIDs(tab) != "logs" {
+		t.Fatalf("query=%q visible=%q, want old/logs", tab.searchQuery, visibleEntryIDs(tab))
+	}
+
+	// Backspace immediately updates the visible list: a non-matching suffix
+	// empties it and removing the suffix restores the match.
+	press(m, "z")
+	if tab.searchQuery != "oldz" || len(tab.visibleEntries()) != 0 {
+		t.Fatalf("query=%q visible=%d, want oldz/0", tab.searchQuery, len(tab.visibleEntries()))
+	}
+	press(m, "backspace")
+	if tab.searchQuery != "old" || visibleEntryIDs(tab) != "logs" {
+		t.Fatalf("after backspace query=%q visible=%q", tab.searchQuery, visibleEntryIDs(tab))
+	}
+
+	// Esc exits and clears the search query, restoring all entries.
+	press(m, "esc")
+	if tab.searchActive || tab.searchQuery != "" || visibleEntryIDs(tab) != "big,cache,logs" {
+		t.Fatalf("esc search state: active=%v query=%q visible=%q", tab.searchActive, tab.searchQuery, visibleEntryIDs(tab))
+	}
+
+	// Fuzzy subsequence matching works across name fields ("usr" -> User Caches).
+	press(m, "/")
+	for _, ch := range []string{"u", "s", "r"} {
+		press(m, ch)
+	}
+	if visibleEntryIDs(tab) != "cache" {
+		t.Fatalf("fuzzy subsequence visible = %q, want cache", visibleEntryIDs(tab))
+	}
+	// Enter leaves search input mode but keeps the active filter.
+	press(m, "enter")
+	if tab.searchActive || tab.searchQuery != "usr" || visibleEntryIDs(tab) != "cache" {
+		t.Fatalf("enter search state: active=%v query=%q visible=%q", tab.searchActive, tab.searchQuery, visibleEntryIDs(tab))
+	}
+	press(m, "esc")
+	if tab.searchQuery != "" || visibleEntryIDs(tab) != "big,cache,logs" {
+		t.Fatalf("esc did not clear retained query: %q visible=%q", tab.searchQuery, visibleEntryIDs(tab))
+	}
+}
+
+func TestCleanupSearchCapturesGlobalHotkeys(t *testing.T) {
+	m := newTestModel(t, Options{Entries: sampleEntries()})
+	press(m, "2")
+	press(m, "/")
+	for _, key := range []string{"q", "1", "a", "c", "r"} {
+		if cmd := press(m, key); cmd != nil {
+			t.Fatalf("key %q in search mode returned a command", key)
+		}
+	}
+	tab := cleanupTab(m)
+	if m.activeTab != tabCleanup {
+		t.Fatalf("active tab changed while typing search: %v", m.activeTab)
+	}
+	if tab.searchQuery != "q1acr" {
+		t.Fatalf("search query = %q, want q1acr", tab.searchQuery)
+	}
+}
+
+func TestUpgradesGroupClassificationAndOrdering(t *testing.T) {
+	entries := []registry.Entry{
+		{ID: "npm-global", Name: "npm Global", Kind: registry.KindUpgrade, Category: "package-managers", Risk: registry.RiskCaution, EnabledByDefault: true, Tags: []string{"npm", "node"}, Primitive: registry.PrimitiveSpec{Type: registry.PrimitiveCmd}},
+		{ID: "mas-apps", Name: "Mac App Store", Kind: registry.KindUpgrade, Category: "app-updates", Risk: registry.RiskCaution, EnabledByDefault: true, Tags: []string{"mas"}, Primitive: registry.PrimitiveSpec{Type: registry.PrimitiveCmd}},
+		{ID: "claude-cli", Name: "Claude Code CLI", Kind: registry.KindUpgrade, Category: "toolchains", Risk: registry.RiskCaution, EnabledByDefault: true, Tags: []string{"claude", "cli"}, Primitive: registry.PrimitiveSpec{Type: registry.PrimitiveCmd}},
+		{ID: "brew-casks", Name: "Homebrew Casks", Kind: registry.KindUpgrade, Category: "package-managers", Risk: registry.RiskCaution, EnabledByDefault: true, Tags: []string{"brew", "casks"}, Primitive: registry.PrimitiveSpec{Type: registry.PrimitiveCmd}},
+		{ID: "macos-sparkle-apps", Name: "macOS Sparkle Apps", Kind: registry.KindUpgrade, Category: "app-updates", Risk: registry.RiskCaution, EnabledByDefault: true, Tags: []string{"apps", "sparkle"}, Primitive: registry.PrimitiveSpec{Type: registry.PrimitiveAppBundle}},
+		{ID: "brew-formulae", Name: "Homebrew Formulae", Kind: registry.KindUpgrade, Category: "package-managers", Risk: registry.RiskCaution, EnabledByDefault: true, Tags: []string{"brew", "formulae"}, Primitive: registry.PrimitiveSpec{Type: registry.PrimitiveCmd}},
+	}
+	m := newTestModel(t, Options{Entries: entries})
+	press(m, "3")
+	tab := upgradesTab(m)
+
+	want := "brew-casks,brew-formulae,macos-sparkle-apps,mas-apps,claude-cli,npm-global"
+	if got := visibleEntryIDs(tab); got != want {
+		t.Fatalf("upgrade group order = %q, want %q", got, want)
+	}
+	rows := tab.displayRows()
+	if len(rows) != 9 {
+		t.Fatalf("display rows = %d, want 9", len(rows))
+	}
+	for _, headerIdx := range []int{0, 3, 6} {
+		if !rows[headerIdx].isHeader {
+			t.Fatalf("row %d = %+v, want group header", headerIdx, rows[headerIdx])
+		}
+	}
+	var rowIDs []string
+	for _, row := range rows {
+		if !row.isHeader {
+			rowIDs = append(rowIDs, row.entry.ID)
+		}
+	}
+	if got := strings.Join(rowIDs, ","); got != want {
+		t.Fatalf("display row entries = %q, want %q", got, want)
+	}
+}
+
+func TestUpgradesSelectionInlineVersionsAndDetails(t *testing.T) {
+	entries := []registry.Entry{
+		{ID: "brew-formulae", Name: "Homebrew Formulae", Kind: registry.KindUpgrade, Category: "package-managers", Risk: registry.RiskCaution, EnabledByDefault: true, Tags: []string{"brew", "formulae", "upgrade"}, Primitive: registry.PrimitiveSpec{Type: registry.PrimitiveCmd}},
+		{ID: "macos-sparkle-apps", Name: "macOS Sparkle Apps", Kind: registry.KindUpgrade, Category: "app-updates", Risk: registry.RiskCaution, EnabledByDefault: true, Tags: []string{"apps", "sparkle"}, Primitive: registry.PrimitiveSpec{Type: registry.PrimitiveAppBundle}},
+		{ID: "npm-global", Name: "npm Global", Kind: registry.KindUpgrade, Category: "package-managers", Risk: registry.RiskCaution, EnabledByDefault: true, Tags: []string{"npm", "node", "global"}, Primitive: registry.PrimitiveSpec{Type: registry.PrimitiveCmd}},
+		{ID: "idle-tool", Name: "Idle Tool", Kind: registry.KindUpgrade, Category: "toolchains", Risk: registry.RiskCaution, EnabledByDefault: true, Tags: []string{"idle"}, Primitive: registry.PrimitiveSpec{Type: registry.PrimitiveCmd}},
+	}
+	report := &engine.ScanReport{OS: "darwin"}
+	addScan := func(e registry.Entry, status string, item *primitives.Item) {
+		es := engine.EntryScan{Entry: e, Status: status}
+		if item != nil {
+			es.Result = &primitives.ScanResult{EntryID: e.ID, Items: []primitives.Item{*item}, TotalBytes: item.Bytes}
+			report.TotalItems++
+			report.TotalBytes += item.Bytes
+		}
+		report.Entries = append(report.Entries, es)
+	}
+	addScan(entries[0], engine.ScanStatusScanned, &primitives.Item{ID: "p1", Target: "brew", Kind: registry.KindUpgrade, Bytes: 1024, CurrentVersion: "1.2.3", LatestVersion: "1.3.0"})
+	addScan(entries[1], engine.ScanStatusScanned, &primitives.Item{ID: "p2", Target: "app", Kind: registry.KindUpgrade, Bytes: 2048, CurrentVersion: "2.0", LatestVersion: "2.1"})
+	addScan(entries[2], engine.ScanStatusScanned, &primitives.Item{ID: "p3", Target: "npm", Kind: registry.KindUpgrade, Bytes: 512, CurrentVersion: "3.0", LatestVersion: "4.0"})
+	addScan(entries[3], engine.ScanStatusSkipped, nil)
+
+	eng := &fakeEngine{scanFn: func(context.Context, engine.ScanRequest) (*engine.ScanReport, error) {
+		return report, nil
+	}}
+	m := newTestModel(t, Options{Entries: entries, Engine: eng})
+	press(m, "3")
+	tab := upgradesTab(m)
+	pump(t, m, press(m, "r"))
+	view := plainView(m)
+	for _, want := range []string{"1.2.3 → 1.3.0", "2.0 → 2.1", "3.0 → 4.0"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("upgrade row missing inline version %q:\n%s", want, view)
+		}
+	}
+
+	// Space toggles the cursor's selection.
+	if !tab.selected["brew-formulae"] {
+		t.Fatalf("initial selection = %+v", tab.selected)
+	}
+	press(m, "space")
+	if tab.selected["brew-formulae"] {
+		t.Fatalf("space did not deselect cursor upgrade: %+v", tab.selected)
+	}
+
+	// 'a' selects only available upgrades (scanned entries with items).
+	press(m, "a")
+	if !tab.selected["brew-formulae"] || !tab.selected["macos-sparkle-apps"] || !tab.selected["npm-global"] {
+		t.Fatalf("a did not select available upgrades: %+v", tab.selected)
+	}
+	if tab.selected["idle-tool"] {
+		t.Fatalf("a selected an unavailable upgrade: %+v", tab.selected)
+	}
+
+	// 'd' and 'i' open the detail modal for the cursor entry.
+	cmd := press(m, "d")
+	if cmd == nil {
+		t.Fatal("d returned nil command")
+	}
+	msg, ok := cmd().(detailRequestMsg)
+	if !ok || !strings.Contains(msg.title, "brew-formulae") {
+		t.Fatalf("d detail = %#v", msg)
+	}
+	send(m, msg)
+	if m.dialog == nil {
+		t.Fatal("detail dialog not opened")
+	}
+	press(m, "esc")
+	cmd = press(m, "i")
+	if cmd == nil {
+		t.Fatal("i returned nil command")
+	}
+	if msg, ok := cmd().(detailRequestMsg); !ok || !strings.Contains(msg.title, "brew-formulae") {
+		t.Fatalf("i detail = %#v", msg)
+	}
+}
+
+func TestUpgradesEnterConfirmGateAndStreamedExecution(t *testing.T) {
+	entries := []registry.Entry{
+		{ID: "brew-formulae", Name: "Homebrew Formulae", Kind: registry.KindUpgrade, Category: "package-managers", Risk: registry.RiskCaution, EnabledByDefault: true, Tags: []string{"brew", "formulae"}, Primitive: registry.PrimitiveSpec{Type: registry.PrimitiveCmd}},
+	}
+	scan := &engine.ScanReport{
+		OS: "darwin",
+		Entries: []engine.EntryScan{{
+			Entry:  entries[0],
+			Status: engine.ScanStatusScanned,
+			Result: &primitives.ScanResult{
+				EntryID:    entries[0].ID,
+				Items:      []primitives.Item{{ID: "p1", Target: "brew", Kind: registry.KindUpgrade, Bytes: 1024, CurrentVersion: "1.2.3", LatestVersion: "1.3.0"}},
+				TotalBytes: 1024,
+			},
+		}},
+		TotalItems: 1,
+		TotalBytes: 1024,
+	}
+	eng := &fakeEngine{}
+	eng.scanFn = func(context.Context, engine.ScanRequest) (*engine.ScanReport, error) { return scan, nil }
+	eng.planFn = func(_ *engine.ScanReport, req engine.PlanRequest) (*engine.Plan, error) {
+		plan := &engine.Plan{DryRun: req.DryRun, OS: "darwin"}
+		plan.Summary = engine.PlanSummary{TotalEntries: 1, ExecutableEntries: 1, TotalItems: 1, ExecutableItems: 1, EstimatedBytes: 1024}
+		plan.Entries = []engine.PlannedEntry{{
+			Entry:                entries[0],
+			Risk:                 safety.RiskCaution,
+			Allowed:              true,
+			RequiresConfirmation: true,
+			Confirmed:            true,
+			DeletionMode:         safety.DeletionTrash,
+			EstimatedBytes:       1024,
+			Items: []engine.PlannedItem{{
+				Item:     scan.Entries[0].Result.Items[0],
+				Selected: true,
+			}},
+		}}
+		return plan, nil
+	}
+	eng.executeFn = func(_ context.Context, _ *engine.Plan, req engine.ExecuteRequest) (*engine.ExecuteReport, error) {
+		req.OnProgress(engine.ProgressEvent{Phase: engine.PhaseExecute, Kind: engine.ProgressEntryCompleted, EntryID: "brew-formulae", EntryName: "Homebrew Formulae", Bytes: 1024, Completed: 1, Total: 1})
+		rep := sampleReport()
+		rep.Entries[0].EntryID = "brew-formulae"
+		rep.Entries[0].EntryName = "Homebrew Formulae"
+		return rep, nil
+	}
+
+	m := newTestModel(t, Options{Entries: entries, Engine: eng})
+	press(m, "3")
+	pump(t, m, press(m, "r"))
+	tab := upgradesTab(m)
+
+	pump(t, m, press(m, "enter"))
+	if _, ok := m.dialog.(*confirmDialog); !ok {
+		t.Fatalf("enter dialog = %T, want *confirmDialog", m.dialog)
+	}
+	if len(eng.executes()) != 0 {
+		t.Fatalf("execution started before user confirmation: %d", len(eng.executes()))
+	}
+	plans := eng.plans()
+	if len(plans) != 1 || plans[0].DryRun || !plans[0].ConfirmCaution || !plans[0].ConfirmDestructive {
+		t.Fatalf("upgrade plan requests = %+v, want one non-dry-run confirmation plan", plans)
+	}
+	action := press(m, "y")
+	if action == nil {
+		t.Fatal("y returned nil action")
+	}
+	reqMsg, ok := action().(executeRequestMsg)
+	if !ok {
+		t.Fatalf("confirm action produced %T", action())
+	}
+	_, wait := m.Update(reqMsg)
+	if wait == nil {
+		t.Fatal("upgrade execute did not stream")
+	}
+	for steps := 0; wait != nil && steps < 50; steps++ {
+		msg := wait()
+		if msg == nil {
+			break
+		}
+		_, wait = m.Update(msg)
+	}
+	if tab.executing {
+		t.Fatal("upgrade tab still executing")
+	}
+	if tab.execErr != nil || tab.lastReport == nil {
+		t.Fatalf("upgrade execution state: err=%v report=%+v", tab.execErr, tab.lastReport)
+	}
+	if !strings.Contains(strings.Join(tab.logs, "\n"), "brew-formulae") {
+		t.Fatalf("upgrade streamed logs missing entry identifier:\n%s", strings.Join(tab.logs, "\n"))
+	}
+	execReqs := eng.executes()
+	if len(execReqs) != 1 {
+		t.Fatalf("upgrade execute calls = %d, want 1", len(execReqs))
+	}
+	if execReqs[0].DryRun || !execReqs[0].ConfirmCaution || !execReqs[0].ConfirmDestructive {
+		t.Fatalf("upgrade execute request = %+v", execReqs[0])
+	}
+}
